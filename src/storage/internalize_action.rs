@@ -167,6 +167,12 @@ const STANDING_TAKEN_REQ_SQL: &str =
 const STANDING_TAKEN_TX_SQL: &str = "UPDATE transactions SET status = 'unproven', updated_at = ? \
      WHERE txid = ? AND status IN ('sending', 'nosend', 'unprocessed')";
 
+/// A refused standing request whose transaction the second source says the
+/// network holds: in flight. Binds: updated_at, txid.
+const STANDING_KNOWN_REQ_SQL: &str =
+    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
+     WHERE txid = ? AND status IN ('invalid', 'doubleSpend')";
+
 /// A standing `nosend` request this call's own send left without a take:
 /// queued for the monitor's send. Binds: updated_at, txid.
 const STANDING_QUEUED_REQ_SQL: &str =
@@ -216,6 +222,23 @@ fn network_word(
         Some(s) if s.status == "known" || s.status == "mined" => NetworkWord::Knows,
         Some(s) if s.status == "unknown" => NetworkWord::DoesNotKnow,
         _ => NetworkWord::Unavailable,
+    }
+}
+
+/// A write after a take: its error is logged, never the call's answer (the
+/// network holds the transaction, so the caller's inputs stay spent).
+fn written_after_take<T>(txid: &str, what: &str, written: Result<T>) -> Option<T> {
+    match written {
+        Ok(v) => Some(v),
+        Err(e) => {
+            worker::console_error!(
+                "internalize: {} of {} was not written after its take: {}",
+                what,
+                txid,
+                e
+            );
+            None
+        }
     }
 }
 
@@ -1678,16 +1701,40 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             match standing.standing.as_str() {
                 "proven" => return Ok(PostOutcome::Sent),
                 "refused" => {
+                    // The second source is asked once: a transaction the
+                    // network holds is answered as one a broadcaster took,
+                    // and its request is set in flight with the take.
+                    if self.network_knows_txid(txid).await == NetworkWord::Knows {
+                        let now = Utc::now();
+                        let taken = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
+                            .bind(now.to_rfc3339())
+                            .bind("internalizeAction")
+                            .bind(txid)
+                            .execute(self.db)
+                            .await;
+                        written_after_take(txid, "the take", taken);
+                        let moved = Query::new(STANDING_KNOWN_REQ_SQL)
+                            .bind(now)
+                            .bind(txid)
+                            .execute(self.db)
+                            .await;
+                        written_after_take(txid, "the request's status", moved);
+                        return Ok(PostOutcome::Sent);
+                    }
+                    worker::console_log!(
+                        "internalize: {} refused; its broadcast request reads {}",
+                        txid,
+                        standing.status
+                    );
                     return Ok(PostOutcome::Rejected(format!(
-                        "Transaction {} rejected by network ({}): its broadcast request reads {}",
+                        "Transaction {} rejected by network ({})",
                         txid,
                         if standing.status == "doubleSpend" {
                             "double-spend"
                         } else {
                             "invalid tx"
-                        },
-                        standing.status
-                    )))
+                        }
+                    )));
                 }
                 _ => {}
             }

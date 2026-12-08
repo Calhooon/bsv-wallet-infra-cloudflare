@@ -1101,6 +1101,18 @@ try {
     assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 1 })
     assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
   })
+  for (const [label, n, reqStatus] of [['refused by the network (invalid)', 5210, 'invalid'], ['a double spend (doubleSpend)', 5220, 'doubleSpend']]) {
+    await check(`st15 A's request stands ${label} and the second source knows the transaction: B's call is answered as for a take, nothing sent; the request unmined with the take recorded; A's row as it was`, async () => {
+      heldArcade = 'accept'
+      const { atomic, t } = await holdA(n, 'failed', reqStatus)
+      heldKnown.add(t)
+      const { r, posts } = await presentB(n, atomic)
+      creditedB(r, posts, 0)
+      assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 1 })
+      assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
+      assert.deepEqual(await rowOf(t, userA), { tx: 'failed', spendable: null })
+    })
+  }
 } finally { await held.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1
