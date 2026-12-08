@@ -1894,6 +1894,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // directly, matching reference semantics. input_beef is potentially
         // huge (AtomicBEEF of refund flows can be 100+ KB) — use two-phase
         // so R2 overflow works.
+        // After a take, or with a checked proof, every write below is
+        // best-effort: an error is logged and the call answers the take; the
+        // caller's inputs stay spent.
+        let taken = post == PostOutcome::Sent;
         let req_meta = Query::new(INTERNALIZE_INSERT_REQ_SQL)
             .bind(txid)
             .bind(if policy_hint.is_some() || post == PostOutcome::Queued {
@@ -1905,50 +1909,67 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .bind(now)
             .bind(now)
             .execute(self.db)
-            .await?;
+            .await;
+        let req_meta = if taken {
+            written_after_take(txid, "the request", req_meta)
+        } else {
+            Some(req_meta?)
+        };
         // `changes == 0`: a request for this txid stands, made by another
         // writer since the read above. It serves this call as it is, and its
         // BEEF is its writer's to store; what this call's broadcast left is
         // still what the caller is told.
-        if req_meta.changes > 0 {
+        if let Some(req_meta) = req_meta.filter(|m| m.changes > 0) {
             let req_id = req_meta.last_row_id;
 
-            let ib_d1 = self
+            let stored = match self
                 .put_input_beef("proven_tx_reqs", req_id, input_beef)
-                .await?;
-            Query::new(
-                "UPDATE proven_tx_reqs SET input_beef = ?, updated_at = ? WHERE proven_tx_req_id = ?",
-            )
-            .bind(ib_d1)
-            .bind(now)
-            .bind(req_id)
-            .execute(self.db)
-            .await?;
+                .await
+            {
+                Ok(ib_d1) => Query::new(
+                    "UPDATE proven_tx_reqs SET input_beef = ?, updated_at = ? WHERE proven_tx_req_id = ?",
+                )
+                .bind(ib_d1)
+                .bind(now)
+                .bind(req_id)
+                .execute(self.db)
+                .await
+                .map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if taken {
+                written_after_take(txid, "the request's BEEF", stored);
+            } else {
+                stored?;
+            }
         }
         if let Some(note) = policy_hint {
             super::tracker_rule::append_note(self.db, txid, note).await?;
         }
-        if post == PostOutcome::Sent && !has_verified_proof {
+        if taken && !has_verified_proof {
             // This call's own send was taken: recorded on the request, and a
             // request that stood waiting on a send, with the rows waiting on
             // it, is now in flight, as the monitor's take leaves them.
-            Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
+            let recorded = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
                 .bind(now.to_rfc3339())
                 .bind("internalizeAction")
                 .bind(txid)
                 .execute(self.db)
-                .await?;
+                .await;
+            written_after_take(txid, "the take", recorded);
             if standing.is_some() {
-                Query::new(STANDING_TAKEN_REQ_SQL)
+                let moved = Query::new(STANDING_TAKEN_REQ_SQL)
                     .bind(now)
                     .bind(txid)
                     .execute(self.db)
-                    .await?;
-                Query::new(STANDING_TAKEN_TX_SQL)
+                    .await;
+                written_after_take(txid, "the request's status", moved);
+                let moved = Query::new(STANDING_TAKEN_TX_SQL)
                     .bind(now)
                     .bind(txid)
                     .execute(self.db)
-                    .await?;
+                    .await;
+                written_after_take(txid, "the waiting rows' status", moved);
             }
         } else if standing.is_some()
             && matches!(

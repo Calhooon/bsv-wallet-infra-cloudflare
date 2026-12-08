@@ -852,6 +852,23 @@ try {
     assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
     assert.equal(await callerBalance(), balance)
   })
+  await check('mk16 the broadcaster takes the caller\'s send and every update of its request after the take errs: the call answers the take; the caller\'s coin stays spent by it, its output offered', async () => {
+    markArcade = 'accept'; markWoc = 'unknown'
+    const myBasket = (await marks.db.prepare("SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = 'default'").bind(callerId).first()).basket_id
+    const n = 351, parent = raw(Buffer.alloc(32, n), 0x51, n)
+    roots.set(810000 + n, display(hash(parent)))
+    await marks.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'caller coin', ?, ?)", callerId, `own-coin-${n}`, txid(parent), parent)
+    const ptx = (await marks.db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`own-coin-${n}`).first()).transaction_id
+    await marks.exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, change) VALUES (?, ?, ?, 0, 1000, 'storage', 'change', 'P2PKH', ?, ?, 1, 1)", callerId, ptx, myBasket, txid(parent), Buffer.from([0x51]))
+    const own = { parent, height: 810000 + n, output: (await marks.db.prepare('SELECT output_id FROM outputs WHERE transaction_id = ?').bind(ptx).first()).output_id }
+    const subject = spendOf(own, n + 1), t = txid(subject)
+    await marks.exec(`CREATE TRIGGER fixture_req_update_errs BEFORE UPDATE ON proven_tx_reqs WHEN OLD.txid = '${t}' BEGIN SELECT RAISE(ABORT, 'fixture: the store errs'); END`)
+    let r
+    try { r = await unchanged('mk16', () => take(withParent(own, subject), n)) } finally { await marks.exec('DROP TRIGGER fixture_req_update_errs') }
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.sendWithResults ?? null], [true, false, null])
+    assert.equal((await coinRow(own)).spendable, 0)
+    assert.deepEqual({ ...(await heldRows(t)), hold: null }, { tx: 'unproven', spendable: 1, req: 'unmined', hold: null })
+  })
 } finally { await marks.mf.dispose() }
 // An incoming payment with no proof is credited by a broadcaster's answer to this server's own
 // send, or by an earlier recorded take or proof, whichever user's action first held the
