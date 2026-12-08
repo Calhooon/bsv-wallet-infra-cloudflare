@@ -2347,6 +2347,13 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     .bind(req_id)
                     .execute(db)
                     .await;
+                    // The network holds it: a take, recorded.
+                    let _ = Query::new(crate::storage::tracker_rule::RECORD_TAKEN_SQL)
+                        .bind(now.as_str())
+                        .bind("monitor")
+                        .bind(txid.as_str())
+                        .execute(db)
+                        .await;
                     console_log!(
                         "Unfail: txid={} is {} on network but unproven — demoted to unmined (never invalid)",
                         txid,
@@ -2494,6 +2501,15 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     let _ = batch.add(
                         "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND status = 'failed'",
                         vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
+                    );
+                    // The network holds it: a take, recorded.
+                    let _ = batch.add(
+                        crate::storage::tracker_rule::RECORD_TAKEN_SQL,
+                        vec![
+                            QVal::Text(now.clone()),
+                            QVal::Text("monitor".to_string()),
+                            QVal::Text(txid.clone()),
+                        ],
                     );
                     // Re-enable our own created outputs (change/derivation) —
                     // the tx is network-final (SEEN = final on BSV).

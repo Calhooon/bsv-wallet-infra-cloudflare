@@ -1130,6 +1130,28 @@ try {
       assert.deepEqual(await rowOf(t, userA), { tx: 'failed', spendable: null })
     })
   }
+  await check('st16 A reports its own send (updateTransactionStatusAfterBroadcast, success) and the second source knows the transaction: the request unmined with the take recorded', async () => {
+    const s = await held.seed(8, false, 'sending')
+    heldKnown.add(s.txid)
+    const r = await held.rpc('updateTransactionStatusAfterBroadcast', [s.txid, true])
+    assert.ok('result' in r, JSON.stringify(r))
+    assert.deepEqual(await reqOf(s.txid), { status: 'unmined', taken: true })
+  })
+  await check('st17 the monitor re-checks a request held unfail and a refused request whose row failed, the second source knowing each: each request unmined with the take recorded', async () => {
+    heldArcade = 'accept'
+    const [a, b] = [5270, 5280].map(n => ({ n, subject: subjectOf(n), t: txid(subjectOf(n)) }))
+    await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'unproven', 1, 'user A', ?, ?)", userA, `held-${a.n}`, a.t, a.subject)
+    await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unfail')", a.t, a.subject)
+    await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'failed', 1, 'user A', ?, ?)", userA, `held-${b.n}`, b.t, b.subject)
+    await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status, updated_at) VALUES (?, ?, 'invalid', '2026-01-01T00:00:00Z')", b.t, b.subject)
+    heldKnown.add(a.t); heldKnown.add(b.t)
+    // The monitor re-checks these in the first five minutes of every ten (UTC).
+    while (new Date().getUTCMinutes() % 10 >= 4) await new Promise(go => setTimeout(go, 5000))
+    const response = await held.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', held.base), { method: 'POST' })
+    assert.equal(response.status, 200, await response.text())
+    assert.deepEqual(await reqOf(a.t), { status: 'unmined', taken: true })
+    assert.deepEqual(await reqOf(b.t), { status: 'unmined', taken: true })
+  })
 } finally { await held.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1
