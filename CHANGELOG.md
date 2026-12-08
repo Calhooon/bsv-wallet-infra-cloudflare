@@ -4,50 +4,72 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.7.10, 2026-12-08: an incoming payment with no proof is credited by a broadcaster's answer or a recorded take
+## 0.7.10, 2026-12-08: internalizeAction reads a standing broadcast request before it sends
 
 ### Changed
 
-- **An incoming payment with no proof is credited by a broadcaster's answer
-  to this server's own send, or by an earlier recorded take or proof,
-  whichever user's action first held the transaction.** When
-  `internalizeAction` takes a transaction that carries no proof and a
-  broadcast request for its txid already stands, the request is read first:
+- **When `internalizeAction` takes a transaction that carries no proof and a
+  broadcast request for its txid already stands, it answers from that request
+  when the request records a proof, a broadcaster's take, or the network's
+  refusal; otherwise the call sends the transaction itself and answers by the
+  broadcaster's outcome.** The request is read first:
   - **proven** (the request `completed`, or a proof stored for the txid):
     answered from the record, nothing sent;
   - **taken**: a broadcaster's take recorded on the request
     (`broadcastTaken` in its history) while the request is in flight
     (`unmined`, `unknown`, `unconfirmed`, `callback`, `reorg`): answered from
     the record, nothing sent;
-  - **refused** (`invalid`, `doubleSpend`): refused `-32602`, "Transaction
-    {txid} rejected by network (invalid tx | double-spend): ...", nothing
-    sent; the caller's own row is `failed` and its outputs not offered, as for
-    any transaction the network refuses;
+  - **refused** (`invalid`, `doubleSpend`): nothing sent; the second source
+    is asked once. When it says the network holds the transaction, the call
+    is answered as for a take, and the request is `unmined` with the take
+    recorded. Otherwise the call is refused `-32602`, "Transaction {txid}
+    rejected by network (invalid tx | double-spend)", the caller's own row is
+    `failed` and its outputs are not offered, as for any transaction the
+    network refuses;
   - a refusal held on the request: answered with the held refusal;
-  - **every other state** (`nosend`, `unsent`, `sending`, `unprocessed`, a
-    request in flight with no take recorded, any other): the call sends the
-    transaction to the broadcaster itself and answers by the outcome, exactly
-    as for a transaction it has never seen.
-- **What a send of a standing request leaves.** Taken: the request is
-  `unmined` with the take recorded, and the rows of the transaction that were
-  waiting on a send (`nosend`, `sending`, `unprocessed`) are `unproven`, as
-  the monitor's send leaves them; the user whose action made the request then
-  sees that action as sent and awaiting its proof, and can no longer abort it.
-  No verdict, or a policy hint: a `nosend` request is queued `unsent` for the
-  monitor's next send. Refused by the network: the standing request and every
-  other user's rows are left as they are; only the caller's own row is failed.
-- **A broadcaster's take is recorded on the request** under the history's own
+  - any other state (no proof, take or refusal recorded): the call sends the
+    transaction itself and answers by the broadcaster's outcome, as for a
+    transaction it has never seen.
+- **What a send of a standing request leaves.** Taken: a request waiting on a
+  send (`nosend`, `unsent`, `sending`, `unprocessed`) is `unmined`; every
+  request the send was taken for has the take recorded; and the rows waiting
+  on a send (`nosend`, `sending`, `unprocessed`) are `unproven`, as the
+  monitor's send leaves them. No verdict, or a policy hint: a `nosend`
+  request is queued `unsent` for the monitor's next send. Refused by the
+  network: the standing request and every other user's rows are left as they
+  are; only the caller's own row is failed.
+- **A payment presented at rest** (`beefAtRest`, past the D1 line) is never
+  posted from the call. When the second source says the network holds it, it
+  is answered as a take. Otherwise, or when the second source gives no
+  answer, its outputs are not offered under either `INTERNALIZE_ZERO_CONF`
+  setting, the caller's inputs are given back, and its request is queued
+  `unsent` for the monitor's send; the answer carries `sendWithResults`
+  `unproven` and `notDelayedResults` `serviceError`.
+- **The second source's word.** An entry of WhatsOnChain's `/txs/status`
+  answer counts as "the network holds it" only when it carries no error; an
+  entry carrying an error other than `unknown` is no answer for its txid
+  (status `error`).
+- **The writes after a take are best-effort.** Once a broadcaster has taken
+  the transaction (or the second source says the network holds it), the
+  call's own writes for it (the request, its BEEF, the take record, the moves
+  of the request and of the waiting rows) never become the call's answer: an
+  error is logged (`internalize: ... was not written after its take`), the
+  call does not retry it, and the caller is answered the take, its inputs
+  still spent.
+- **A take is recorded on the request** under the history's own
   `broadcastTaken` key (`{when, by}`, never among the bounded notes) wherever
-  this server reads one: `internalizeAction`'s own send (or the second
-  source's word that the network holds the transaction), `processAction`'s
-  send, and the monitor's send. A request in flight with no take recorded is
-  sent again by the next user's payment; the broadcaster's "already known" is
-  a take.
-- No migration, no new setting, binding or scheduled task. A caller that
-  presents a transaction whose broadcast request stands refused is answered
-  `-32602`; a host changes nothing.
+  this server learns the network holds the transaction: its own sends
+  (`internalizeAction`'s, `processAction`'s, the monitor's) and the second
+  source's word (`internalizeAction`, a client's report of its own send by
+  `updateTransactionStatusAfterBroadcast`, and the monitor's re-checks of
+  `unfail` and refused requests). A request in flight with no take recorded
+  is sent again; a broadcaster's "already known" counts as a take.
+- **A host changes nothing:** no migration, no setting, binding, variable or
+  secret, no scheduled task.
 - **Tests.** `tests/worker_tracker_rule.mjs` drives two users and a counting
-  broadcaster through each standing state (`st1` to `st11`); a native test
+  broadcaster through each standing state and the paths that record a take
+  (`st1` to `st19`, `mk15`, `mk16`); `tests/worker_beef_at_rest.mjs` reads a
+  payment at rest the network does not know queued `unsent`; a native test
   reads the standing request's classes over the real migrations.
 
 ## 0.7.9, 2026-11-28: bsv-rs 0.8.15

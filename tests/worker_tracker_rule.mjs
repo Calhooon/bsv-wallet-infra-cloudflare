@@ -870,11 +870,9 @@ try {
     assert.deepEqual({ ...(await heldRows(t)), hold: null }, { tx: 'unproven', spendable: 1, req: 'unmined', hold: null })
   })
 } finally { await marks.mf.dispose() }
-// An incoming payment with no proof is credited by a broadcaster's answer to this server's own
-// send, or by an earlier recorded take or proof, whichever user's action first held the
-// transaction. User A (the fixture's user) holds the transaction first, in each state its
-// request can stand in; user B then internalizes it. Production's settings; the broadcaster
-// stub counts every submission.
+// internalizeAction with a broadcast request already standing for the txid. User A (the
+// fixture's user) holds the transaction first, in each state its request can stand in; user B
+// then internalizes it. The fixture's settings; the broadcaster stub counts every submission.
 let heldArcade = 'accept', heldPosts = 0
 const heldKnown = new Set()
 const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {

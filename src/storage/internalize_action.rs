@@ -1690,10 +1690,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .fetch_optional(self.db)
             .await?;
 
-        // A request stands for the txid, whichever user's action made it. A
-        // payment with no proof is answered from it only when it records a
-        // proof or a broadcaster's take, or the network's refusal; in every
-        // other state this call sends the transaction itself, below.
+        // A request standing for the txid answers a payment with no proof
+        // when it records a proof, a broadcaster's take, or the network's
+        // refusal; otherwise this call sends the transaction itself, below.
         if let Some(standing) = &standing {
             if has_verified_proof {
                 return Ok(PostOutcome::Sent);
