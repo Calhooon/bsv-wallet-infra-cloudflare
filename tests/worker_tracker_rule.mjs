@@ -883,6 +883,7 @@ const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.tes
   if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
     heldPosts++
     if (heldArcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
+    if (heldArcade === 'policy') return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
     return json({ txStatus: 'RECEIVED' }, 202)
   }
   if (url.host === 'arcade.test' && url.pathname === '/events') {
@@ -1055,7 +1056,7 @@ try {
     const { r, posts } = await presentB(n, atomic)
     creditedB(r, posts, 1)
     assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 1 })
-    assert.equal((await reqOf(t)).status, 'unmined')
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
   })
   await check('st10 the same user presenting its own payment twice: a merge, nothing sent, nothing more credited', async () => {
     assert.ok(fresh, 'no payment from st8')
@@ -1151,6 +1152,30 @@ try {
     assert.equal(response.status, 200, await response.text())
     assert.deepEqual(await reqOf(a.t), { status: 'unmined', taken: true })
     assert.deepEqual(await reqOf(b.t), { status: 'unmined', taken: true })
+  })
+  await check('st18 A\'s request stands nosend and the broadcaster answers B\'s own send with a policy refusal: B\'s output not offered, its row sending; the request queued unsent with the hint; A\'s row as it was', async () => {
+    heldArcade = 'policy'
+    const n = 5250
+    const { atomic, t } = await holdA(n, 'nosend', 'nosend')
+    const { r, posts } = await presentB(n, atomic)
+    assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.accepted, true); assert.equal(posts, 1, 'submissions in B\'s call')
+    assert.deepEqual(await rowOf(t, userB), { tx: 'sending', spendable: 0 })
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+    assert.match((await held.db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()).history, /internalizeBroadcastHint/)
+    assert.deepEqual(await rowOf(t, userA), { tx: 'nosend', spendable: null })
+  })
+  await check('st19 A\'s request stands nosend and B presents the transaction with its own checked proof: B is credited, nothing sent; the request and A\'s row as they were', async () => {
+    heldArcade = 'accept'
+    const n = 5260, subject = subjectOf(n), t = txid(subject), height = 900600
+    roots.set(height, Buffer.from(hash(subject)).reverse().toString('hex'))
+    await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
+    await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", t, subject)
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), provenBeef(subject, height)])
+    const { r, posts } = await presentB(n, atomic)
+    creditedB(r, posts, 0)
+    assert.equal((await rowOf(t, userB)).spendable, 1)
+    assert.deepEqual(await reqOf(t), { status: 'nosend', taken: false })
+    assert.deepEqual(await rowOf(t, userA), { tx: 'nosend', spendable: null })
   })
 } finally { await held.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
