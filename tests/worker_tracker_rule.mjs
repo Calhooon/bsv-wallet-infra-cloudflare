@@ -21,7 +21,7 @@ const boot = async (bindings, outboundService) => {
     modulesRules: [{ type: 'ESModule', include: ['**/*.js', '**/*.mjs'] }, { type: 'CompiledWasm', include: ['**/*.wasm'] }],
     compatibilityDate: '2024-01-01', host: '127.0.0.1', port: 0,
     bindings: { SERVER_PRIVATE_KEY: PrivateKey.fromRandom().toHex(), MONITOR_TRIGGER_KEY: 'fixture-monitor', ...bindings },
-    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS'], outboundService })
+    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService })
   const base = await mf.ready
   const db = await mf.getD1Database('DB')
   for (const name of readdirSync('migrations').filter(n => n.endsWith('.sql')).sort()) {
@@ -850,7 +850,7 @@ try {
 // stub counts every submission.
 let heldArcade = 'accept', heldPosts = 0
 const heldKnown = new Set()
-const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true' }, async request => {
+const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
   if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
@@ -1037,6 +1037,59 @@ try {
     assert.ok(r.result, JSON.stringify(r)); assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.satoshis], [true, true, 0])
     assert.equal(posts, 0)
     assert.deepEqual(await rowOf(fresh.t, userB), { tx: 'unproven', spendable: 1 })
+  })
+  // A payment at rest: its AtomicBEEF in the bucket, past the D1 line (4,096 bytes), so the
+  // call reads it where it rests and never posts it.
+  const atRestBucket = await held.mf.getR2Bucket('BEEF_AT_REST')
+  const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b }
+  const largePayment = n => {
+    const funding = raw(Buffer.alloc(32, n), 0x51, n)
+    const carrier = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d]), u16(5000), Buffer.alloc(5000, 0x5a)])
+    const subject = Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([2]), Buffer.from('e803000000000000', 'hex'), Buffer.from([1, 0x51]), Buffer.alloc(8), Buffer.from([0xfd]), u16(carrier.length), carrier, u32(n + 1)])
+    roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
+    assert.ok(atomic.length > 4096)
+    return { atomic, subject, t: txid(subject) }
+  }
+  const presentAtRestB = async (n, atomic) => {
+    const key = `fixture/at-rest-${n}.beef`
+    const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
+    const before = heldPosts
+    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n}`).toString('base64'), senderIdentityKey: sender } }], description: 'payment at rest', labels: [], seekPermission: false }])
+    return { r, posts: heldPosts - before }
+  }
+  const leftToMonitor = (r, posts, t) => {
+    assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.accepted, true); assert.equal(r.result.isMerge, false)
+    assert.deepEqual(r.result.sendWithResults, [{ txid: t, status: 'unproven' }])
+    assert.equal(posts, 0, 'submissions in B\'s call')
+  }
+  await check('st12 a payment at rest the second source does not know, A\'s request standing nosend: nothing sent from B\'s call; B\'s output not offered; the request queued unsent for the monitor\'s send; A\'s row as it was', async () => {
+    heldArcade = 'accept'
+    const n = 5200, { atomic, subject, t } = largePayment(n)
+    await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
+    await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", t, subject)
+    const { r, posts } = await presentAtRestB(n, atomic)
+    leftToMonitor(r, posts, t)
+    assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 0 })
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+    assert.deepEqual(await rowOf(t, userA), { tx: 'nosend', spendable: null })
+  })
+  await check('st13 a payment at rest never seen, the second source does not know it: nothing sent from B\'s call; B\'s output not offered; its request unsent for the monitor\'s send', async () => {
+    heldArcade = 'accept'
+    const n = 5205, { atomic, t } = largePayment(n)
+    const { r, posts } = await presentAtRestB(n, atomic)
+    leftToMonitor(r, posts, t)
+    assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 0 })
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+  })
+  await check('st14 a payment at rest the second source knows: B is credited, nothing sent; the request unmined with the take recorded', async () => {
+    heldArcade = 'accept'
+    const n = 5207, { atomic, t } = largePayment(n)
+    heldKnown.add(t)
+    const { r, posts } = await presentAtRestB(n, atomic)
+    creditedB(r, posts, 0)
+    assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 1 })
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
   })
 } finally { await held.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)

@@ -352,6 +352,11 @@ enum PostOutcome {
     /// A policy refusal (B5, #50): outputs demoted, inputs held, the req
     /// queued `unsent` for the monitor's re-announce.
     PolicyHeld,
+    /// A BEEF at rest the second source does not know, or gives no answer
+    /// for: never posted from the request; the outputs are not offered under
+    /// either INTERNALIZE_ZERO_CONF setting, the inputs are given back, and
+    /// the req is queued `unsent` for the monitor's send.
+    Queued,
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source could not be asked (an error): the rows are held, as a
     /// transient fault's are, but never credited, whatever
@@ -1326,7 +1331,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 let demote = match post {
                     PostOutcome::Sent | PostOutcome::Rejected(_) => false,
                     PostOutcome::Transient => !self.internalize_zero_conf,
-                    PostOutcome::PolicyHeld | PostOutcome::RefusalHeld(_) => true,
+                    PostOutcome::PolicyHeld | PostOutcome::Queued | PostOutcome::RefusalHeld(_) => {
+                        true
+                    }
                 };
 
                 if demote {
@@ -1720,6 +1727,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // "missing inputs" (spent by ITSELF, past the cache window), which
         // maps to DoubleSpend/InvalidTx and used to de-credit a genuinely
         // mined payment with no proven_tx_req row for the canary to rescue.
+        let mut queued = false;
         let broadcast_result = if has_verified_proof {
             Ok(crate::services::BroadcastResult {
                 txid: txid.to_string(),
@@ -1733,9 +1741,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 BeefBlob::Inline(bytes) => self.broadcast.broadcast_beef(&hex::encode(bytes)).await,
                 // A BEEF at rest is never made whole to be posted (NL-7). The
                 // subject the network already holds needs no broadcast; one it
-                // does not is left to the monitor as a transient fault is,
-                // and the caller treats it so (INTERNALIZE_ZERO_CONF decides
-                // whether the outputs stay spendable meanwhile).
+                // does not know, or gives no answer for, is queued for the
+                // monitor's send, its outputs not offered meanwhile.
                 BeefBlob::AtRest { .. } => {
                     if self.network_knows_txid(txid).await == NetworkWord::Knows {
                         Ok(crate::services::BroadcastResult {
@@ -1748,6 +1755,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             "internalize: {} rests in R2 and the network does not know it; the broadcast is the monitor's",
                             txid
                         );
+                        queued = true;
                         Err(crate::services::BroadcastError::ServiceError(
                             "a BEEF at rest is not posted from the request".to_string(),
                         ))
@@ -1757,6 +1765,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         };
         let mut policy_hint = None;
         let post = match broadcast_result {
+            Err(_) if queued => PostOutcome::Queued,
             Ok(_result) => {
                 // Broadcast succeeded (new or already known) -- proceed
                 PostOutcome::Sent
@@ -1840,7 +1849,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // so R2 overflow works.
         let req_meta = Query::new(INTERNALIZE_INSERT_REQ_SQL)
             .bind(txid)
-            .bind(if policy_hint.is_some() {
+            .bind(if policy_hint.is_some() || post == PostOutcome::Queued {
                 "unsent"
             } else {
                 "unmined"
@@ -1895,7 +1904,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .await?;
             }
         } else if standing.is_some()
-            && matches!(post, PostOutcome::Transient | PostOutcome::PolicyHeld)
+            && matches!(
+                post,
+                PostOutcome::Transient | PostOutcome::PolicyHeld | PostOutcome::Queued
+            )
         {
             // No take: a standing `nosend` request is queued for the
             // monitor's send, as a request this call would have written is.
