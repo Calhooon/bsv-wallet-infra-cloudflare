@@ -589,6 +589,7 @@ const marks = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.te
   if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
     const { txids } = JSON.parse(await request.text())
     if (markWoc === 'error' && !txids.some(t => markMined.has(t))) return new Response('local fixture refusal', { status: 400 })
+    if (markWoc === 'other') return json(txids.map(t => ({ txid: t, error: 'local fixture lookup error' })))
     // An answer past the bound that, read whole, would say "not known".
     if (markWoc === 'over' && !txids.some(t => markMined.has(t))) return new Response(JSON.stringify(txids.map(t => ({ txid: t, error: 'unknown' }))) + ' '.repeat(1_300_000), { headers: { 'content-type': 'application/json' } })
     return json(txids.map(t => markMined.has(t) ? { txid: t, blockhash: 'cd'.repeat(32), blockheight: 900100, confirmations: 1 } : markKnown.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
@@ -841,6 +842,15 @@ try {
     assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
     assert.equal(await callerBalance(), balance)
     markWoc = 'unknown'
+  })
+  await check('mk15 the broadcaster refuses and the second source answers with an error other than "not known": no answer, so the refusal is answered and the rows held without credit, as in mk9', async () => {
+    markArcade = 'invalid'; markWoc = 'other'
+    const c = await coin(341); const subject = spendOf(c, 342)
+    const balance = await callerBalance()
+    let r
+    try { r = refusal(await unchanged('mk15', () => take(withParent(c, subject), 341))) } finally { markWoc = 'unknown' }
+    assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
+    assert.equal(await callerBalance(), balance)
   })
 } finally { await marks.mf.dispose() }
 // An incoming payment with no proof is credited by a broadcaster's answer to this server's own
