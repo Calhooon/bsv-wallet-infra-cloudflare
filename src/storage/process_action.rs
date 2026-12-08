@@ -596,6 +596,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ?",
                         vec![QVal::Text(now_str.clone()), QVal::Text(provided_txid.to_string())],
                     );
+                    let _ = bcast_batch.add(
+                        super::tracker_rule::RECORD_TAKEN_SQL,
+                        vec![
+                            QVal::Text(now_str.clone()),
+                            QVal::Text("processAction".to_string()),
+                            QVal::Text(provided_txid.to_string()),
+                        ],
+                    );
                     let _ = bcast_batch.execute().await;
                 }
                 Err(error) => {

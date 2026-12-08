@@ -984,6 +984,14 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                     vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
                 );
                 let _ = batch.add(
+                    crate::storage::tracker_rule::RECORD_TAKEN_SQL,
+                    vec![
+                        QVal::Text(now.clone()),
+                        QVal::Text("monitor".to_string()),
+                        QVal::Text(txid.clone()),
+                    ],
+                );
+                let _ = batch.add(
                     "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)",
                     vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
                 );

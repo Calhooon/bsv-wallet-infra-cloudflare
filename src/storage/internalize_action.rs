@@ -140,6 +140,39 @@ const RECORD_REFUSAL_HELD_SQL: &str = "UPDATE proven_tx_reqs SET history = json_
     '$.refusalHeld', json_object('when', ?, 'answer', ?)) \
      WHERE txid = ? AND status != 'completed'";
 
+/// What a broadcast request standing for the txid records, read before an
+/// incoming payment with no proof is sent: `proven` (completed, or a proof
+/// stored for the txid), `refused` (`invalid`, `doubleSpend`), `taken` (a
+/// broadcaster's take recorded, `broadcastTaken`, while the request is in
+/// flight), else `open`: the call sends the transaction itself.
+/// Binds: txid.
+const STANDING_REQ_SQL: &str = "SELECT CASE \
+    WHEN r.status = 'completed' OR r.proven_tx_id IS NOT NULL \
+         OR EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = r.txid) THEN 'proven' \
+    WHEN r.status IN ('invalid', 'doubleSpend') THEN 'refused' \
+    WHEN r.status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'reorg') \
+         AND (CASE WHEN json_valid(r.history) THEN json_type(r.history, '$.broadcastTaken') END) = 'object' \
+         THEN 'taken' \
+    ELSE 'open' END AS standing, r.status AS status \
+    FROM proven_tx_reqs r WHERE r.txid = ?";
+
+/// A standing request this call's own send was taken for: in flight now
+/// (`send_waiting`'s take, `monitor.rs`). Binds: updated_at, txid.
+const STANDING_TAKEN_REQ_SQL: &str =
+    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
+     WHERE txid = ? AND status IN ('nosend', 'unsent', 'sending', 'unprocessed')";
+
+/// The rows of the transaction that were waiting on its send: sent.
+/// Binds: updated_at, txid.
+const STANDING_TAKEN_TX_SQL: &str = "UPDATE transactions SET status = 'unproven', updated_at = ? \
+     WHERE txid = ? AND status IN ('sending', 'nosend', 'unprocessed')";
+
+/// A standing `nosend` request this call's own send left without a take:
+/// queued for the monitor's send. Binds: updated_at, txid.
+const STANDING_QUEUED_REQ_SQL: &str =
+    "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
+     WHERE txid = ? AND status = 'nosend'";
+
 /// The answer a held refusal gave, while the request for the txid is not
 /// `completed` and the caller's row (bound second) is neither `completed`
 /// nor proven. `REFUSAL_HELD_ON_MERGE_SQL` holds while none of that row's
@@ -1617,30 +1650,52 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         transaction_id: i64,
     ) -> Result<PostOutcome> {
         #[derive(Deserialize)]
-        #[allow(dead_code)]
-        struct IdRow {
-            proven_tx_req_id: Option<f64>,
+        struct StandingRow {
+            standing: String,
+            status: String,
         }
 
-        let existing: Option<IdRow> =
-            Query::new("SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(self.db)
-                .await?;
+        let standing: Option<StandingRow> = Query::new(STANDING_REQ_SQL)
+            .bind(txid)
+            .fetch_optional(self.db)
+            .await?;
 
-        if existing.is_some() {
+        // A request stands for the txid, whichever user's action made it. A
+        // payment with no proof is answered from it only when it records a
+        // proof or a broadcaster's take, or the network's refusal; in every
+        // other state this call sends the transaction itself, below.
+        if let Some(standing) = &standing {
+            if has_verified_proof {
+                return Ok(PostOutcome::Sent);
+            }
+            match standing.standing.as_str() {
+                "proven" => return Ok(PostOutcome::Sent),
+                "refused" => {
+                    return Ok(PostOutcome::Rejected(format!(
+                        "Transaction {} rejected by network ({}): its broadcast request reads {}",
+                        txid,
+                        if standing.status == "doubleSpend" {
+                            "double-spend"
+                        } else {
+                            "invalid tx"
+                        },
+                        standing.status
+                    )))
+                }
+                _ => {}
+            }
             // A refusal held on the standing request, with nothing credited:
             // this call's rows are held as that call's were, and it is
             // answered the same.
-            if !has_verified_proof {
-                if let Some(answer) = self
-                    .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, transaction_id)
-                    .await?
-                {
-                    return Ok(PostOutcome::RefusalHeld(answer));
-                }
+            if let Some(answer) = self
+                .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, transaction_id)
+                .await?
+            {
+                return Ok(PostOutcome::RefusalHeld(answer));
             }
-            return Ok(PostOutcome::Sent);
+            if standing.standing == "taken" {
+                return Ok(PostOutcome::Sent);
+            }
         }
 
         // Broadcast the FULL BEEF (not just raw_tx) to ensure ARC/TAAL receive
@@ -1816,6 +1871,39 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
         if let Some(note) = policy_hint {
             super::tracker_rule::append_note(self.db, txid, note).await?;
+        }
+        if post == PostOutcome::Sent && !has_verified_proof {
+            // This call's own send was taken: recorded on the request, and a
+            // request that stood waiting on a send, with the rows waiting on
+            // it, is now in flight, as the monitor's take leaves them.
+            Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
+                .bind(now.to_rfc3339())
+                .bind("internalizeAction")
+                .bind(txid)
+                .execute(self.db)
+                .await?;
+            if standing.is_some() {
+                Query::new(STANDING_TAKEN_REQ_SQL)
+                    .bind(now)
+                    .bind(txid)
+                    .execute(self.db)
+                    .await?;
+                Query::new(STANDING_TAKEN_TX_SQL)
+                    .bind(now)
+                    .bind(txid)
+                    .execute(self.db)
+                    .await?;
+            }
+        } else if standing.is_some()
+            && matches!(post, PostOutcome::Transient | PostOutcome::PolicyHeld)
+        {
+            // No take: a standing `nosend` request is queued for the
+            // monitor's send, as a request this call would have written is.
+            Query::new(STANDING_QUEUED_REQ_SQL)
+                .bind(now)
+                .bind(txid)
+                .execute(self.db)
+                .await?;
         }
         if let PostOutcome::RefusalHeld(answer) = &post {
             // Best-effort: the caller's rows are held below whatever this
@@ -4059,5 +4147,91 @@ mod tests {
             VALID_ATOMIC_BEEF_TEXT,
             "The tx parameter must be valid AtomicBEEF"
         );
+    }
+
+    #[test]
+    fn test_the_standing_request_reads_proven_refused_taken_or_open() {
+        // What a broadcast request standing for a txid lets an incoming
+        // payment with no proof be answered from: proven (completed, or a
+        // proof stored for the txid), refused (invalid, doubleSpend), taken
+        // (a broadcaster's take recorded while it is in flight), else open,
+        // and the call sends the transaction itself.
+        let conn = mk_db();
+        let read = |txid: &str| -> (String, String) {
+            conn.query_row(STANDING_REQ_SQL, [txid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let stand = |txid: &str, status: &str, history: &str| {
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, raw_tx, history) VALUES (?, ?, x'00', ?)",
+                rusqlite::params![txid, status, history],
+            )
+            .unwrap();
+        };
+        let take = |txid: &str| {
+            conn.execute(
+                super::super::tracker_rule::RECORD_TAKEN_SQL,
+                rusqlite::params!["now", "internalizeAction", txid],
+            )
+            .unwrap()
+        };
+        for (status, standing) in [
+            ("completed", "proven"),
+            ("invalid", "refused"),
+            ("doubleSpend", "refused"),
+            ("nosend", "open"),
+            ("unsent", "open"),
+            ("sending", "open"),
+            ("unprocessed", "open"),
+            ("unmined", "open"),
+            ("unknown", "open"),
+            ("unconfirmed", "open"),
+            ("callback", "open"),
+            ("reorg", "open"),
+            ("unfail", "open"),
+        ] {
+            let txid = format!("s-{status}");
+            stand(&txid, status, "{}");
+            assert_eq!(read(&txid), (standing.to_string(), status.to_string()));
+        }
+        // A take recorded counts while the request is in flight, and only then.
+        for (status, standing) in [
+            ("unmined", "taken"),
+            ("unknown", "taken"),
+            ("unconfirmed", "taken"),
+            ("callback", "taken"),
+            ("reorg", "taken"),
+            ("unsent", "open"),
+            ("nosend", "open"),
+            ("unprocessed", "open"),
+            ("invalid", "refused"),
+            ("completed", "proven"),
+        ] {
+            let txid = format!("t-{status}");
+            stand(&txid, status, "attempted 3 times");
+            assert_eq!(take(&txid), 1);
+            assert_eq!(read(&txid).0, standing, "{status}");
+        }
+        // The take is kept under its own key: a history that was not an
+        // object is kept under `previous`, and the bounded notes are not
+        // where it lives.
+        let history: String = conn
+            .query_row(
+                "SELECT history FROM proven_tx_reqs WHERE txid = 't-unmined'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let history: serde_json::Value = serde_json::from_str(&history).unwrap();
+        assert_eq!(history["previous"], "attempted 3 times");
+        assert_eq!(history["broadcastTaken"]["by"], "internalizeAction");
+        // A stored proof is read as proven whatever the request's status.
+        stand("p", "unsent", "{}");
+        conn.execute(
+            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES ('p', 1, 0, 'b', 'r', x'00', x'00')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read("p").0, "proven");
     }
 }

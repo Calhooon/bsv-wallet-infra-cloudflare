@@ -104,6 +104,15 @@ pub(crate) const APPEND_NOTE_SQL: &str = "UPDATE proven_tx_reqs SET updated_at =
              THEN json_extract(history, '$.notes') ELSE '[]' END) - 31 \
         UNION ALL SELECT ?)))) WHERE txid = ?";
 
+/// A broadcaster's take of the txid (its answer to this server's own send,
+/// or the second source's word that the network holds it), kept under the
+/// history's own `broadcastTaken` key, never among the bounded notes.
+/// Binds: when, by (the method or task that read the take), txid.
+pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = json_set(\
+    CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
+         ELSE json_object('previous', history) END, \
+    '$.broadcastTaken', json_object('when', ?, 'by', ?)) WHERE txid = ?";
+
 pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value) -> Result<()> {
     Query::new(APPEND_NOTE_SQL)
         .bind(note.to_string())

@@ -4,6 +4,52 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.7.10, 2026-12-08: an incoming payment with no proof is credited by a broadcaster's answer or a recorded take
+
+### Changed
+
+- **An incoming payment with no proof is credited by a broadcaster's answer
+  to this server's own send, or by an earlier recorded take or proof,
+  whichever user's action first held the transaction.** When
+  `internalizeAction` takes a transaction that carries no proof and a
+  broadcast request for its txid already stands, the request is read first:
+  - **proven** (the request `completed`, or a proof stored for the txid):
+    answered from the record, nothing sent;
+  - **taken**: a broadcaster's take recorded on the request
+    (`broadcastTaken` in its history) while the request is in flight
+    (`unmined`, `unknown`, `unconfirmed`, `callback`, `reorg`): answered from
+    the record, nothing sent;
+  - **refused** (`invalid`, `doubleSpend`): refused `-32602`, "Transaction
+    {txid} rejected by network (invalid tx | double-spend): ...", nothing
+    sent; the caller's own row is `failed` and its outputs not offered, as for
+    any transaction the network refuses;
+  - a refusal held on the request: answered with the held refusal;
+  - **every other state** (`nosend`, `unsent`, `sending`, `unprocessed`, a
+    request in flight with no take recorded, any other): the call sends the
+    transaction to the broadcaster itself and answers by the outcome, exactly
+    as for a transaction it has never seen.
+- **What a send of a standing request leaves.** Taken: the request is
+  `unmined` with the take recorded, and the rows of the transaction that were
+  waiting on a send (`nosend`, `sending`, `unprocessed`) are `unproven`, as
+  the monitor's send leaves them; the user whose action made the request then
+  sees that action as sent and awaiting its proof, and can no longer abort it.
+  No verdict, or a policy hint: a `nosend` request is queued `unsent` for the
+  monitor's next send. Refused by the network: the standing request and every
+  other user's rows are left as they are; only the caller's own row is failed.
+- **A broadcaster's take is recorded on the request** under the history's own
+  `broadcastTaken` key (`{when, by}`, never among the bounded notes) wherever
+  this server reads one: `internalizeAction`'s own send (or the second
+  source's word that the network holds the transaction), `processAction`'s
+  send, and the monitor's send. A request in flight with no take recorded is
+  sent again by the next user's payment; the broadcaster's "already known" is
+  a take.
+- No migration, no new setting, binding or scheduled task. A caller that
+  presents a transaction whose broadcast request stands refused is answered
+  `-32602`; a host changes nothing.
+- **Tests.** `tests/worker_tracker_rule.mjs` drives two users and a counting
+  broadcaster through each standing state (`st1` to `st11`); a native test
+  reads the standing request's classes over the real migrations.
+
 ## 0.7.9, 2026-11-28: bsv-rs 0.8.15
 
 ### Changed
