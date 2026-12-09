@@ -130,6 +130,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid, net_status
                     )));
                 }
+                // The second source answered the txid's entry with an error:
+                // the abort is refused as for a transaction it knows.
+                if net_status == "error" {
+                    return Err(Error::ValidationError(format!(
+                        "Cannot abort: the second source answered transaction {} with an error; ask again later",
+                        txid
+                    )));
+                }
             }
         }
 

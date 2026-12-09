@@ -874,7 +874,7 @@ try {
 // fixture's user) holds the transaction first, in each state its request can stand in; user B
 // then internalizes it. The fixture's settings; the broadcaster stub counts every submission.
 let heldArcade = 'accept', heldPosts = 0
-const heldKnown = new Set()
+const heldKnown = new Set(), heldWocError = new Set()
 const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -895,7 +895,7 @@ const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.tes
   }
   if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
     const { txids } = JSON.parse(await request.text())
-    return json(txids.map(t => heldKnown.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
+    return json(txids.map(t => heldKnown.has(t) ? { txid: t } : heldWocError.has(t) ? { txid: t, error: 'fixture: no answer' } : { txid: t, error: 'unknown' }))
   }
   return new Response('not found', { status: 404 })
 })
@@ -1068,20 +1068,22 @@ try {
   // call reads it where it rests and never posts it.
   const atRestBucket = await held.mf.getR2Bucket('BEEF_AT_REST')
   const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b }
-  const largePayment = n => {
+  // `extra` more outputs follow the first; the funding's 1,000 satoshis are shared among them.
+  const largePayment = (n, extra = 0) => {
+    const value = Buffer.alloc(8); value.writeUInt32LE(Math.floor(1000 / (1 + extra)))
     const funding = raw(Buffer.alloc(32, n), 0x51, n)
     const carrier = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d]), u16(5000), Buffer.alloc(5000, 0x5a)])
-    const subject = Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([2]), Buffer.from('e803000000000000', 'hex'), Buffer.from([1, 0x51]), Buffer.alloc(8), Buffer.from([0xfd]), u16(carrier.length), carrier, u32(n + 1)])
+    const subject = Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([2 + extra]), ...Array.from({ length: 1 + extra }, () => Buffer.concat([value, Buffer.from([1, 0x51])])), Buffer.alloc(8), Buffer.from([0xfd]), u16(carrier.length), carrier, u32(n + 1)])
     roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
     const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
     assert.ok(atomic.length > 4096)
     return { atomic, subject, t: txid(subject) }
   }
-  const presentAtRestB = async (n, atomic) => {
+  const presentAtRestB = async (n, atomic, index = 0) => {
     const key = `fixture/at-rest-${n}.beef`
     const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
     const before = heldPosts
-    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n}`).toString('base64'), senderIdentityKey: sender } }], description: 'payment at rest', labels: [], seekPermission: false }])
+    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'payment at rest', labels: [], seekPermission: false }])
     return { r, posts: heldPosts - before }
   }
   const leftToMonitor = (r, posts, t) => {
@@ -1174,6 +1176,51 @@ try {
     assert.equal((await rowOf(t, userB)).spendable, 1)
     assert.deepEqual(await reqOf(t), { status: 'nosend', taken: false })
     assert.deepEqual(await rowOf(t, userA), { tx: 'nosend', spendable: null })
+  })
+  await check('st20 a payment at rest the second source does not know, and its request cannot be written: B\'s call answers the error, nothing sent; B\'s output not offered', async () => {
+    heldArcade = 'accept'
+    const n = 5290, { atomic, t } = largePayment(n)
+    await held.exec(`CREATE TRIGGER fixture_req_insert_errs BEFORE INSERT ON proven_tx_reqs WHEN NEW.txid = '${t}' BEGIN SELECT RAISE(ABORT, 'fixture: the store errs'); END`)
+    let answer
+    try { answer = await presentAtRestB(n, atomic) } finally { await held.exec('DROP TRIGGER fixture_req_insert_errs') }
+    assert.ok(answer.r.error, JSON.stringify(answer.r)); assert.equal(answer.posts, 0, 'submissions in B\'s call')
+    assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 0 })
+  })
+  await check('st21 B presents a payment at rest the second source does not know, then presents it again naming another output: a merge, nothing sent; neither output offered', async () => {
+    heldArcade = 'accept'
+    const n = 5300, { atomic, t } = largePayment(n, 1)
+    const first = await presentAtRestB(n, atomic)
+    leftToMonitor(first.r, first.posts, t)
+    const { r, posts } = await presentAtRestB(n, atomic, 1)
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual([r.result.accepted, r.result.isMerge], [true, true]); assert.equal(posts, 0)
+    const offered = await held.db.prepare('SELECT vout, spendable FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()
+    assert.deepEqual(offered.results.map(o => [o.vout, o.spendable]), [[0, 0], [1, 0]])
+  })
+  for (const [label, n] of [['taken by the broadcaster', 5310], ['proven (completed, its proof stored)', 5320]]) {
+    await check(`st22 B presents a payment whose request is ${label}, then presents it again naming another output: a merge, nothing sent; both outputs offered`, async () => {
+      heldArcade = 'accept'
+      const { atomic, txid: t } = payment(n, 0x51, 2)
+      if (n === 5320) {
+        const subject = raw(hash(raw(Buffer.alloc(32, n), 0x51, n)), 0x51, n + 1, 2)
+        await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'completed')", t, subject)
+        await held.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 900700, 0, ?, ?, ?, ?)", t, 'cd'.repeat(32), 'ab'.repeat(32), Buffer.from([0]), subject)
+      }
+      const first = await internalize(rpcB, n, atomic)
+      assert.ok(first.result, JSON.stringify(first)); assert.equal(first.result.isMerge, false)
+      const before = heldPosts
+      const r = await internalize(rpcB, n, atomic, 1)
+      assert.ok(r.result, JSON.stringify(r)); assert.deepEqual([r.result.accepted, r.result.isMerge], [true, true]); assert.equal(heldPosts - before, 0)
+      const offered = await held.db.prepare('SELECT vout, spendable FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()
+      assert.deepEqual(offered.results.map(o => [o.vout, o.spendable]), [[0, 1], [1, 1]])
+    })
+  }
+  await check('st23 A aborts its own nosend transaction and the second source answers its entry with an error: the abort is refused; A\'s row and its input as they were', async () => {
+    const s = await held.seed(9, false, 'nosend')
+    heldWocError.add(s.txid)
+    const r = await held.rpc('abortAction', [{}, { reference: s.reference }])
+    assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, /Cannot abort/)
+    assert.equal((await held.row(s)).tx_status, 'nosend')
+    await held.locked(s)
   })
 } finally { await held.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)

@@ -334,24 +334,24 @@ const INTERNALIZE_EXISTING_OUTPUTS_SQL: &str = "SELECT output_id, user_id, trans
 /// nothing (`changes == 0`) and the output is merged onto that row. The
 /// script follows by a second statement (the blob store needs the row's id).
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, derivation_prefix, derivation_suffix, sender_identity_key,
-/// created_at, updated_at.
+/// script_length, spendable, derivation_prefix, derivation_suffix,
+/// sender_identity_key, created_at, updated_at.
 const INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         derivation_prefix, derivation_suffix, sender_identity_key, \
         provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', 1, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', ?, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
 /// A basket insertion's outputs row, under the same key and the same rule.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, custom_instructions, created_at, updated_at.
+/// script_length, spendable, custom_instructions, created_at, updated_at.
 const INTERNALIZE_INSERT_BASKET_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         custom_instructions, provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', 1, 0, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', ?, 0, ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
 /// The subject's proof request. `proven_tx_reqs.txid` is unique: when a
@@ -376,9 +376,10 @@ enum PostOutcome {
     /// queued `unsent` for the monitor's re-announce.
     PolicyHeld,
     /// A BEEF at rest the second source does not know, or gives no answer
-    /// for: never posted from the request; the outputs are not offered under
-    /// either INTERNALIZE_ZERO_CONF setting, the inputs are given back, and
-    /// the req is queued `unsent` for the monitor's send.
+    /// for: never posted from the request; the outputs are held until the
+    /// monitor's send of it is taken or its proof is stored, the inputs are
+    /// given back, and a request this call writes, or a standing `nosend`
+    /// one, is queued `unsent` for the monitor's send.
     Queued,
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source could not be asked (an error): the rows are held, as a
@@ -796,6 +797,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 return Err(Error::ValidationError(answer));
             }
         }
+        // What this call writes is offered (spendable 1) unless it merges,
+        // with no proof of its own, onto a row that is not `completed` and
+        // whose request records neither a proof nor a broadcaster's take:
+        // then a new or re-basketed output is written held, as the
+        // presentation that wrote the row left it. A first presentation is
+        // decided at step 10.
+        let offer: i64 = match &existing_tx {
+            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
+                i64::from(self.standing_req_offers(&txid).await?)
+            }
+            _ => 1,
+        };
 
         // Step 4: Extract and validate output specifications
         let mut outputs_data: Vec<OutputData> = Vec::new();
@@ -1099,12 +1112,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             // 2026-07-08 resurrection incident.
                             r#"UPDATE outputs
                             SET basket_id = ?, type = 'P2PKH', change = 1,
-                                spendable = CASE WHEN spent_by IS NULL THEN 1 ELSE spendable END,
+                                spendable = CASE WHEN spent_by IS NULL AND ? = 1 THEN 1 ELSE spendable END,
                                 derivation_prefix = ?, derivation_suffix = ?,
                                 sender_identity_key = ?, custom_instructions = NULL, updated_at = ?
                             WHERE output_id = ? AND (basket_id IS NOT NULL OR spent_by IS NULL)"#,
                         )
                         .bind(change_basket_id)
+                        .bind(offer)
                         .bind(payment.derivation_prefix.as_str())
                         .bind(payment.derivation_suffix.as_str())
                         .bind(payment.sender_identity_key.as_str())
@@ -1131,6 +1145,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
+                            .bind(offer)
                             .bind(payment.derivation_prefix.as_str())
                             .bind(payment.derivation_suffix.as_str())
                             .bind(payment.sender_identity_key.as_str())
@@ -1231,6 +1246,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
+                            .bind(offer)
                             .bind(insertion.custom_instructions.as_deref())
                             .bind(now)
                             .bind(now)
@@ -1306,8 +1322,25 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 {
                     Ok(post) => post,
                     Err(e) => {
-                        // The call answers the first error; a restore that
-                        // also fails is logged.
+                        // No take: the call answers the first error with
+                        // nothing of this call offered and the inputs given
+                        // back; a demotion or a restore that also fails is
+                        // logged.
+                        if let Err(demote_err) = Query::new(
+                            "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?",
+                        )
+                        .bind(now)
+                        .bind(transaction_id)
+                        .bind(user_id)
+                        .execute(self.db)
+                        .await
+                        {
+                            worker::console_error!(
+                                "internalize: outputs of txid={} not held after an error: {}",
+                                txid,
+                                demote_err
+                            );
+                        }
                         if let Err(restore_err) = self
                             .restore_internalized_inputs(&input_transitions, now)
                             .await
@@ -1322,8 +1355,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     }
                 };
                 // Every outcome but a take gives back what step 7b
-                // transitioned: the refusals, the policy hold and the
-                // transient fault under either INTERNALIZE_ZERO_CONF setting.
+                // transitioned: the refusals, the policy hold, a payment at
+                // rest queued for the monitor's send, and the transient fault
+                // whatever INTERNALIZE_ZERO_CONF says.
                 // The restore and the steps after it are independent: when the
                 // restore errs, the credit of a transaction that was not taken
                 // is still taken back below, and the call then answers the
@@ -1667,6 +1701,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .fetch_optional(self.db)
             .await?;
         Ok(row.and_then(|r| r.proven_tx_id.map(|id| id as i64)))
+    }
+
+    /// Whether the request standing for the txid records a proof or a
+    /// broadcaster's take (`STANDING_REQ_SQL`'s `proven`, `taken`).
+    async fn standing_req_offers(&self, txid: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct OffersRow {
+            standing: String,
+        }
+        let row: Option<OffersRow> = Query::new(STANDING_REQ_SQL)
+            .bind(txid)
+            .fetch_optional(self.db)
+            .await?;
+        Ok(row.is_some_and(|r| r.standing == "proven" || r.standing == "taken"))
     }
 
     /// Returns what the broadcast left: anything but `Sent` marks the outputs
@@ -3140,6 +3188,7 @@ mod tests {
                                 self.vout,
                                 ONE_SATS,
                                 25i64,
+                                1i64,
                                 "prefix",
                                 "suffix",
                                 "02cc",
@@ -3515,6 +3564,7 @@ mod tests {
                     vout,
                     ONE_SATS,
                     1i64,
+                    1i64,
                     Option::<&str>::None,
                     "t",
                     "t"
@@ -3538,8 +3588,8 @@ mod tests {
         let orphan = conn.execute(
             INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
             rusqlite::params![
-                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, "p", "s", "02cc",
-                "t", "t"
+                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, 1i64, "p", "s",
+                "02cc", "t", "t"
             ],
         );
         assert!(orphan.is_err());
@@ -3769,6 +3819,7 @@ mod tests {
                 0,
                 1000,
                 25,
+                1,
                 "p",
                 "s",
                 "02cc",
