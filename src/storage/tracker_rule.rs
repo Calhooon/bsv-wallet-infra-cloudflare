@@ -116,8 +116,9 @@ pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = j
 /// Why a broadcast request was marked refused (`invalid`, `doubleSpend`),
 /// under the history's own `refusal` key: `{when, by, outcome, detail,
 /// secondSource}`. `outcome` is `invalidTx`, `doubleSpend` or `aborted`;
-/// `detail` the broadcaster's or the check's words, at most
-/// `REFUSAL_DETAIL_MAX` characters; `secondSource` what the second source
+/// `detail` the broadcaster's words as `kept_words` keeps them, the check's
+/// or the monitor's, at most `REFUSAL_DETAIL_MAX` characters, none for an
+/// abort; `secondSource` what the second source
 /// answered, where it was asked. Written only onto the request the mark
 /// itself moved: its status is the mark's and its `updated_at` the mark's own.
 /// Binds: when, by, outcome, detail, second_source, txid, status, updated_at.
@@ -129,6 +130,81 @@ pub(crate) const RECORD_REFUSAL_SQL: &str = "UPDATE proven_tx_reqs SET history =
 
 /// The most characters of a refusal's `detail`.
 pub(crate) const REFUSAL_DETAIL_MAX: usize = 512;
+
+/// The most characters kept of a broadcaster's words.
+pub(crate) const KEPT_WORDS_MAX: usize = 160;
+
+/// What is kept of a broadcaster's or a second source's words: its status
+/// word and its short reason. From an answer in JSON, only its own
+/// top-level `txStatus`, `status`, `title`, `error`, `detail`, `extraInfo`,
+/// `reason` and `message`. A URL is kept without its query or fragment; a
+/// word that names a token, a key, a secret, a signature, a cookie, an
+/// authorization or a header is dropped with the word after it; a word that
+/// carries `=`, `?` or `&`, or is longer than 24 characters, is dropped. At
+/// most `KEPT_WORDS_MAX` characters.
+pub(crate) fn kept_words(text: &str) -> String {
+    const OWN_FIELDS: [&str; 8] = [
+        "txStatus",
+        "status",
+        "title",
+        "error",
+        "detail",
+        "extraInfo",
+        "reason",
+        "message",
+    ];
+    const NAMES: [&str; 9] = [
+        "token",
+        "key",
+        "secret",
+        "signature",
+        "cookie",
+        "authorization",
+        "bearer",
+        "password",
+        "x-",
+    ];
+    let mut words: Vec<String> = Vec::new();
+    let push_words = |part: &str, words: &mut Vec<String>| {
+        let mut skip_next = false;
+        for word in part.split_whitespace() {
+            // A URL without its query or fragment.
+            let w = match word.find("://") {
+                Some(at) => &word[..word[at..].find(['?', '#']).map_or(word.len(), |e| at + e)],
+                None => word,
+            };
+            let lower = w.to_lowercase();
+            let names = NAMES.iter().any(|n| lower.contains(n));
+            if std::mem::take(&mut skip_next) || names {
+                skip_next = names;
+                continue;
+            }
+            let core = w.trim_matches(|c: char| !c.is_alphanumeric());
+            if !w.contains("://") && (w.contains(['=', '?', '&']) || core.chars().count() > 24) {
+                continue;
+            }
+            words.push(w.to_string());
+        }
+    };
+    let json_at = text.find('{');
+    let parsed = json_at.and_then(|at| {
+        serde_json::from_str::<serde_json::Map<String, Value>>(&text[at..text.rfind('}')? + 1]).ok()
+    });
+    match (json_at, parsed) {
+        (Some(at), Some(own)) => {
+            push_words(&text[..at], &mut words);
+            for field in OWN_FIELDS {
+                match own.get(field) {
+                    Some(Value::String(v)) => push_words(v, &mut words),
+                    Some(Value::Number(n)) => words.push(n.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        _ => push_words(text, &mut words),
+    }
+    words.join(" ").chars().take(KEPT_WORDS_MAX).collect()
+}
 
 /// The binds of `RECORD_REFUSAL_SQL` for the mark of `txid` to `status` at
 /// `when` (the mark's own `updated_at`).
@@ -287,6 +363,21 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
 mod tests {
     use super::*;
     use bsv_sdk::script::{LockingScript, UnlockingScript};
+
+    #[test]
+    fn a_broadcasters_words_keep_the_status_word_and_the_short_reason_alone() {
+        let echoed = r#"Arcade submit HTTP 400: {"error":"local structural refusal","request":{"url":"https://arcade.test/tx?callbackToken=abc","headers":{"X-CallbackToken":"abc"}}}"#;
+        assert_eq!(
+            kept_words(echoed),
+            "Arcade submit HTTP 400: local structural refusal"
+        );
+        let plain = "ARC 461 : Malformed X-CallbackToken: abc Authorization: Bearer abc https://h.test/v1/tx?token=abc k=v deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        assert_eq!(
+            kept_words(plain),
+            "ARC 461 : Malformed https://h.test/v1/tx"
+        );
+        assert!(kept_words(&"word ".repeat(100)).chars().count() <= KEPT_WORDS_MAX);
+    }
     use bsv_sdk::transaction::TransactionInput;
 
     fn subject(unlock: &[u8]) -> Transaction {

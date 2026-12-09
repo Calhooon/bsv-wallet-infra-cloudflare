@@ -850,11 +850,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // wallet payment keeps its spendable, as the presentation that wrote
         // the row left it. A first presentation is decided at step 10.
         //
-        // A merge with no proof onto a row for which no broadcast request
-        // stands at all (a first presentation whose request was never
-        // written) is decided as a first presentation is: what it writes is
-        // offered, and step 10's send-or-hold writes the request and sends
-        // the transaction or queues it.
+        // A merge with no proof onto a row that is not `completed`, for whose
+        // txid no broadcast request stands, goes through step 10's
+        // send-or-hold as a first presentation does: the request is written
+        // and the transaction sent or queued. What it writes that the
+        // monitor frees is held, and stays held until the take offers it.
         let heal = match &existing_tx {
             Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
                 Query::new(REQ_STANDS_SQL)
@@ -866,7 +866,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             _ => false,
         };
         let offer: i64 = match &existing_tx {
-            _ if heal => 1,
+            _ if heal => 0,
             Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
                 i64::from(self.standing_req_offers(&txid).await?)
             }
@@ -1436,10 +1436,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
-                // A presentation that heals one whose request was never
-                // written: at the take, the outputs the monitor frees are
-                // offered, as the monitor's take offers them (best-effort,
-                // as every write after a take is).
+                // A merge that writes the broadcast request: at the take,
+                // the outputs the monitor frees are offered, as the
+                // monitor's take offers them (best-effort, as every write
+                // after a take is).
                 if heal && post == PostOutcome::Sent {
                     let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
                         .bind(now)
@@ -1539,7 +1539,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             return Err(e);
                         }
                     }
-                } else if post == PostOutcome::Transient {
+                } else if post == PostOutcome::Transient && !heal {
                     worker::console_log!(
                         "internalize: broadcast ServiceError for {} but INTERNALIZE_ZERO_CONF=true — keeping outputs spendable (0-conf)",
                         txid
@@ -1895,7 +1895,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
-        // Broadcast the FULL BEEF (not just raw_tx) to ensure ARC/TAAL receive
+        // Broadcast the FULL BEEF (not just raw_tx) to ensure ARC receives
         // the complete ancestor chain with their proofs. Broadcasting only the
         // raw tx causes the orphan-mempool problem: if any parent hasn't yet
         // propagated to a given miner's mempool, the child gets dropped into
@@ -1963,6 +1963,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 PostOutcome::Sent
             }
             Err(crate::services::BroadcastError::DoubleSpend(msg)) => {
+                let msg = super::tracker_rule::kept_words(&msg);
                 // Double-spend verdict from ARC. CHAIN-TRUTH GATE first
                 // (review H2): an old-but-mined tx re-validated fresh can
                 // come back "inputs missing/spent" — spent by ITSELF. Only
@@ -1998,6 +1999,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             }
             Err(crate::services::BroadcastError::InvalidTx(msg)) => {
+                let msg = super::tracker_rule::kept_words(&msg);
                 // Same chain-truth gate + compensation as the double-spend
                 // arm (audit C1 + review H2).
                 match self.network_knows_txid(txid).await {
@@ -4631,9 +4633,10 @@ mod tests {
             .collect()
     }
 
-    /// The monitor's double-spend mark, then its record: the record lands on
-    /// the request the mark moved, bounded; a request marked at another time
-    /// keeps the record it had.
+    /// `RECORD_REFUSAL_SQL` after a mark: the record lands on the request the
+    /// mark moved, bounded; a request marked at another time keeps the record
+    /// it had. (The monitor's own marks and records run in the Worker suite
+    /// `tests/worker_tracker_rule.mjs`, mk12 and st17.)
     #[test]
     fn a_refusal_is_recorded_on_the_request_its_mark_moved() {
         use super::super::tracker_rule::{refusal_record, RECORD_REFUSAL_SQL, REFUSAL_DETAIL_MAX};
@@ -4688,7 +4691,7 @@ mod tests {
         );
         assert_eq!(history("b")["refusal"]["by"], "earlier");
 
-        // The unfail pass's mark of a request the network does not know.
+        // A mark of a request held unfail that the network does not know.
         conn.execute_batch(
             "INSERT INTO proven_tx_reqs (proven_tx_req_id, txid, status, history, raw_tx) VALUES (3, 'c', 'unfail', 'attempted', x'00');",
         )

@@ -10,7 +10,8 @@ use serde::Deserialize;
 // Constants
 // =============================================================================
 
-const ARC_ENDPOINTS: &[&str] = &["https://arc.taal.com", "https://arc.gorillapool.io"];
+/// The ARC hosts asked: arc.gorillapool.io alone.
+const ARC_ENDPOINTS: &[&str] = &["https://arc.gorillapool.io"];
 
 // =============================================================================
 // ARC API response types
@@ -250,65 +251,63 @@ fn process_broadcast_response(
     status: u16,
     text: &str,
 ) -> std::result::Result<BroadcastResult, BroadcastResponseError> {
-    if is_already_known(text) {
-        return Ok(BroadcastResult {
-            txid: String::new(),
-            tx_status: "SEEN_ON_NETWORK".to_string(),
-            seen_on_network: true,
-        });
-    }
-
-    if status == 466 {
-        return Err(BroadcastResponseError::DoubleSpend(format!(
-            "ARC {} : {}",
+    // A refusal or a take is read from an ARC answer's own fields alone: its
+    // JSON object, and on a 4xx or 5xx ARC's own status (460 to 475) in it.
+    // Any other page is no answer from this host, whatever its words.
+    let answer = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).ok();
+    let own_words = answer
+        .as_ref()
+        .map(|a| {
+            ["txStatus", "title", "detail", "extraInfo"]
+                .iter()
+                .filter_map(|k| a.get(*k).and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let no_answer = || {
+        BroadcastResponseError::TryNext(format!(
+            "ARC {} : no ARC answer: {}",
             status,
-            &text[..std::cmp::min(200, text.len())]
-        )));
-    }
+            text.chars().take(200).collect::<String>()
+        ))
+    };
+    let taken = || BroadcastResult {
+        txid: String::new(),
+        tx_status: "SEEN_ON_NETWORK".to_string(),
+        seen_on_network: true,
+    };
 
-    if matches!(status, 461..=463) {
-        if is_double_spend_body(text) {
-            return Err(BroadcastResponseError::DoubleSpend(format!(
-                "ARC {} : {}",
-                status,
-                &text[..std::cmp::min(200, text.len())]
-            )));
+    if !(200..300).contains(&status) {
+        let Some(code) = answer
+            .as_ref()
+            .and_then(|a| a.get("status"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|c| (460..=475).contains(c))
+        else {
+            return Err(no_answer());
+        };
+        if is_already_known(&own_words) {
+            return Ok(taken());
         }
-        return Err(BroadcastResponseError::InvalidTx(format!(
+        let said = format!(
             "ARC {} : {}",
-            status,
-            &text[..std::cmp::min(200, text.len())]
-        )));
-    }
-
-    if (400..500).contains(&status) {
-        if is_double_spend_body(text) {
-            return Err(BroadcastResponseError::DoubleSpend(format!(
-                "ARC {} : {}",
-                status,
-                &text[..std::cmp::min(200, text.len())]
-            )));
+            code,
+            own_words.chars().take(200).collect::<String>()
+        );
+        if code == 466 || is_double_spend_body(&own_words) {
+            return Err(BroadcastResponseError::DoubleSpend(said));
         }
-        if is_invalid_tx_body(text) {
-            return Err(BroadcastResponseError::InvalidTx(format!(
-                "ARC {} : {}",
-                status,
-                &text[..std::cmp::min(200, text.len())]
-            )));
+        if matches!(code, 461..=463) || is_invalid_tx_body(&own_words) {
+            return Err(BroadcastResponseError::InvalidTx(said));
         }
-        return Err(BroadcastResponseError::TryNext(format!(
-            "ARC {} : {}",
-            status,
-            &text[..std::cmp::min(200, text.len())]
-        )));
+        return Err(BroadcastResponseError::TryNext(said));
     }
-
-    if status >= 500 {
-        return Err(BroadcastResponseError::TryNext(format!(
-            "ARC {} : {}",
-            status,
-            &text[..std::cmp::min(200, text.len())]
-        )));
+    if answer.is_none() {
+        return Err(no_answer());
+    }
+    if is_already_known(&own_words) {
+        return Ok(taken());
     }
 
     let resp: ArcBroadcastResponse = serde_json::from_str(text)
@@ -403,10 +402,8 @@ fn process_proof_response(
 ///   - TryNext / transport error → wait for the other endpoint.
 ///   - All failed → ServiceError with all collected reasons.
 ///
-/// Why parallel: TAAL ARC frequently waits 10-15s for SEEN_ON_NETWORK
-/// confirmation. GorillaPool sees propagation independently. Racing them
-/// drops user-perceived latency to the faster endpoint with no semantic
-/// change — both are still asked to wait for SEEN_ON_NETWORK.
+/// Every endpoint asked is asked to wait for SEEN_ON_NETWORK; with more
+/// than one, the first to answer decides.
 async fn arc_broadcast_with_failover(
     provider: &ArcProvider,
     json_body: &str,
@@ -690,8 +687,9 @@ mod tests {
 
     #[test]
     fn test_broadcast_http_466_double_spend() {
+        let body = r#"{"status":466,"title":"Conflicting tx found","txid":"abc123"}"#;
         assert!(matches!(
-            process_broadcast_response(466, "conflict"),
+            process_broadcast_response(466, body),
             Err(BroadcastResponseError::DoubleSpend(_))
         ));
     }
@@ -707,8 +705,9 @@ mod tests {
 
     #[test]
     fn test_broadcast_http_462_invalid_tx() {
+        let body = r#"{"status":462,"title":"Invalid inputs","extraInfo":"script error"}"#;
         assert!(matches!(
-            process_broadcast_response(462, "script error"),
+            process_broadcast_response(462, body),
             Err(BroadcastResponseError::InvalidTx(_))
         ));
     }
@@ -730,9 +729,63 @@ mod tests {
     }
 
     #[test]
-    fn test_broadcast_already_known_at_400() {
-        let result = process_broadcast_response(400, "txn-already-known").unwrap();
+    fn test_broadcast_already_known_in_an_arc_answer() {
+        let body =
+            r#"{"status":461,"title":"Malformed transaction","extraInfo":"txn-already-known"}"#;
+        let result = process_broadcast_response(461, body).unwrap();
         assert!(result.seen_on_network);
+    }
+
+    /// The hosts asked: arc.gorillapool.io alone.
+    #[test]
+    fn the_hosts_asked_are_gorillapool_alone() {
+        assert_eq!(ARC_ENDPOINTS, &["https://arc.gorillapool.io"]);
+    }
+
+    /// A 4xx or 5xx that is not an ARC answer (its JSON with ARC's own status)
+    /// is no answer from that host, whatever its words.
+    #[test]
+    fn a_page_that_is_not_an_arc_answer_is_no_answer_whatever_its_words() {
+        let words = "A page of words: double spend txn-mempool-conflict \
+                     txn-already-known mandatory-script-verify-flag-failed";
+        let json_page = r#"{"status":410,"detail":"double spend txn-already-known mandatory-script-verify-flag-failed"}"#;
+        for status in [400, 404, 410, 461, 462, 466, 500, 503] {
+            for body in [words, json_page, "", "<html>double spend</html>"] {
+                assert!(
+                    matches!(
+                        process_broadcast_response(status, body),
+                        Err(BroadcastResponseError::TryNext(_))
+                    ),
+                    "{status} {body}"
+                );
+            }
+        }
+        // A 2xx whose words alone say "already known" is not a take.
+        assert!(matches!(
+            process_broadcast_response(200, "txn-already-known"),
+            Err(BroadcastResponseError::TryNext(_))
+        ));
+    }
+
+    /// A refusal is read from an ARC answer's own fields.
+    #[test]
+    fn an_arc_refusal_in_its_own_fields_is_a_refusal() {
+        let double =
+            r#"{"status":461,"title":"Malformed transaction","extraInfo":"txn-mempool-conflict"}"#;
+        assert!(matches!(
+            process_broadcast_response(461, double),
+            Err(BroadcastResponseError::DoubleSpend(_))
+        ));
+        let invalid = r#"{"status":463,"title":"Malformed transaction","detail":"mandatory-script-verify-flag-failed"}"#;
+        assert!(matches!(
+            process_broadcast_response(463, invalid),
+            Err(BroadcastResponseError::InvalidTx(_))
+        ));
+        let fee = r#"{"status":465,"title":"Fee too low","detail":"fee too low"}"#;
+        assert!(matches!(
+            process_broadcast_response(465, fee),
+            Err(BroadcastResponseError::TryNext(_))
+        ));
     }
 
     #[test]

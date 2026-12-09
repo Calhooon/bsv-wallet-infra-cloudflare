@@ -705,9 +705,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
         bench.done();
 
+        // With `sendWith` companions (each queued for the monitor's send), a
+        // taken send answers no `notDelayedResults`: the reference's own
+        // storage sends the companions with it and answers each `unproven`
+        // and `success`, which its wallet reads as no review.
+        let taken_with_companions =
+            sent_word == Some(ReviewActionResultStatus::Success) && !args.send_with.is_empty();
         Ok(StorageProcessActionResults {
             send_with_results: Some(send_results),
-            not_delayed_results: sent_word.map(|status| {
+            not_delayed_results: sent_word.filter(|_| !taken_with_companions).map(|status| {
                 vec![ReviewActionResult {
                     txid: provided_txid.to_string(),
                     status,

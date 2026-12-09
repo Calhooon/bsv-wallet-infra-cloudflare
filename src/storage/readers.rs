@@ -279,13 +279,13 @@ pub struct GetAnalyticsSummaryArgs {
 
 const VALID_OUTPUT_STATUSES: &str = "'completed', 'unproven', 'nosend', 'sending'";
 
-/// Status set for BALANCE computation — excludes 'nosend' (deliberately
-/// unbroadcast txs are not money until sent; TS specOpWalletBalance parity).
 /// The reference's `listActions` label that lists failed actions
 /// (`specOpFailedActions`, `wallet-toolbox/src/sdk/types.ts`).
 pub const SPEC_OP_FAILED_ACTIONS: &str =
     "97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153";
 
+/// Status set for BALANCE computation — excludes 'nosend' (deliberately
+/// unbroadcast txs are not money until sent; TS specOpWalletBalance parity).
 const BALANCE_OUTPUT_STATUSES: &str = "'completed', 'unproven', 'sending'";
 
 impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'a, B> {

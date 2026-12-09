@@ -760,7 +760,7 @@ try {
     const r = refusal(await unchanged('mk9', () => take(withParent(c, subject), 311)))
     // The refusal's code and text, byte for byte, and its member beside them.
     assert.equal(r.error.code, -32602)
-    assert.equal(r.error.message, `Transaction ${txid(subject)} rejected by network (invalid tx): Arcade submit HTTP 400: {"error":"local fixture structural refusal"}`)
+    assert.equal(r.error.message, `Transaction ${txid(subject)} rejected by network (invalid tx): Arcade submit HTTP 400: local fixture structural refusal`)
     assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: txid(subject), refusal: 'invalidTx' })
     assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
     assert.equal(await callerBalance(), balance)
@@ -797,7 +797,7 @@ try {
     assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.satoshis], [true, true, 0])
     assert.equal(await callerBalance(), held.balance + 1000)
   })
-  await check('mk12 a held transaction failed by its request\'s own road (a confirmed double spend at the monitor\'s escalation): its rows `failed`, its output never offered; presented again, refused', async () => {
+  await check('mk12 a held transaction failed by its request\'s own road (a confirmed double spend at the monitor\'s escalation): its rows `failed`, its output never offered, the request\'s refusal recorded (by monitor, doubleSpend, spenderKnown); presented again, refused', async () => {
     markArcade = 'invalid'; markWoc = 'error'
     const c = await coin(321); const subject = spendOf(c, 322), t = txid(subject)
     refusal(await take(withParent(c, subject), 321))
@@ -811,6 +811,8 @@ try {
     const response = await marks.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', marks.base), { method: 'POST' })
     assert.equal(response.status, 200, await response.text())
     assert.deepEqual({ ...(await heldRows(t)), hold: null }, { tx: 'failed', spendable: 0, req: 'doubleSpend', hold: null })
+    const record = JSON.parse((await marks.db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()).history || '{}').refusal ?? {}
+    assert.deepEqual([record.by, record.outcome, record.secondSource], ['monitor', 'doubleSpend', 'spenderKnown'], JSON.stringify(record))
     const r = await take(withParent(c, subject), 321)
     assert.ok(r.error, JSON.stringify(r)); assert.equal(r.result, undefined)
   })
@@ -1146,9 +1148,11 @@ try {
     assert.ok('result' in r, JSON.stringify(r))
     assert.deepEqual(await reqOf(s.txid), { status: 'unmined', taken: true })
   })
-  await check('st17 the monitor re-checks a request held unfail and a refused request whose row failed, the second source knowing each: each request unmined with the take recorded', async () => {
+  await check('st17 the monitor re-checks a request held unfail and a refused request whose row failed, the second source knowing each: each request unmined with the take recorded; a request held unfail the second source does not know: invalid, its refusal recorded (by monitor, invalidTx, unknown)', async () => {
     heldArcade = 'accept'
-    const [a, b] = [5270, 5280].map(n => ({ n, subject: subjectOf(n), t: txid(subjectOf(n)) }))
+    const [a, b, c] = [5270, 5280, 5277].map(n => ({ n, subject: subjectOf(n), t: txid(subjectOf(n)) }))
+    await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'failed', 1, 'user A', ?, ?)", userA, `held-${c.n}`, c.t, c.subject)
+    await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unfail')", c.t, c.subject)
     await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'unproven', 1, 'user A', ?, ?)", userA, `held-${a.n}`, a.t, a.subject)
     await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unfail')", a.t, a.subject)
     await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'failed', 1, 'user A', ?, ?)", userA, `held-${b.n}`, b.t, b.subject)
@@ -1160,6 +1164,9 @@ try {
     assert.equal(response.status, 200, await response.text())
     assert.deepEqual(await reqOf(a.t), { status: 'unmined', taken: true })
     assert.deepEqual(await reqOf(b.t), { status: 'unmined', taken: true })
+    const unknown = await held.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(c.t).first()
+    const record = JSON.parse(unknown.history || '{}').refusal ?? {}
+    assert.deepEqual([unknown.status, record.by, record.outcome, record.secondSource], ['invalid', 'monitor', 'invalidTx', 'unknown'], JSON.stringify(unknown))
   })
   await check('st18 A\'s request stands nosend and the broadcaster answers B\'s own send with a policy refusal: B\'s output not offered, its row sending; the request queued unsent with the hint; A\'s row as it was', async () => {
     heldArcade = 'policy'

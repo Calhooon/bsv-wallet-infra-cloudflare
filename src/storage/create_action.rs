@@ -1804,8 +1804,9 @@ struct UnavailableRow<'r> {
 /// - `spent`: spent by an action past signing, or marked spent;
 /// - `sourceFailed`: its transaction failed, or its broadcast request was
 ///   refused (`invalid`, `doubleSpend`);
-/// - `sourcePending`: its transaction waits on its send or its proof (held
-///   until the send is taken or the proof is stored), or is not yet signed.
+/// - `sourcePending`: its transaction is not completed and waits on its
+///   send, its proof or its broadcast request (held until the send is taken
+///   or the proof is stored), or is not yet signed.
 fn unavailable_reason(row: Option<UnavailableRow<'_>>) -> &'static str {
     let Some(r) = row else {
         return "unknown";
@@ -1821,9 +1822,10 @@ fn unavailable_reason(row: Option<UnavailableRow<'_>>) -> &'static str {
         return "sourceFailed";
     }
     if r.spendable == 0 {
-        return match r.req_status {
-            Some(req) if req != "completed" && r.source_status != "completed" => "sourcePending",
-            _ => "spent",
+        return if r.source_status != "completed" && r.req_status != Some("completed") {
+            "sourcePending"
+        } else {
+            "spent"
         };
     }
     if ["completed", "unproven", "nosend", "sending"].contains(&r.source_status) {
@@ -2090,6 +2092,10 @@ mod tests {
         );
         assert_eq!(
             unavailable_reason(row(1, false, "unsigned", None, None)),
+            "sourcePending"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "unproven", None, None)),
             "sourcePending"
         );
         assert_eq!(

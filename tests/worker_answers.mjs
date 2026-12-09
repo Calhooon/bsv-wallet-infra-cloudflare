@@ -1,7 +1,7 @@
-// Local compiled-Worker witnesses of what the server says and of the states it heals:
+// Local compiled-Worker witnesses of what the server says and what it writes:
 // a createAction that names its inputs only, processAction's answer after its own send,
 // the failed actions a caller can list, the members of a refusal's data, the record of
-// a refusal, and a payment presented again.
+// a refusal, a payment presented again, and the ARC hosts asked.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -74,17 +74,29 @@ let failed = 0, ran = 0
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 // The broadcaster stub: Arcade's answer to a submission and its verdict on the events
 // stream, by `arcade`: accept (SEEN_ON_NETWORK), unverified (RECEIVED, no verdict),
-// invalid (a 400 structural refusal), double (DOUBLE_SPEND_ATTEMPTED). The second source
-// knows the txids in `known`; ARC takes the monitor's send while `arcTakes`.
-let arcade = 'accept', posts = 0, arcTakes = false
+// invalid (a 400 structural refusal), double (DOUBLE_SPEND_ATTEMPTED), echo (a 400
+// structural refusal whose body carries the request's URL and headers). The second source
+// knows the txids in `known`; ARC takes the monitor's send while `arcTakes`. While
+// `arcGone`, arc.taal.com answers every route 410 with a page of words, and
+// arc.gorillapool.io takes a send after a short wait. `arcHosts` lists the ARC hosts asked.
+let arcade = 'accept', posts = 0, arcTakes = false, arcGone = false
+const arcHosts = []
 const known = new Set()
 const roots = new Map()
 const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs', ARCADE_CALLBACK_TOKEN: 'fixture-callback' }, async request => {
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  if (url.host.startsWith('arc.')) arcHosts.push(url.host)
+  if (arcGone && url.host === 'arc.taal.com') return new Response('gone: double spend txn-mempool-conflict txn-already-known mandatory-script-verify-flag-failed', { status: 410 })
+  if (arcGone && url.host === 'arc.gorillapool.io' && url.pathname === '/v1/tx' && request.method === 'POST') {
+    try { await request.arrayBuffer() } catch { /* cancelled */ }
+    await new Promise(go => setTimeout(go, 300))
+    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
+  }
   if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
     posts++
     if (arcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
+    if (arcade === 'echo') return json({ error: 'local fixture structural refusal', request: { url: `${request.url}?callbackToken=fixture-callback`, headers: { ...Object.fromEntries(request.headers), authorization: 'Bearer fixture-bearer' } } }, 400)
     return json({ txStatus: 'RECEIVED' }, 202)
   }
   if (arcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
@@ -188,6 +200,22 @@ try {
     assert.ok(r.result, JSON.stringify(r)); assert.equal(posts, before)
     assert.deepEqual(answerOf(r), { swr: [[s.txid, 'sending']], ndr: null })
   })
+  await check('p3 processAction naming a sendWith companion, its own send taken: sendWithResults unproven for it and sending for the companion, no notDelayedResults; refused: notDelayedResults names the refusal', async () => {
+    const processWith = (s, c) => w.rpc('processAction', [{}, { isNewTx: true, isSendWith: true, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [c.txid] }])
+    const s = await w.seed(6106, false, 'unsigned', true), c = await w.seed(6107, false, 'nosend')
+    await w.exec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE txid = ?", c.txid)
+    const r = await processWith(s, c)
+    assert.ok(r.result, JSON.stringify(r))
+    assert.deepEqual(answerOf(r), { swr: [[s.txid, 'unproven'], [c.txid, 'sending']], ndr: null })
+    assert.equal((await w.row(c)).req_status, 'unsent')
+    arcade = 'invalid'
+    try {
+      const s2 = await w.seed(6108, false, 'unsigned', true), c2 = await w.seed(6109, false, 'nosend')
+      const r2 = await processWith(s2, c2)
+      assert.ok(r2.result, JSON.stringify(r2))
+      assert.deepEqual(answerOf(r2), { swr: [[s2.txid, 'sending'], [c2.txid, 'sending']], ndr: [[s2.txid, 'invalidTx']] })
+    } finally { arcade = 'accept' }
+  })
   // listActions lists failed actions under the reference's special-operation label.
   const FAILED_ACTIONS_LABEL_ID = '97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153'
   const listA = labels => w.rpc('listActions', [{ identityKey: '' }, { labels, limit: 1000 }])
@@ -251,6 +279,12 @@ try {
     await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, x'00', 'unsent')", c.txid)
     unavailable(await createA([c], 800), c.outpoint, 'sourcePending')
   })
+  await check('u6 a named input held with no broadcast request, its transaction not completed: data.reason sourcePending', async () => {
+    const c = await coinA(6307, 1000)
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE txid = ?", c.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', c.txid)
+    unavailable(await createA([c], 800), c.outpoint, 'sourcePending')
+  })
   // Why a request was refused is kept under its history's `refusal` key.
   const sender = PrivateKey.fromRandom().toPublicKey().toString()
   const keyB = PrivateKey.fromRandom(), rpcB = w.session(keyB)
@@ -299,15 +333,28 @@ try {
     assert.equal(got.status, 'invalid'); assert.ok(got.refusal, 'no refusal recorded')
     assert.equal(got.refusal.by, 'processAction'); assert.equal(got.refusal.outcome, 'invalidTx'); assert.equal(typeof got.refusal.detail, 'string')
   })
-  // (The monitor's other marks, its unfail pass's and its double spend's, are run natively:
-  // the unfail pass runs in half the minutes of the clock, the double spend needs spent-status
-  // answers this stub does not give.)
+  // (The monitor's other marks, its double spend's and its unfail pass's, are read in
+  // tests/worker_tracker_rule.mjs, mk12 and st17, whose stubs give the spent-status answers.)
   await check('r4 the monitor marks a request invalid whose bytes are not its txid: the request records the refusal (by monitor, invalidTx)', async () => {
     const bad = 'cd'.repeat(32)
     await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unmined')", bad, raw(Buffer.alloc(32, 7), 0x51, 6405))
     await monitorRun()
     const a = await refusalOf(bad)
     assert.equal(a.status, 'invalid'); assert.ok(a.refusal, 'no refusal recorded'); assert.deepEqual([a.refusal.by, a.refusal.outcome], ['monitor', 'invalidTx'])
+  })
+  await check('r5 a broadcaster refusal whose words carry a URL with its query and the request\'s headers: the record keeps the status word and the short reason alone; the error\'s text carries no more, and its data the refusal\'s member alone', async () => {
+    arcade = 'echo'
+    try {
+      const n = 6406, { atomic, t } = payment(n)
+      const r = await internalizeB(n, atomic)
+      assert.ok(r.error, JSON.stringify(r))
+      assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: t, refusal: 'invalidTx' })
+      const got = await refusalOf(t)
+      assert.ok(got.refusal, 'no refusal recorded'); assert.match(got.refusal.detail, /structural refusal/)
+      for (const text of [got.refusal.detail, r.error.message]) {
+        assert.doesNotMatch(text, /fixture-callback|fixture-bearer|callbackToken|authorization|\?/i, text)
+      }
+    } finally { arcade = 'accept' }
   })
   // A refused transaction answers one member, on its first and on its second presentation.
   const refusedWith = (r, t, refusal) => {
@@ -402,13 +449,13 @@ try {
     assert.ok(again.r.result, JSON.stringify(again.r)); assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: true }])
     assert.deepEqual(await rowsOf(t), [[0, 0, 0, 1]])
   })
-  // Presenting again heals a first presentation whose broadcast request was never written.
+  // A payment presented again with no broadcast request writes one, as a first presentation does.
   const reqOf = async t => {
     const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
     return r ? { status: r.status, taken: !!JSON.parse(r.history || '{}').broadcastTaken } : null
   }
   const reqInsertErrs = t => w.exec(`CREATE TRIGGER fixture_req_insert_errs BEFORE INSERT ON proven_tx_reqs WHEN NEW.txid = '${t}' BEGIN SELECT RAISE(ABORT, 'fixture: the store errs'); END`)
-  await check('x1 a payment at rest whose request cannot be written, presented again: the request stands queued unsent and the answer is a first presentation\'s (sendWithResults unproven, notDelayedResults serviceError); the monitor\'s take offers it', async () => {
+  await check('x1 a payment at rest with no broadcast request, presented again: the request stands queued unsent and the answer is a first presentation\'s (sendWithResults unproven, notDelayedResults serviceError); the monitor\'s take offers it', async () => {
     const n = 6701, { atomic, t } = largePayment(n)
     await reqInsertErrs(t)
     let first
@@ -426,7 +473,7 @@ try {
     assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
   })
-  await check('x2 a payment whose send gets no verdict and whose request cannot be written, presented again when the broadcaster takes it: sent in the call, the request unmined with the take recorded, the output offered', async () => {
+  await check('x2 a payment with no broadcast request whose send gets no verdict, presented again when the broadcaster takes it: sent in the call, the request unmined with the take recorded, the output offered', async () => {
     const n = 6702, { atomic, t } = payment(n)
     await reqInsertErrs(t)
     arcade = 'unverified'
@@ -448,6 +495,32 @@ try {
     assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.posts, 0)
     assert.deepEqual(answerOf(again), { swr: null, ndr: null })
     assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+  })
+  await check('x4 a payment with no broadcast request presented again, naming another output, while the broadcaster gives no answer: both outputs held, the request standing, nothing taken', async () => {
+    const n = 6704, { atomic, t } = payment(n, 2)
+    await reqInsertErrs(t)
+    arcade = 'unverified'
+    let first, again
+    try {
+      try { first = await internalizeB(n, atomic) } finally { await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+      assert.ok(first.error, JSON.stringify(first)); assert.equal(await reqOf(t), null)
+      assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+      again = await internalizeB(n, atomic, 1)
+    } finally { arcade = 'accept' }
+    assert.ok(again.result, JSON.stringify(again)); assert.equal(again.result.isMerge, true)
+    const req = await reqOf(t)
+    assert.ok(req, 'no request'); assert.equal(req.taken, false)
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0], [1, 0]])
+  })
+  await check('a1 the monitor\'s send of a payment at rest asks arc.gorillapool.io alone, and it alone decides; a page that is not an ARC answer is no answer, whatever its words', async () => {
+    const n = 6801, { atomic, t } = largePayment(n)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+    arcHosts.length = 0; arcGone = true
+    try { await monitorRun() } finally { arcGone = false }
+    assert.deepEqual([...new Set(arcHosts)], ['arc.gorillapool.io'])
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
   })
   // END
 } finally { await w.mf.dispose() }

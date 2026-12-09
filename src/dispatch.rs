@@ -400,9 +400,7 @@ async fn handle_create_action<
 
     let (user_id, _auth) = storage.resolve_auth(auth).await?;
     let args_val = extract_args(&params, true);
-    // `options.namedInputsOnly` is not a member of the key library's
-    // `CreateActionOptions`, so the typed parse drops it: it is read here from
-    // the request itself, beside that parse.
+    // `options.namedInputsOnly`, read from the request itself.
     let named_inputs_only = named_inputs_only(&args_val)?;
     let args: CreateActionArgs = serde_json::from_value(args_val)?;
     let result = storage
