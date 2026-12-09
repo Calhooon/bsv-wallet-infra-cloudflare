@@ -4683,20 +4683,33 @@ mod tests {
     // An output is held only where the monitor's re-marks free it
     // =========================================================================
 
-    /// The monitor's statements that offer a transaction's outputs again (at
-    /// the send's take, at the stored proof, ...), as `src/monitor.rs` writes
-    /// them.
+    /// The re-mark's text, pinned: the one statement run at
+    /// the send's take, the stored proof, the canary's SEEN and the unfail
+    /// proof.
+    const REMARK_TEXT_PINNED: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+
+    /// The monitor's statement that offers a transaction's outputs again (at
+    /// the send's take, at the stored proof, ...), read from its one place,
+    /// and no re-mark of a txid's outputs written out beside it.
     fn monitor_remarks() -> Vec<String> {
-        include_str!("../monitor.rs")
+        let shared = crate::monitor::REMARK_FREED_OUTPUTS_SQL;
+        assert_eq!(shared, REMARK_TEXT_PINNED, "the re-mark's text changed");
+        let monitor = include_str!("../monitor.rs");
+        let written_out: Vec<&str> = monitor
             .lines()
             .map(str::trim)
-            .filter(|l| {
-                l.starts_with(
-                    "\"UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0",
-                )
-            })
-            .map(|l| l[1..l.rfind('"').unwrap()].to_string())
-            .collect()
+            .filter(|l| l.contains("UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid"))
+            .collect();
+        assert_eq!(
+            written_out.len(),
+            1,
+            "a re-mark written out beside the shared statement: {written_out:?}"
+        );
+        assert!(
+            monitor.matches("REMARK_FREED_OUTPUTS_SQL").count() >= 5,
+            "the take, the proof, the canary's SEEN and the unfail proof name the shared statement"
+        );
+        vec![shared.to_string()]
     }
 
     /// One row of each class (change, custom instructions) of one
@@ -4742,7 +4755,6 @@ mod tests {
     #[test]
     fn an_output_is_held_only_where_the_monitor_frees_it() {
         let remarks = monitor_remarks();
-        assert_eq!(remarks.len(), 4, "the monitor's re-marks: {remarks:?}");
         let now = "2026-12-08T00:00:00Z";
         for remark in &remarks {
             let freed = held_classes_db(0);

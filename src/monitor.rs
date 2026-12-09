@@ -384,6 +384,14 @@ pub(crate) fn decide_escalation(
     EscalationVerdict::Rebroadcast
 }
 
+/// The one statement by which the monitor offers a transaction's held
+/// outputs again (at its send's take, at its stored proof, at the canary's
+/// SEEN and at the unfail pass's proof): a wallet payment's (`change = 1`)
+/// and a basket insertion's that carries its instructions, held and not
+/// spent. What internalizeAction holds is tied to it by a native test.
+/// Binds: updated_at, txid.
+pub(crate) const REMARK_FREED_OUTPUTS_SQL: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+
 /// Books mutation on a positive ARC fail verdict (DoubleSpend/InvalidTx) for
 /// a tx identified by txid: RELEASE the inputs the tx had locked. Mirrors
 /// process_action's inline DoubleSpend branch and Go reviewKnownTxStatuses
@@ -992,7 +1000,7 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                     ],
                 );
                 let _ = batch.add(
-                    "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)",
+                    REMARK_FREED_OUTPUTS_SQL,
                     vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
                 );
                 // Taken: the inputs of a user who holds this transaction
@@ -1714,11 +1722,8 @@ pub(crate) async fn store_proof_result<H: HeaderService>(
     // spendable=0. Matches go-wallet-toolbox `isChangeDaoScope` filter.
     batch
         .add(
-            "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)",
-            vec![
-                QVal::Text(now.clone()),
-                QVal::Text(txid.to_string()),
-            ],
+            REMARK_FREED_OUTPUTS_SQL,
+            vec![QVal::Text(now.clone()), QVal::Text(txid.to_string())],
         )
         .map_err(|e| Error::from(e.to_string()))?;
 
@@ -2552,7 +2557,7 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     // Re-enable our own created outputs (change/derivation) —
                     // the tx is network-final (SEEN = final on BSV).
                     let _ = batch.add(
-                        "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)",
+                        REMARK_FREED_OUTPUTS_SQL,
                         vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
                     );
                     // Re-mark the tx's consumed inputs as spent (they were
@@ -2753,7 +2758,7 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
     // metadata populated) — external recipient outputs stay non-spendable.
     batch
         .add(
-            "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)",
+            REMARK_FREED_OUTPUTS_SQL,
             vec![QVal::Text(now.clone()), QVal::Text(txid.to_string())],
         )
         .map_err(|e| Error::from(e.to_string()))?;
@@ -4907,7 +4912,7 @@ mod tests {
     fn test_send_waiting_success_updates() {
         let success_sql_ptr = "UPDATE proven_tx_reqs SET status = 'unmined', attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?";
         let success_sql_tx = "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND status IN ('sending', 'nosend', 'unprocessed')";
-        let success_sql_out = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+        let success_sql_out = REMARK_FREED_OUTPUTS_SQL;
 
         assert!(success_sql_ptr.contains("'unmined'"));
         assert!(success_sql_tx.contains("'unproven'"));
@@ -5462,7 +5467,7 @@ mod tests {
         // 3. outputs -> spendable = 1 where unspent
         let sql_ptr = "UPDATE proven_tx_reqs SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE proven_tx_req_id = ?";
         let sql_tx = "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?";
-        let sql_out = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+        let sql_out = REMARK_FREED_OUTPUTS_SQL;
 
         assert!(sql_out.contains("change = 1 OR custom_instructions IS NOT NULL"));
         assert!(sql_ptr.contains("status = 'completed'"));
