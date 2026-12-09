@@ -77,9 +77,9 @@ const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${n
 // invalid (a 400 structural refusal), double (DOUBLE_SPEND_ATTEMPTED), echo (a 400
 // structural refusal whose body carries the request's URL and headers). The second source
 // knows the txids in `known`; ARC takes the monitor's send while `arcTakes`. While
-// `arcGone`, arc.taal.com answers every route 410 with a page of words, and
+// `arcPages`, any other ARC host answers every route 410 with a page of words, and
 // arc.gorillapool.io takes a send after a short wait. `arcHosts` lists the ARC hosts asked.
-let arcade = 'accept', posts = 0, arcTakes = false, arcGone = false
+let arcade = 'accept', posts = 0, arcTakes = false, arcPages = false
 const arcHosts = []
 const known = new Set()
 const roots = new Map()
@@ -87,8 +87,8 @@ const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test',
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
   if (url.host.startsWith('arc.')) arcHosts.push(url.host)
-  if (arcGone && url.host === 'arc.taal.com') return new Response('gone: double spend txn-mempool-conflict txn-already-known mandatory-script-verify-flag-failed', { status: 410 })
-  if (arcGone && url.host === 'arc.gorillapool.io' && url.pathname === '/v1/tx' && request.method === 'POST') {
+  if (arcPages && url.host.startsWith('arc.') && url.host !== 'arc.gorillapool.io') return new Response('a page: double spend txn-mempool-conflict txn-already-known mandatory-script-verify-flag-failed', { status: 410 })
+  if (arcPages && url.host === 'arc.gorillapool.io' && url.pathname === '/v1/tx' && request.method === 'POST') {
     try { await request.arrayBuffer() } catch { /* cancelled */ }
     await new Promise(go => setTimeout(go, 300))
     return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
@@ -516,8 +516,8 @@ try {
     const n = 6801, { atomic, t } = largePayment(n)
     const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
     assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
-    arcHosts.length = 0; arcGone = true
-    try { await monitorRun() } finally { arcGone = false }
+    arcHosts.length = 0; arcPages = true
+    try { await monitorRun() } finally { arcPages = false }
     assert.deepEqual([...new Set(arcHosts)], ['arc.gorillapool.io'])
     assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
