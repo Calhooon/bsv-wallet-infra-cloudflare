@@ -38,25 +38,30 @@ are named by their program and their date, and the manifest then read 0.1.0.
   request is queued `unsent` for the monitor's next send. Refused by the
   network: the standing request and every other user's rows are left as they
   are; only the caller's own row is failed.
+- **What is held.** On the three paths below, an output held is one the
+  monitor frees at the send's take or at the stored proof: a wallet
+  payment's, and a basket insertion's that carries its instructions
+  (`customInstructions`). It is held (spendable `0`) until the monitor's
+  send of the transaction is taken or its proof is stored.
 - **A payment presented at rest** (`beefAtRest`, past the D1 line) is never
   posted from the call. When the second source says the network holds it, it
   is answered as a take. Otherwise, or when the second source gives no
-  answer, its outputs are held until the monitor's send of it is taken or its
-  proof is stored, the caller's inputs are given back, and a request the call
-  writes, or a standing `nosend` request, is queued `unsent` for the
-  monitor's send; the answer carries `sendWithResults` `unproven` and
-  `notDelayedResults` `serviceError`.
-- **A call that ends in an error before a take leaves nothing offered.** When
-  `internalizeAction` answers an error before any broadcaster's take (a read
-  or a write of the broadcast request, its BEEF or its notes fails), the
-  outputs the call wrote are held and the caller's inputs are given back; an
-  error of either step is logged.
-- **A second presentation by the same user offers nothing the first held.**
-  A merge with no proof of its own onto a row that is not `completed`, whose
-  request records neither a proof nor a take, writes a new output held
-  (spendable `0`), and an output it names now as a wallet payment keeps the
-  spendable it had; onto a row whose request is proven or taken, a merge
-  offers as before.
+  answer, the outputs the monitor frees are held, the caller's inputs are
+  given back, and a request the call writes, or a standing `nosend` request,
+  is queued `unsent` for the monitor's send; the answer carries
+  `sendWithResults` `unproven` and `notDelayedResults` `serviceError`.
+- **A call that ends in an error at its broadcast request holds what the
+  monitor frees.** When `internalizeAction` answers an error at its broadcast
+  request (a read or a write of the request, its BEEF or its notes) before
+  any broadcaster's take, the outputs the call wrote that the monitor frees
+  are held and the caller's inputs are given back; an error of either step is
+  logged.
+- **A merge with no proof of its own onto a row whose request records neither
+  a proof nor a take holds what the monitor frees.** Onto a row that is not
+  `completed`, whose request records neither a proof nor a take, such a
+  merge writes a new output the monitor frees held, and an output it names
+  now as a wallet payment keeps the spendable it had; onto a row whose
+  request is proven or taken, a merge offers what it writes.
 - **The second source's word.** In WhatsOnChain's `/txs/status` answer, an
   entry with no error says the network holds the transaction; an entry with
   the error `unknown` says it does not; any other entry is no answer for its
@@ -85,9 +90,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
   (`st1` to `st23`, `mk15`, `mk16`), a request write that errs on a held
   path (`st20`), a second presentation onto a held, a taken and a proven row
   (`st21`, `st22`), and an abort whose second-source entry carries an error
-  (`st23`); `tests/worker_beef_at_rest.mjs` reads a
-  payment at rest the network does not know queued `unsent`; a native test
-  reads the standing request's classes over the real migrations.
+  (`st23`), and one transaction named as a wallet payment and as two basket
+  insertions, one carrying its instructions, at rest, through the monitor's
+  take, the stored proof, a request write that errs and a second
+  presentation (`st24` to `st28`); `tests/worker_beef_at_rest.mjs` reads a
+  payment at rest the network does not know queued `unsent`; native tests
+  read the standing request's classes over the real migrations, and hold the
+  call's and the merge's holds to the monitor's own statements that free
+  them.
 
 ## 0.7.9, 2026-11-28: bsv-rs 0.8.15
 
