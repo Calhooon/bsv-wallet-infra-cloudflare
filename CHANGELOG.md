@@ -4,6 +4,91 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.7.11, 2026-12-09: what a call answers names the outcome, and a payment presented again is written whole
+
+### Changed
+
+- **`createAction` adds no input of its own under `options.namedInputsOnly`.**
+  With the member `true` (read from the request beside the key library's
+  options, which do not carry it), the call is refused `-32602` before any
+  write when it names no input, or when the named inputs that can be spent do
+  not cover the outputs and the fee ("the named inputs (N sats) do not cover
+  the outputs (M sats) and the fee (~F sats); options.namedInputsOnly adds no
+  other input"). Absent, `null` or `false`, the call selects inputs to cover
+  the outputs and the fee; any other value is refused `-32602`.
+- **`processAction` answers what the broadcaster said in its own send**, in
+  the reference's shape: taken, `sendWithResults` `unproven` and
+  `notDelayedResults` `success`; refused as invalid, `sending` and
+  `invalidTx`; a double spend, `sending` and `doubleSpend`; no verdict or a
+  policy refusal, `sending` and `serviceError`. A refused or unanswered
+  transaction stays `sending` and the monitor sends it again. A delayed
+  call answers `sending` and no `notDelayedResults`; a no-send call, no
+  `sendWithResults` entry. A wallet on the reference's toolbox raises
+  `WERR_REVIEW_ACTIONS` from `createAction` or `signAction` when its send in
+  the call is refused, is a double spend or gets no verdict; the action
+  stays `sending` for the monitor's next send.
+- **`listActions` lists failed actions under the reference's label**
+  `specOpFailedActions`
+  (its label id `97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153`): the
+  caller's actions whose status is `failed`; the other labels named beside it
+  filter as labels do; `unfail` beside it is refused `-32602`. Without the
+  label, failed actions are not listed.
+- **A named input `createAction` cannot use carries why in `error.data`**:
+  `-32602` with its text, and `data` `{code: "ERR_INPUT_UNAVAILABLE",
+  outpoint, reason}`, `reason` one of `heldByAction` (locked by an action not
+  yet signed), `spent`, `unknown` (no row of this user), `sourceFailed` (its
+  transaction failed or its broadcast was refused), `sourcePending` (its
+  transaction waits on its send or its proof). The text names no row id; the
+  id of an action that holds the input is logged.
+- **A broadcast request marked refused records why** under its history's own
+  `refusal` key, `{when, by, outcome, detail, secondSource}`: `by` the path
+  (`internalizeAction`'s own send; `processAction`'s or
+  `updateTransactionStatusAfterBroadcast`'s local script check; the monitor;
+  `abortAction`), `outcome` `invalidTx`, `doubleSpend` or `aborted`,
+  `detail` the broadcaster's or the check's words (at most 512 characters),
+  `secondSource` what the second source answered where it was asked. It is
+  written only onto the request that mark moved.
+- **An `internalizeAction` refused because its transaction was refused
+  carries one member** beside its text, the same on the first presentation
+  ("rejected by network", or a refusal held on the request) and on a later
+  one (the caller's own row failed): `data` `{code: "ERR_TX_REFUSED", txid,
+  refusal}`, `refusal` `invalidTx`, `doubleSpend` or `aborted` from the
+  request's refusal record; with no record, `doubleSpend` for a request
+  marked `doubleSpend`, else `unrecorded`. A refusal held on the request is
+  named from its own words.
+- **A payment presented again is written whole.** A merge with no proof onto
+  the caller's row, when no broadcast request stands for its txid at all,
+  goes through the send-or-hold step a first presentation does: the request
+  is written and the transaction sent or queued, held and answered as a
+  first presentation is; at the take the outputs the monitor frees are
+  offered. A merge onto a row whose request stands sends nothing and writes
+  no request.
+- **A merge writes a held output held in the statement that writes it**: a
+  wallet payment's, and a basket insertion's that carries its instructions,
+  when the merge holds; an insertion without instructions is written
+  offered. A held output the monitor frees, presented again as a basket
+  insertion without instructions, is not re-classed: the merge writes
+  nothing for it (`mergeResults` `merged: false`) and the monitor frees it
+  at the send's take or the stored proof.
+- **The monitor offers held outputs again by one statement**,
+  `REMARK_FREED_OUTPUTS_SQL`, at the send's take, the stored proof, the
+  canary's SEEN and the unfail proof, its text the one each of them ran; the
+  native test that ties what `internalizeAction` holds to what the monitor
+  frees reads it, pins its text, and fails on a re-mark written out beside
+  it.
+- **A host changes nothing:** no migration, no setting, binding, variable or
+  secret, no scheduled task.
+- **Tests.** `tests/worker_answers.mjs` (in the Worker gate): named inputs
+  only (`n1` to `n4`); `processAction`'s answer by the broadcaster stub's
+  take, refusal, double spend and no verdict (`p1`, `p2`); the failed-actions
+  label (`l1`); each reason of an unavailable named input (`u1` to `u5`);
+  the refusal record on each path (`r1` to `r4`); one member on both
+  presentations (`v1` to `v3`); a held output written held and kept freeable
+  (`h1` to `h3`); a presentation again over a request never written (`x1`
+  to `x3`). Native tests read the reasons and members, the record on the
+  monitor's double-spend and unfail marks, and the merge's INSERTs against
+  the monitor's statement.
+
 ## 0.7.10, 2026-12-08: internalizeAction reads a standing broadcast request before it sends
 
 ### Changed
