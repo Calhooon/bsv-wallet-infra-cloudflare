@@ -1,0 +1,546 @@
+// Local compiled-Worker witnesses of what the server says and what it writes:
+// a createAction that names its inputs only, processAction's answer after its own send,
+// the failed actions a caller can list, the members of a refusal's data, the record of
+// a refusal, a payment presented again, and the ARC hosts asked.
+import { readFileSync, readdirSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import assert from 'node:assert/strict'
+const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
+const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE)
+const sha = b => createHash('sha256').update(b).digest()
+const hash = b => sha(sha(b))
+const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
+const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
+const raw = (prev, script, marker, outputs = 1) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([Buffer.from('e803000000000000', 'hex'), Buffer.from([1, script])])), u32(marker)])
+// A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
+const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
+const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
+const boot = async (bindings, outboundService) => {
+  const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'),
+    modulesRules: [{ type: 'ESModule', include: ['**/*.js', '**/*.mjs'] }, { type: 'CompiledWasm', include: ['**/*.wasm'] }],
+    compatibilityDate: '2024-01-01', host: '127.0.0.1', port: 0,
+    bindings: { SERVER_PRIVATE_KEY: PrivateKey.fromRandom().toHex(), MONITOR_TRIGGER_KEY: 'fixture-monitor', ...bindings },
+    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService })
+  const base = await mf.ready
+  const db = await mf.getD1Database('DB')
+  for (const name of readdirSync('migrations').filter(n => n.endsWith('.sql')).sort()) {
+    const split = spawnSync('python3', ['-c', `import json, sqlite3, sys
+statements, pending = [], ''
+for char in sys.stdin.read():
+ pending += char
+ if char == ';' and sqlite3.complete_statement(pending):
+  statements.append(pending); pending = ''
+print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'utf8'), encoding: 'utf8' })
+    assert.equal(split.status, 0)
+    await db.batch(JSON.parse(split.stdout).map(sql => db.prepare(sql)))
+  }
+  const key = PrivateKey.fromRandom()
+  let id = 0
+  // A session of the fixture's user, or of the user of another key: its own BRC-31 client.
+  const session = (of = key) => {
+    const client = new AuthFetch(new ProtoWallet(of))
+    return async (method, params) => {
+      const response = await client.fetch(new URL('/', base).toString(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) })
+      assert.equal(response.status, 200)
+      return JSON.parse(await response.text())
+    }
+  }
+  const rpc = session()
+  const user = (await rpc('findOrInsertUser', [key.toPublicKey().toString()])).result.user.userId
+  const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
+  await exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", user)
+  const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
+  const seed = async (n, invalid = false, status = 'unsigned', beef = null) => {
+    const parent = raw(Buffer.alloc(32, n), invalid ? 0x00 : 0x51, n)
+    const child = raw(hash(parent), 0x51, n + 100)
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", user, `parent-${n}`, txid(parent), parent)
+    const parentId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`parent-${n}`).first()).transaction_id
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, beef && provenBeef(parent, 800000 + n))
+    const childId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`child-${n}`).first()).transaction_id
+    await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 0, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", user, parentId, basket, txid(parent), Buffer.from([invalid ? 0x00 : 0x51]), childId)
+    await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unprocessed')", txid(child), child)
+    return { child, childId, txid: txid(child), reference: `child-${n}` }
+  }
+  const row = s => db.prepare('SELECT t.status AS tx_status, r.status AS req_status, r.history, r.attempts FROM transactions t JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.transaction_id = ?').bind(s.childId).first()
+  const locked = async s => {
+    const o = await db.prepare('SELECT spendable, spent_by FROM outputs WHERE spent_by = ?').bind(s.childId).first()
+    assert.ok(o, 'input was released'); assert.equal(o.spendable, 0)
+  }
+  return { mf, base, db, rpc, session, exec, seed, row, locked }
+}
+let failed = 0, ran = 0
+const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
+// The broadcaster stub: Arcade's answer to a submission and its verdict on the events
+// stream, by `arcade`: accept (SEEN_ON_NETWORK), unverified (RECEIVED, no verdict),
+// invalid (a 400 structural refusal), double (DOUBLE_SPEND_ATTEMPTED), echo (a 400
+// structural refusal whose body carries the request's URL and headers). The second source
+// knows the txids in `known`; ARC takes the monitor's send while `arcTakes`. While
+// `arcPages`, any other ARC host answers every route 410 with a page of words, and
+// arc.gorillapool.io takes a send after a short wait. `arcHosts` lists the ARC hosts asked.
+let arcade = 'accept', posts = 0, arcTakes = false, arcPages = false
+const arcHosts = []
+const known = new Set()
+const roots = new Map()
+const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs', ARCADE_CALLBACK_TOKEN: 'fixture-callback' }, async request => {
+  const url = new URL(request.url)
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  if (url.host.startsWith('arc.')) arcHosts.push(url.host)
+  if (arcPages && url.host.startsWith('arc.') && url.host !== 'arc.gorillapool.io') return new Response('a page: double spend txn-mempool-conflict txn-already-known mandatory-script-verify-flag-failed', { status: 410 })
+  if (arcPages && url.host === 'arc.gorillapool.io' && url.pathname === '/v1/tx' && request.method === 'POST') {
+    try { await request.arrayBuffer() } catch { /* cancelled */ }
+    await new Promise(go => setTimeout(go, 300))
+    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
+  }
+  if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
+    posts++
+    if (arcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
+    if (arcade === 'echo') return json({ error: 'local fixture structural refusal', request: { url: `${request.url}?callbackToken=fixture-callback`, headers: { ...Object.fromEntries(request.headers), authorization: 'Bearer fixture-bearer' } } }, 400)
+    return json({ txStatus: 'RECEIVED' }, 202)
+  }
+  if (arcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
+    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
+  }
+  if (url.host === 'arcade.test' && url.pathname === '/events') {
+    const txStatus = { accept: 'SEEN_ON_NETWORK', double: 'DOUBLE_SPEND_ATTEMPTED' }[arcade] ?? 'RECEIVED'
+    return new Response(`data: ${JSON.stringify({ txid: url.searchParams.get('callbackToken'), txStatus })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+  }
+  if (url.host === 'arcade.test' && url.pathname === '/policy') return json({ policy: { miningFee: { satoshis: 100, bytes: 1000 } } })
+  if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
+    const height = Number(url.searchParams.get('height'))
+    return json({ status: 'success', value: { merkleRoot: roots.get(height) ?? '00'.repeat(32), height } })
+  }
+  if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
+    const { txids } = JSON.parse(await request.text())
+    return json(txids.map(t => known.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
+  }
+  return new Response('not found', { status: 404 })
+})
+try {
+  const userA = (await w.db.prepare('SELECT user_id FROM users ORDER BY user_id LIMIT 1').first()).user_id
+  // createAction with options.namedInputsOnly: the server adds no input of its own.
+  const basketA = (await w.db.prepare("SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = 'default'").bind(userA).first()).basket_id
+  const p2pkh = n => Buffer.concat([Buffer.from([0x76, 0xa9, 0x14]), Buffer.alloc(20, n % 256), Buffer.from([0x88, 0xac])])
+  // A coin of A's: a completed transaction's output in A's default basket, spendable.
+  const coinA = async (n, satoshis) => {
+    const parent = raw(Buffer.alloc(32, n % 256), 0x51, n)
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'coin', ?, ?)", userA, `coin-${n}`, txid(parent), parent)
+    const id = (await w.db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`coin-${n}`).first()).transaction_id
+    await w.exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, change) VALUES (?, ?, ?, 0, ?, 'storage', 'change', 'P2PKH', ?, ?, 1, 1)", userA, id, basketA, satoshis, txid(parent), p2pkh(n))
+    return { outpoint: `${txid(parent)}.0`, txid: txid(parent) }
+  }
+  const coinRowA = async c => ({ ...(await w.db.prepare('SELECT spendable, spent_by FROM outputs WHERE txid = ? AND vout = 0 AND user_id = ?').bind(c.txid, userA).first()) })
+  const actionsA = async () => (await w.db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE user_id = ?').bind(userA).first()).n
+  const createA = (named, satoshis, options) => w.rpc('createAction', [{ identityKey: '' }, { description: 'a refund of a payment', inputs: named.map(c => ({ outpoint: c.outpoint, inputDescription: 'the payment' })), outputs: [{ lockingScript: p2pkh(7).toString('hex'), satoshis, outputDescription: 'the refund' }], options }])
+  const abortA = async r => { const a = await w.rpc('abortAction', [{ identityKey: '' }, { reference: r.result.reference }]); assert.ok(a.result, JSON.stringify(a)) }
+  const sourcesOf = r => r.result.inputs.map(i => `${i.sourceTxid}.${i.sourceVout}`)
+  // A coin the server selects, with the flag off, when the named one does not cover the outputs and the fee.
+  const spare = await coinA(6001, 50000)
+  await check('n1 createAction names a coin that does not cover the outputs and the fee, with options.namedInputsOnly: refused -32602; nothing locked or written', async () => {
+    const named = await coinA(6002, 1000)
+    const before = await actionsA()
+    const r = await createA([named], 1000, { namedInputsOnly: true })
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, /namedInputsOnly/)
+    assert.deepEqual(await coinRowA(named), { spendable: 1, spent_by: null })
+    assert.deepEqual(await coinRowA(spare), { spendable: 1, spent_by: null })
+    assert.equal(await actionsA(), before, 'a transactions row was written')
+  })
+  await check('n2 the same with an amount the named coin covers: the transaction has the named input alone', async () => {
+    const named = await coinA(6003, 1000)
+    const r = await createA([named], 800, { namedInputsOnly: true })
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual(sourcesOf(r), [named.outpoint])
+    await abortA(r)
+  })
+  await check('n3 options.namedInputsOnly with no named input: refused -32602, nothing written; a flag that is not a boolean: refused', async () => {
+    const before = await actionsA()
+    const r = await createA([], 800, { namedInputsOnly: true })
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, /namedInputsOnly/)
+    assert.equal(await actionsA(), before, 'a transactions row was written')
+    const named = await coinA(6004, 1000)
+    const s = await createA([named], 800, { namedInputsOnly: 'yes' })
+    assert.ok(s.error, JSON.stringify(s)); assert.equal(s.error.code, -32602, JSON.stringify(s)); assert.match(s.error.message, /namedInputsOnly/)
+    assert.deepEqual(await coinRowA(named), { spendable: 1, spent_by: null })
+  })
+  await check('n4 the flag absent or false: a named coin that does not cover is joined by a coin the server selects', async () => {
+    for (const [n, options] of [[6005, undefined], [6006, { namedInputsOnly: false }]]) {
+      const named = await coinA(n, 1000)
+      await coinA(n + 100, 50000)
+      const r = await createA([named], 1000, options)
+      assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.inputs.length, 2); assert.equal(sourcesOf(r)[0], named.outpoint)
+      await abortA(r)
+    }
+  })
+  // processAction's answer after its own send says what the broadcaster answered in the call.
+  const processW = s => w.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
+  const answerOf = r => ({ swr: (r.r ?? r).result.sendWithResults?.map(x => [x.txid, x.status]) ?? null, ndr: (r.r ?? r).result.notDelayedResults?.map(x => [x.txid, x.status]) ?? null })
+  for (const [n, mode, swr, ndr, txStatus] of [
+    [6101, 'accept', 'unproven', 'success', 'unproven'],
+    [6102, 'invalid', 'sending', 'invalidTx', 'sending'],
+    [6103, 'double', 'sending', 'doubleSpend', 'sending'],
+    [6104, 'unverified', 'sending', 'serviceError', 'sending'],
+  ]) {
+    await check(`p1 processAction whose own send the broadcaster answers ${mode}: sendWithResults ${swr}, notDelayedResults ${ndr}; the row ${txStatus}`, async () => {
+      arcade = mode
+      try {
+        const s = await w.seed(n, false, 'unsigned', true)
+        const before = posts
+        const r = await processW(s)
+        assert.ok(r.result, JSON.stringify(r)); assert.ok(posts > before, 'nothing sent')
+        assert.deepEqual(answerOf(r), { swr: [[s.txid, swr]], ndr: [[s.txid, ndr]] })
+        assert.equal((await w.row(s)).tx_status, txStatus)
+      } finally { arcade = 'accept' }
+    })
+  }
+  await check('p2 processAction that sends nothing in the call (isDelayed): sendWithResults sending, no notDelayedResults', async () => {
+    const s = await w.seed(6105, false, 'unsigned', true)
+    const before = posts
+    const r = await w.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: true, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
+    assert.ok(r.result, JSON.stringify(r)); assert.equal(posts, before)
+    assert.deepEqual(answerOf(r), { swr: [[s.txid, 'sending']], ndr: null })
+  })
+  await check('p3 processAction naming a sendWith companion, its own send taken: sendWithResults unproven for it and sending for the companion, no notDelayedResults; refused: notDelayedResults names the refusal', async () => {
+    const processWith = (s, c) => w.rpc('processAction', [{}, { isNewTx: true, isSendWith: true, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [c.txid] }])
+    const s = await w.seed(6106, false, 'unsigned', true), c = await w.seed(6107, false, 'nosend')
+    await w.exec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE txid = ?", c.txid)
+    const r = await processWith(s, c)
+    assert.ok(r.result, JSON.stringify(r))
+    assert.deepEqual(answerOf(r), { swr: [[s.txid, 'unproven'], [c.txid, 'sending']], ndr: null })
+    assert.equal((await w.row(c)).req_status, 'unsent')
+    arcade = 'invalid'
+    try {
+      const s2 = await w.seed(6108, false, 'unsigned', true), c2 = await w.seed(6109, false, 'nosend')
+      const r2 = await processWith(s2, c2)
+      assert.ok(r2.result, JSON.stringify(r2))
+      assert.deepEqual(answerOf(r2), { swr: [[s2.txid, 'sending'], [c2.txid, 'sending']], ndr: [[s2.txid, 'invalidTx']] })
+    } finally { arcade = 'accept' }
+  })
+  // listActions lists failed actions under the reference's special-operation label.
+  const FAILED_ACTIONS_LABEL_ID = '97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153'
+  const listA = labels => w.rpc('listActions', [{ identityKey: '' }, { labels, limit: 1000 }])
+  const described = (r, d) => { assert.ok(r.result, JSON.stringify(r)); return r.result.actions.filter(a => a.description === d) }
+  await check('l1 a failed action is listed under the failed-actions label (status failed), with an ordinary label beside it as a filter; the default list and an ordinary label do not list it', async () => {
+    const named = await coinA(6201, 1000)
+    const d = 'a failed refund 6201'
+    const r = await w.rpc('createAction', [{ identityKey: '' }, { description: d, labels: ['refund-6201'], inputs: [{ outpoint: named.outpoint, inputDescription: 'the payment' }], outputs: [{ lockingScript: p2pkh(7).toString('hex'), satoshis: 800, outputDescription: 'the refund' }], options: { namedInputsOnly: true } }])
+    assert.ok(r.result, JSON.stringify(r)); await abortA(r)
+    assert.equal((await w.db.prepare('SELECT status FROM transactions WHERE reference = ?').bind(r.result.reference).first()).status, 'failed')
+    assert.deepEqual(described(await listA([FAILED_ACTIONS_LABEL_ID]), d).map(a => a.status), ['failed'])
+    assert.deepEqual(described(await listA([FAILED_ACTIONS_LABEL_ID, 'refund-6201']), d).map(a => a.status), ['failed'])
+    assert.deepEqual(described(await listA([FAILED_ACTIONS_LABEL_ID, 'another-label']), d), [])
+    const all = await listA([FAILED_ACTIONS_LABEL_ID]); assert.ok(all.result.actions.every(a => a.status === 'failed'), JSON.stringify(all.result.actions.map(a => a.status)))
+    assert.deepEqual(described(await listA([]), d), [])
+    assert.deepEqual(described(await listA(['refund-6201']), d), [])
+    const unfail = await listA([FAILED_ACTIONS_LABEL_ID, 'unfail'])
+    assert.ok(unfail.error, JSON.stringify(unfail)); assert.equal(unfail.error.code, -32602); assert.match(unfail.error.message, /unfail/)
+  })
+  // A named input that cannot be used: -32602, and a stable member in the error's data.
+  const unavailable = (r, outpoint, reason) => {
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r))
+    assert.match(r.error.message, /^createAction: explicit input [0-9a-f]{64}\.\d+ is unavailable/)
+    assert.doesNotMatch(r.error.message, /transaction_id|\d{2,} *\)/, r.error.message)
+    assert.deepEqual(r.error.data, { code: 'ERR_INPUT_UNAVAILABLE', outpoint, reason })
+  }
+  await check('u1 a named input locked by another action not yet signed: data.reason heldByAction; the text names no row id', async () => {
+    const c = await coinA(6301, 1000)
+    const first = await createA([c], 800, { namedInputsOnly: true }); assert.ok(first.result, JSON.stringify(first))
+    unavailable(await createA([c], 800), c.outpoint, 'heldByAction')
+    await abortA(first)
+  })
+  await check('u2 a named input spent by a signed action: data.reason spent', async () => {
+    const c = await coinA(6302, 1000)
+    const first = await createA([c], 800, { namedInputsOnly: true }); assert.ok(first.result, JSON.stringify(first))
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE reference = ?", first.result.reference)
+    unavailable(await createA([c], 800), c.outpoint, 'spent')
+    const gone = await coinA(6303, 1000)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', gone.txid)
+    unavailable(await createA([gone], 800), gone.outpoint, 'spent')
+  })
+  await check('u3 a named input this user does not hold: data.reason unknown', async () => {
+    const outpoint = `${'ab'.repeat(32)}.0`
+    unavailable(await createA([{ outpoint }], 800), outpoint, 'unknown')
+  })
+  await check('u4 a named input whose transaction failed or was refused: data.reason sourceFailed', async () => {
+    const failed = await coinA(6304, 1000)
+    await w.exec("UPDATE transactions SET status = 'failed' WHERE txid = ?", failed.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', failed.txid)
+    unavailable(await createA([failed], 800), failed.outpoint, 'sourceFailed')
+    const refused = await coinA(6305, 1000)
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE txid = ?", refused.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', refused.txid)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, x'00', 'invalid')", refused.txid)
+    unavailable(await createA([refused], 800), refused.outpoint, 'sourceFailed')
+  })
+  await check('u5 a named input whose transaction waits on its send (held until the send is taken or the proof stored): data.reason sourcePending', async () => {
+    const c = await coinA(6306, 1000)
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE txid = ?", c.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', c.txid)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, x'00', 'unsent')", c.txid)
+    unavailable(await createA([c], 800), c.outpoint, 'sourcePending')
+  })
+  await check('u6 a named input held with no broadcast request, its transaction not completed: data.reason sourcePending', async () => {
+    const c = await coinA(6307, 1000)
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE txid = ?", c.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', c.txid)
+    unavailable(await createA([c], 800), c.outpoint, 'sourcePending')
+  })
+  // Why a request was refused is kept under its history's `refusal` key.
+  const sender = PrivateKey.fromRandom().toPublicKey().toString()
+  const keyB = PrivateKey.fromRandom(), rpcB = w.session(keyB)
+  await rpcB('findOrInsertUser', [keyB.toPublicKey().toString()])
+  // An AtomicBEEF of a fresh subject, its funding proven at 800000 + n; B internalizes output `index`.
+  const payment = (n, outputs = 1) => {
+    const funding = raw(Buffer.alloc(32, n % 256), 0x51, n)
+    const subject = raw(hash(funding), 0x51, n + 1, outputs)
+    roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
+    return { atomic, subject, t: txid(subject) }
+  }
+  const internalizeB = (n, atomic, index = 0) => rpcB('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'a payment', labels: [], seekPermission: false }])
+  const refusalOf = async t => {
+    const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
+    const h = JSON.parse(r.history || '{}').refusal ?? null
+    return { status: r.status, refusal: h && { by: h.by, outcome: h.outcome, detail: h.detail, secondSource: h.secondSource, when: typeof h.when } }
+  }
+  const monitorRun = async () => {
+    const response = await w.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', w.base), { method: 'POST' })
+    assert.equal(response.status, 200, await response.text())
+  }
+  for (const [n, mode, outcome, status, detail] of [[6401, 'invalid', 'invalidTx', 'invalid', /structural refusal/], [6402, 'double', 'doubleSpend', 'invalid', /DOUBLE_SPEND_ATTEMPTED/]]) {
+    await check(`r1 internalizeAction's own send refused (${mode}) and the second source does not know it: the request records the refusal (by internalizeAction, ${outcome}, the broadcaster's words, the second source's unknown)`, async () => {
+      arcade = mode
+      try {
+        const { atomic, t } = payment(n)
+        const r = await internalizeB(n, atomic)
+        assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, /rejected by network/)
+        const got = await refusalOf(t)
+        assert.equal(got.status, status); assert.ok(got.refusal, 'no refusal recorded')
+        assert.deepEqual({ ...got.refusal, detail: null }, { by: 'internalizeAction', outcome, detail: null, secondSource: 'unknown', when: 'string' })
+        assert.match(got.refusal.detail, detail); assert.ok(got.refusal.detail.length <= 512)
+      } finally { arcade = 'accept' }
+    })
+  }
+  await check('r2 an abort by the transaction\'s maker: the request records the refusal (by abortAction, aborted)', async () => {
+    const s = await w.seed(6403, false, 'nosend')
+    const r = await w.rpc('abortAction', [{}, { reference: s.reference }]); assert.ok(r.result, JSON.stringify(r))
+    assert.deepEqual(await refusalOf(s.txid), { status: 'invalid', refusal: { by: 'abortAction', outcome: 'aborted', detail: null, secondSource: null, when: 'string' } })
+  })
+  await check('r3 a local script refusal in processAction: the request records the refusal (by processAction, invalidTx, the verdict\'s words)', async () => {
+    const s = await w.seed(6404, true)
+    await processW(s)
+    const got = await refusalOf(s.txid)
+    assert.equal(got.status, 'invalid'); assert.ok(got.refusal, 'no refusal recorded')
+    assert.equal(got.refusal.by, 'processAction'); assert.equal(got.refusal.outcome, 'invalidTx'); assert.equal(typeof got.refusal.detail, 'string')
+  })
+  // (The monitor's other marks, its double spend's and its unfail pass's, are read in
+  // tests/worker_tracker_rule.mjs, mk12 and st17, whose stubs give the spent-status answers.)
+  await check('r4 the monitor marks a request invalid whose bytes are not its txid: the request records the refusal (by monitor, invalidTx)', async () => {
+    const bad = 'cd'.repeat(32)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unmined')", bad, raw(Buffer.alloc(32, 7), 0x51, 6405))
+    await monitorRun()
+    const a = await refusalOf(bad)
+    assert.equal(a.status, 'invalid'); assert.ok(a.refusal, 'no refusal recorded'); assert.deepEqual([a.refusal.by, a.refusal.outcome], ['monitor', 'invalidTx'])
+  })
+  await check('r5 a broadcaster refusal whose words carry a URL with its query and the request\'s headers: the record keeps the status word and the short reason alone; the error\'s text carries no more, and its data the refusal\'s member alone', async () => {
+    arcade = 'echo'
+    try {
+      const n = 6406, { atomic, t } = payment(n)
+      const r = await internalizeB(n, atomic)
+      assert.ok(r.error, JSON.stringify(r))
+      assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: t, refusal: 'invalidTx' })
+      const got = await refusalOf(t)
+      assert.ok(got.refusal, 'no refusal recorded'); assert.match(got.refusal.detail, /structural refusal/)
+      for (const text of [got.refusal.detail, r.error.message]) {
+        assert.doesNotMatch(text, /fixture-callback|fixture-bearer|callbackToken|authorization|\?/i, text)
+      }
+    } finally { arcade = 'accept' }
+  })
+  await check('r6 findProvenTxReqs returns a request\'s history without its notes and without its refusal record, to each user who holds the transaction; the take\'s record stays', async () => {
+    const s = await w.seed(6407, false, 'nosend')
+    const r = await w.rpc('abortAction', [{}, { reference: s.reference }]); assert.ok(r.result, JSON.stringify(r))
+    const taken = { when: '2026-01-01T00:00:00.000Z', by: 'fixture' }
+    await w.exec("UPDATE proven_tx_reqs SET history = json_set(history, '$.notes', json(?), '$.broadcastTaken', json(?)) WHERE txid = ?", JSON.stringify([{ when: '2026-01-01T00:00:00.000Z', what: 'fixtureNote', words: ['a broadcaster text'] }]), JSON.stringify(taken), s.txid)
+    const stored = JSON.parse((await w.row(s)).history)
+    assert.ok(stored.notes && stored.refusal, 'the fixture holds a note and a refusal record')
+    const userOfB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid) VALUES (?, 'holder-6407', 'completed', 0, 'fixture', ?)", userOfB, s.txid)
+    for (const [who, call] of [['the second holder', rpcB], ['the maker', w.rpc]]) {
+      const found = await call('findProvenTxReqs', [{}, { txids: [s.txid] }])
+      assert.ok(found.result, JSON.stringify(found)); assert.equal(found.result.length, 1, who)
+      const history = JSON.parse(found.result[0].history)
+      assert.equal(history.notes, undefined, `${who}: ${found.result[0].history}`)
+      assert.equal(history.refusal, undefined, `${who}: ${found.result[0].history}`)
+      assert.deepEqual(history.broadcastTaken, taken, who)
+    }
+  })
+  // A refused transaction answers one member, on its first and on its second presentation.
+  const refusedWith = (r, t, refusal) => {
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r))
+    assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: t, refusal }, JSON.stringify(r))
+    return r.error.message
+  }
+  for (const [n, mode, refusal] of [[6501, 'invalid', 'invalidTx'], [6502, 'double', 'doubleSpend']]) {
+    await check(`v1 a payment the network refuses (${mode}): the first presentation and the second (its own row failed) carry data.refusal ${refusal}; the texts stay`, async () => {
+      arcade = mode
+      try {
+        const { atomic, t } = payment(n)
+        const first = refusedWith(await internalizeB(n, atomic), t, refusal)
+        assert.match(first, /rejected by network/)
+        const second = refusedWith(await internalizeB(n, atomic), t, refusal)
+        assert.match(second, /invalid status: Failed/)
+      } finally { arcade = 'accept' }
+    })
+  }
+  await check('v2 a payment whose maker aborted it: data.refusal aborted on both presentations', async () => {
+    const n = 6503, { atomic, subject, t } = payment(n)
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", t, subject)
+    const a = await w.rpc('abortAction', [{}, { reference: `held-${n}` }]); assert.ok(a.result, JSON.stringify(a))
+    assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), /rejected by network/)
+    assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), /invalid status: Failed/)
+  })
+  for (const [n, status, refusal] of [[6504, 'invalid', 'unrecorded'], [6505, 'doubleSpend', 'doubleSpend']]) {
+    await check(`v3 a request marked ${status} with no record of why: data.refusal ${refusal} on both presentations`, async () => {
+      const { atomic, subject, t } = payment(n)
+      await w.exec('INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, ?)', t, subject, status)
+      refusedWith(await internalizeB(n, atomic), t, refusal)
+      refusedWith(await internalizeB(n, atomic), t, refusal)
+    })
+  }
+  // Payments presented at rest (past the D1 line), the second source not knowing them: held.
+  const atRestBucket = await w.mf.getR2Bucket('BEEF_AT_REST')
+  const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b }
+  // `extra` more outputs follow the first; the funding's 1,000 satoshis are shared among them.
+  const largePayment = (n, extra = 0) => {
+    const value = Buffer.alloc(8); value.writeUInt32LE(Math.floor(1000 / (1 + extra)))
+    const funding = raw(Buffer.alloc(32, n % 256), 0x51, n)
+    const carrier = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d]), u16(5000), Buffer.alloc(5000, 0x5a)])
+    const subject = Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([2 + extra]), ...Array.from({ length: 1 + extra }, () => Buffer.concat([value, Buffer.from([1, 0x51])])), Buffer.alloc(8), Buffer.from([0xfd]), u16(carrier.length), carrier, u32(n + 1)])
+    roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
+    assert.ok(atomic.length > 4096)
+    return { atomic, subject, t: txid(subject) }
+  }
+  const paid = (n, index) => ({ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } })
+  const kept = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'kept', customInstructions: 'fixture instructions' } })
+  const plain = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'plain' } })
+  const presentAtRest = async (n, atomic, outputs, label = 'first') => {
+    const key = `fixture/at-rest-${n}-${label}.beef`
+    const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
+    const before = posts
+    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs, description: 'outputs at rest', labels: [], seekPermission: false }])
+    return { r, posts: posts - before }
+  }
+  const userB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
+  const rowsOf = async t => (await w.db.prepare('SELECT vout, spendable, change, custom_instructions IS NOT NULL AS kept FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()).results.map(o => [o.vout, o.spendable, o.change, o.kept])
+  await check('h1 a second presentation of a held payment at rest names a wallet payment, a basket insertion with instructions and one without: each new row is written by its INSERT held where the monitor frees it (the payment, the insertion with instructions), offered where not', async () => {
+    const n = 6601, { atomic, t } = largePayment(n, 3)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)])
+    assert.ok(first.r.result, JSON.stringify(first.r)); assert.equal(first.posts, 0)
+    await w.exec('CREATE TABLE IF NOT EXISTS fixture_inserted (txid TEXT, vout INTEGER, spendable INTEGER)')
+    await w.exec(`CREATE TRIGGER fixture_insert_seen AFTER INSERT ON outputs WHEN NEW.txid = '${t}' BEGIN INSERT INTO fixture_inserted VALUES (NEW.txid, NEW.vout, NEW.spendable); END`)
+    let r
+    try { r = await presentAtRest(n, atomic, [paid(n, 1), kept(2), plain(3)], 'again') } finally { await w.exec('DROP TRIGGER fixture_insert_seen') }
+    assert.ok(r.r.result, JSON.stringify(r.r)); assert.deepEqual([r.r.result.accepted, r.r.result.isMerge], [true, true])
+    const seen = (await w.db.prepare('SELECT vout, spendable FROM fixture_inserted WHERE txid = ? ORDER BY vout').bind(t).all()).results.map(o => [o.vout, o.spendable])
+    assert.deepEqual(seen, [[1, 0], [2, 0], [3, 1]])
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0], [1, 0], [2, 0], [3, 1]])
+  })
+  await check('h2 a held payment at rest presented again by its user as a basket insertion without instructions: not re-classed (mergeResults merged false), kept a wallet payment, and offered at the monitor\'s take', async () => {
+    const n = 6602, { atomic, t } = largePayment(n)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)])
+    assert.ok(first.r.result, JSON.stringify(first.r))
+    assert.deepEqual(await rowsOf(t), [[0, 0, 1, 0]])
+    const again = await presentAtRest(n, atomic, [plain(0)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.r.result.isMerge, true)
+    assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: false }])
+    assert.deepEqual(await rowsOf(t), [[0, 0, 1, 0]])
+    arcTakes = true
+    try { await monitorRun() } finally { arcTakes = false }
+    assert.deepEqual(await rowsOf(t), [[0, 1, 1, 0]])
+  })
+  await check('h3 a held payment at rest presented again as a basket insertion with instructions: re-classed (still freed by the monitor), merged', async () => {
+    const n = 6603, { atomic, t } = largePayment(n)
+    await presentAtRest(n, atomic, [paid(n, 0)])
+    const again = await presentAtRest(n, atomic, [kept(0)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: true }])
+    assert.deepEqual(await rowsOf(t), [[0, 0, 0, 1]])
+  })
+  // A payment presented again with no broadcast request writes one, as a first presentation does.
+  const reqOf = async t => {
+    const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
+    return r ? { status: r.status, taken: !!JSON.parse(r.history || '{}').broadcastTaken } : null
+  }
+  const reqInsertErrs = t => w.exec(`CREATE TRIGGER fixture_req_insert_errs BEFORE INSERT ON proven_tx_reqs WHEN NEW.txid = '${t}' BEGIN SELECT RAISE(ABORT, 'fixture: the store errs'); END`)
+  await check('x1 a payment at rest with no broadcast request, presented again: the request stands queued unsent and the answer is a first presentation\'s (sendWithResults unproven, notDelayedResults serviceError); the monitor\'s take offers it', async () => {
+    const n = 6701, { atomic, t } = largePayment(n)
+    await reqInsertErrs(t)
+    let first
+    try { first = await presentAtRest(n, atomic, [paid(n, 0)]) } finally { await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+    assert.ok(first.r.error, JSON.stringify(first.r)); assert.equal(await reqOf(t), null)
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+    const again = await presentAtRest(n, atomic, [paid(n, 0)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.posts, 0)
+    assert.deepEqual([again.r.result.accepted, again.r.result.isMerge], [true, true])
+    assert.deepEqual(answerOf(again), { swr: [[t, 'unproven']], ndr: [[t, 'serviceError']] })
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+    arcTakes = true
+    try { await monitorRun() } finally { arcTakes = false }
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
+  })
+  await check('x2 a payment with no broadcast request whose send gets no verdict, presented again when the broadcaster takes it: sent in the call, the request unmined with the take recorded, the output offered', async () => {
+    const n = 6702, { atomic, t } = payment(n)
+    await reqInsertErrs(t)
+    arcade = 'unverified'
+    let first
+    try { first = await internalizeB(n, atomic) } finally { arcade = 'accept'; await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+    assert.ok(first.error, JSON.stringify(first)); assert.equal(await reqOf(t), null)
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+    const before = posts
+    const again = await internalizeB(n, atomic)
+    assert.ok(again.result, JSON.stringify(again)); assert.deepEqual([again.result.accepted, again.result.isMerge], [true, true])
+    assert.equal(posts - before, 1, 'submissions in the call')
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
+  })
+  await check('x3 a merge onto a row whose request stands sends nothing and writes no request', async () => {
+    const n = 6703, { atomic, t } = largePayment(n, 1)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
+    const again = await presentAtRest(n, atomic, [paid(n, 1)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.posts, 0)
+    assert.deepEqual(answerOf(again), { swr: null, ndr: null })
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+  })
+  await check('x4 a payment with no broadcast request presented again, naming another output, while the broadcaster gives no answer: both outputs held, the request standing, nothing taken', async () => {
+    const n = 6704, { atomic, t } = payment(n, 2)
+    await reqInsertErrs(t)
+    arcade = 'unverified'
+    let first, again
+    try {
+      try { first = await internalizeB(n, atomic) } finally { await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+      assert.ok(first.error, JSON.stringify(first)); assert.equal(await reqOf(t), null)
+      assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+      again = await internalizeB(n, atomic, 1)
+    } finally { arcade = 'accept' }
+    assert.ok(again.result, JSON.stringify(again)); assert.equal(again.result.isMerge, true)
+    const req = await reqOf(t)
+    assert.ok(req, 'no request'); assert.equal(req.taken, false)
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0], [1, 0]])
+  })
+  await check('a1 the monitor\'s send of a payment at rest asks arc.gorillapool.io alone, and it alone decides; a page that is not an ARC answer is no answer, whatever its words', async () => {
+    const n = 6801, { atomic, t } = largePayment(n)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+    arcHosts.length = 0; arcPages = true
+    try { await monitorRun() } finally { arcPages = false }
+    assert.deepEqual([...new Set(arcHosts)], ['arc.gorillapool.io'])
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
+  })
+  // END
+} finally { await w.mf.dispose() }
+console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
+if (failed) process.exitCode = 1

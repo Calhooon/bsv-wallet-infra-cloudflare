@@ -333,31 +333,39 @@ const INTERNALIZE_EXISTING_OUTPUTS_SQL: &str = "SELECT output_id, user_id, trans
 /// (transaction_id, vout, user_id); when one stands the statement writes
 /// nothing (`changes == 0`) and the output is merged onto that row. The
 /// script follows by a second statement (the blob store needs the row's id).
+/// A wallet payment's row is one the monitor frees: it is written held
+/// (spendable 0) when `offer` is 0, offered when 1.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, derivation_prefix, derivation_suffix, sender_identity_key,
-/// created_at, updated_at.
+/// script_length, offer, derivation_prefix, derivation_suffix,
+/// sender_identity_key, created_at, updated_at.
 const INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         derivation_prefix, derivation_suffix, sender_identity_key, \
         provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', 1, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', ?, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
-/// A basket insertion's outputs row, under the same key and the same rule.
+/// A basket insertion's outputs row, under the same key and the same rule;
+/// written held (spendable 0) when `offer` is 0 and it carries its
+/// instructions (one the monitor frees), else offered.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, custom_instructions, created_at, updated_at.
+/// script_length, offer, custom_instructions, custom_instructions,
+/// created_at, updated_at.
 const INTERNALIZE_INSERT_BASKET_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         custom_instructions, provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', 1, 0, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', \
+        CASE WHEN ? = 0 AND ? IS NOT NULL THEN 0 ELSE 1 END, 0, \
+        ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
 /// The outputs the monitor offers again at the send's take and at the stored
 /// proof (`send_waiting`, `store_proof_result`): a wallet payment's
 /// (`change = 1`), and a basket insertion's that carries its instructions.
-/// The two hold statements below hold an output only where it is one of these.
+/// The call's hold below, and a merge's INSERTs above, hold an output only
+/// where it is one of these.
 macro_rules! freed_by_the_monitor {
     () => {
         "(change = 1 OR custom_instructions IS NOT NULL)"
@@ -371,12 +379,8 @@ const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
     freed_by_the_monitor!()
 );
 
-/// A merge's new output held until the monitor frees it.
-/// Binds: updated_at, output_id.
-const HOLD_NEW_OUTPUT_SQL: &str = concat!(
-    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE output_id = ? AND ",
-    freed_by_the_monitor!()
-);
+/// Whether a broadcast request stands for the txid. Binds: txid.
+const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ? LIMIT 1";
 
 /// The subject's proof request. `proven_tx_reqs.txid` is unique: when a
 /// request stands (another writer's) the statement writes nothing
@@ -413,8 +417,17 @@ enum PostOutcome {
     RefusalHeld(String),
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source answered that it does not know it: the call is refused with
-    /// this message.
-    Rejected(String),
+    /// this message; the refusal of this call's own send, when it was one,
+    /// is recorded on the request the compensation writes.
+    Rejected(String, Option<OwnRefusal>),
+}
+
+/// The broadcaster's refusal of a call's own send: `invalidTx` or
+/// `doubleSpend`, and its words.
+#[derive(Clone, PartialEq, Eq)]
+struct OwnRefusal {
+    outcome: &'static str,
+    detail: String,
 }
 
 /// The subject of an AtomicBEEF, as the storage needs it.
@@ -810,7 +823,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let is_merge = existing_tx.is_some();
 
         if let Some(ref etx) = existing_tx {
-            validate_merge_status(&etx.status)?;
+            match validate_merge_status(&etx.status) {
+                // The caller's own row failed: the refusal's member beside
+                // the text.
+                Err(Error::ValidationError(message))
+                    if matches!(etx.status, TransactionStatus::Failed) =>
+                {
+                    return Err(self.tx_refused(&txid, message).await);
+                }
+                other => other?,
+            }
             // A row held on a refusal, with nothing credited: the call is
             // answered as the presentation that wrote it was, before any
             // write.
@@ -818,7 +840,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .refusal_held_answer(REFUSAL_HELD_ON_MERGE_SQL, &txid, etx.transaction_id)
                 .await?
             {
-                return Err(Error::ValidationError(answer));
+                return Err(held_refused(&txid, answer));
             }
         }
         // What this call writes is offered (spendable 1) unless it merges,
@@ -827,7 +849,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // then a new output the monitor frees is held, and a re-basketed
         // wallet payment keeps its spendable, as the presentation that wrote
         // the row left it. A first presentation is decided at step 10.
+        //
+        // A merge with no proof onto a row that is not `completed`, for whose
+        // txid no broadcast request stands, goes through step 10's
+        // send-or-hold as a first presentation does: the request is written
+        // and the transaction sent or queued. What it writes that the
+        // monitor frees is held, and stays held until the take offers it.
+        let heal = match &existing_tx {
+            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
+                Query::new(REQ_STANDS_SQL)
+                    .bind(txid.as_str())
+                    .fetch_optional::<serde_json::Value>(self.db)
+                    .await?
+                    .is_none()
+            }
+            _ => false,
+        };
         let offer: i64 = match &existing_tx {
+            _ if heal => 0,
             Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
                 i64::from(self.standing_req_offers(&txid).await?)
             }
@@ -1169,6 +1208,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
+                            .bind(offer)
                             .bind(payment.derivation_prefix.as_str())
                             .bind(payment.derivation_suffix.as_str())
                             .bind(payment.sender_identity_key.as_str())
@@ -1192,13 +1232,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             continue;
                         }
                         let new_out_id = out_meta.last_row_id;
-                        if offer == 0 {
-                            Query::new(HOLD_NEW_OUTPUT_SQL)
-                                .bind(now)
-                                .bind(new_out_id)
-                                .execute(self.db)
-                                .await?;
-                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", new_out_id, "locking_script", &od.locking_script)
@@ -1240,17 +1273,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         // resurrecting a spent stake that a later hand picked
                         // (double-spend orphan). Same guard the wallet-payment
                         // merge above already carries (audit minor-6).
+                        // A held row the monitor frees is not re-classed
+                        // out of what it frees (an insertion that carries
+                        // no instructions): the merge writes nothing and
+                        // says so (`merged: false`).
                         let meta = Query::new(
                             r#"UPDATE outputs
                             SET basket_id = ?, type = 'custom', change = 0,
                                 custom_instructions = ?, derivation_prefix = NULL,
                                 derivation_suffix = NULL, sender_identity_key = NULL, updated_at = ?
-                            WHERE output_id = ? AND basket_id IS NOT NULL"#,
+                            WHERE output_id = ? AND basket_id IS NOT NULL
+                              AND NOT (? IS NULL AND spendable = 0 AND spent_by IS NULL
+                                       AND (change = 1 OR custom_instructions IS NOT NULL))"#,
                         )
                         .bind(basket_id)
                         .bind(insertion.custom_instructions.as_deref())
                         .bind(now)
                         .bind(output_id)
+                        .bind(insertion.custom_instructions.as_deref())
                         .execute(self.db)
                         .await?;
                         // #56 fix 13: the strict basket-guard refusing the
@@ -1276,6 +1316,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
+                            .bind(offer)
+                            .bind(insertion.custom_instructions.as_deref())
                             .bind(insertion.custom_instructions.as_deref())
                             .bind(now)
                             .bind(now)
@@ -1298,13 +1340,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         }
 
                         let output_id = meta.last_row_id;
-                        if offer == 0 {
-                            Query::new(HOLD_NEW_OUTPUT_SQL)
-                                .bind(now)
-                                .bind(output_id)
-                                .execute(self.db)
-                                .await?;
-                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", output_id, "locking_script", &od.locking_script)
@@ -1332,7 +1367,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         //   Layer 1: Inline link — if proven_tx exists, link immediately
         //   Layer 2: Monitor — create proven_tx_req so monitor finds/confirms proof
         //   Layer 3: Safety net — review_status() catches any missed links
-        if !is_merge {
+        if !is_merge || heal {
             let mut linked = false;
 
             if has_proof {
@@ -1401,16 +1436,34 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
-                if let PostOutcome::Rejected(reason) = &post {
+                // A merge that writes the broadcast request: at the take,
+                // the outputs the monitor frees are offered, as the
+                // monitor's take offers them (best-effort, as every write
+                // after a take is).
+                if heal && post == PostOutcome::Sent {
+                    let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
+                        .bind(now)
+                        .bind(txid.as_str())
+                        .execute(self.db)
+                        .await;
+                    written_after_take(&txid, "the outputs' offer", freed);
+                }
+                if let PostOutcome::Rejected(reason, own) = &post {
                     // The call already wrote its transaction row and its
                     // spendable=1 outputs, and D1 has no rollback: the
                     // compensation takes this call's credit back explicitly
                     // (the reference internalizes in one transaction,
                     // internalizeAction.ts:417-437).
-                    self.compensate_rejected_internalize(&txid, &raw_tx, transaction_id, user_id)
-                        .await;
+                    self.compensate_rejected_internalize(
+                        &txid,
+                        &raw_tx,
+                        transaction_id,
+                        user_id,
+                        own.as_ref(),
+                    )
+                    .await;
                     restore?;
-                    return Err(Error::ValidationError(reason.clone()));
+                    return Err(self.tx_refused(&txid, reason.clone()).await);
                 }
                 // A policy refusal (B5, #50) demotes whatever INTERNALIZE_ZERO_CONF
                 // says: Arcade files a script failure under 461 and an input sum
@@ -1419,7 +1472,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // SEEN_ON_NETWORK on a later announce or a checked proof (the
                 // monitor's promotions), makes its outputs spendable.
                 let demote = match post {
-                    PostOutcome::Sent | PostOutcome::Rejected(_) => false,
+                    PostOutcome::Sent | PostOutcome::Rejected(..) => false,
                     PostOutcome::Transient => !self.internalize_zero_conf,
                     PostOutcome::PolicyHeld | PostOutcome::Queued | PostOutcome::RefusalHeld(_) => {
                         true
@@ -1486,7 +1539,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             return Err(e);
                         }
                     }
-                } else if post == PostOutcome::Transient {
+                } else if post == PostOutcome::Transient && !heal {
                     worker::console_log!(
                         "internalize: broadcast ServiceError for {} but INTERNALIZE_ZERO_CONF=true — keeping outputs spendable (0-conf)",
                         txid
@@ -1496,7 +1549,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 if let PostOutcome::RefusalHeld(reason) = post {
                     // The rows stay held without credit; the caller is
                     // answered the refusal.
-                    return Err(Error::ValidationError(reason));
+                    return Err(held_refused(&txid, reason));
                 }
             }
         }
@@ -1813,15 +1866,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid,
                         standing.status
                     );
-                    return Ok(PostOutcome::Rejected(format!(
-                        "Transaction {} rejected by network ({})",
-                        txid,
-                        if standing.status == "doubleSpend" {
-                            "double-spend"
-                        } else {
-                            "invalid tx"
-                        }
-                    )));
+                    return Ok(PostOutcome::Rejected(
+                        format!(
+                            "Transaction {} rejected by network ({})",
+                            txid,
+                            if standing.status == "doubleSpend" {
+                                "double-spend"
+                            } else {
+                                "invalid tx"
+                            }
+                        ),
+                        None,
+                    ));
                 }
                 _ => {}
             }
@@ -1839,7 +1895,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
-        // Broadcast the FULL BEEF (not just raw_tx) to ensure ARC/TAAL receive
+        // Broadcast the FULL BEEF (not just raw_tx) to ensure ARC receives
         // the complete ancestor chain with their proofs. Broadcasting only the
         // raw tx causes the orphan-mempool problem: if any parent hasn't yet
         // propagated to a given miner's mempool, the child gets dropped into
@@ -1907,6 +1963,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 PostOutcome::Sent
             }
             Err(crate::services::BroadcastError::DoubleSpend(msg)) => {
+                let msg = super::tracker_rule::kept_words(&msg);
                 // Double-spend verdict from ARC. CHAIN-TRUTH GATE first
                 // (review H2): an old-but-mined tx re-validated fresh can
                 // come back "inputs missing/spent" — spent by ITSELF. Only
@@ -1928,14 +1985,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid, msg
                     )),
                     NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(format!(
-                            "Transaction {} rejected by network (double-spend): {}",
-                            txid, msg
-                        )))
+                        return Ok(PostOutcome::Rejected(
+                            format!(
+                                "Transaction {} rejected by network (double-spend): {}",
+                                txid, msg
+                            ),
+                            Some(OwnRefusal {
+                                outcome: "doubleSpend",
+                                detail: msg,
+                            }),
+                        ))
                     }
                 }
             }
             Err(crate::services::BroadcastError::InvalidTx(msg)) => {
+                let msg = super::tracker_rule::kept_words(&msg);
                 // Same chain-truth gate + compensation as the double-spend
                 // arm (audit C1 + review H2).
                 match self.network_knows_txid(txid).await {
@@ -1951,10 +2015,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid, msg
                     )),
                     NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(format!(
-                            "Transaction {} rejected by network (invalid tx): {}",
-                            txid, msg
-                        )))
+                        return Ok(PostOutcome::Rejected(
+                            format!(
+                                "Transaction {} rejected by network (invalid tx): {}",
+                                txid, msg
+                            ),
+                            Some(OwnRefusal {
+                                outcome: "invalidTx",
+                                detail: msg,
+                            }),
+                        ))
                     }
                 }
             }
@@ -2137,12 +2207,40 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     ///
     /// No row of another user is touched. Best-effort (errors logged, not
     /// propagated — the caller is already returning the reject).
+    /// The refusal of an internalizeAction whose transaction was refused:
+    /// `message`, and in its data the member read from the request for
+    /// `txid` (`refusal_member`).
+    async fn tx_refused(&self, txid: &str, message: String) -> Error {
+        #[derive(Deserialize)]
+        struct Row {
+            status: Option<String>,
+            outcome: Option<String>,
+        }
+        let row: Option<Row> = match Query::new(REFUSAL_OF_REQ_SQL)
+            .bind(txid)
+            .fetch_optional(self.db)
+            .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                worker::console_error!("internalize: the refusal of {} was not read: {}", txid, e);
+                None
+            }
+        };
+        let member = refusal_member(
+            row.as_ref().and_then(|r| r.status.as_deref()),
+            row.as_ref().and_then(|r| r.outcome.as_deref()),
+        );
+        tx_refused_error(txid, message, member)
+    }
+
     async fn compensate_rejected_internalize(
         &self,
         txid: &str,
         raw_tx: &[u8],
         transaction_id: i64,
         user_id: i64,
+        own: Option<&OwnRefusal>,
     ) {
         let now = Utc::now();
         let r1 = Query::new(COMPENSATE_FAIL_TX_SQL)
@@ -2162,7 +2260,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // permanently invisible to self-correction. INSERT OR IGNORE keyed
         // on the txid uniqueness in practice (existing row = already
         // covered).
-        let _ = Query::new(COMPENSATE_REQ_SQL)
+        let written = Query::new(COMPENSATE_REQ_SQL)
             .bind(txid)
             .bind(raw_tx)
             .bind(now)
@@ -2170,6 +2268,26 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .bind(txid)
             .execute(self.db)
             .await;
+        // The request this compensation wrote `invalid` keeps why: the
+        // broadcaster's refusal of this call's own send, and the second
+        // source's word that the network does not know it.
+        if let (Ok(meta), Some(own)) = (&written, own) {
+            if meta.changes > 0 {
+                super::tracker_rule::record_refusal(
+                    self.db,
+                    super::tracker_rule::refusal_record(
+                        &now.to_rfc3339(),
+                        "internalizeAction",
+                        own.outcome,
+                        Some(&own.detail),
+                        Some("unknown"),
+                        txid,
+                        "invalid",
+                    ),
+                )
+                .await;
+            }
+        }
         if r1.is_err() || r2.is_err() {
             worker::console_error!(
                 "internalize compensation for rejected txid={} incomplete: tx={:?} outputs={:?}",
@@ -2216,6 +2334,55 @@ fn input_mark_decision(
             set_spent_by: user_tx_id,
         },
     }
+}
+
+/// The `data.code` of an internalizeAction refused because its transaction
+/// was refused.
+pub(crate) const TX_REFUSED_CODE: &str = "ERR_TX_REFUSED";
+
+/// The status of the request for a txid and the outcome its refusal record
+/// keeps. Binds: txid.
+const REFUSAL_OF_REQ_SQL: &str = "SELECT status, \
+    CASE WHEN json_valid(history) THEN json_extract(history, '$.refusal.outcome') END AS outcome \
+    FROM proven_tx_reqs WHERE txid = ?";
+
+/// `data.refusal` of a refused transaction, from its request: the outcome
+/// its refusal record keeps (`invalidTx`, `doubleSpend`, `aborted`); with no
+/// record, `doubleSpend` for a request marked `doubleSpend`, else
+/// `unrecorded`.
+fn refusal_member(status: Option<&str>, outcome: Option<&str>) -> &'static str {
+    match outcome {
+        Some("invalidTx") => "invalidTx",
+        Some("doubleSpend") => "doubleSpend",
+        Some("aborted") => "aborted",
+        _ if status == Some("doubleSpend") => "doubleSpend",
+        _ => "unrecorded",
+    }
+}
+
+/// `data.refusal` of a refusal held on the request, read from the held
+/// answer's own words.
+fn held_refusal_member(answer: &str) -> &'static str {
+    if answer.contains("rejected by network (double-spend)") {
+        "doubleSpend"
+    } else if answer.contains("rejected by network (invalid tx)") {
+        "invalidTx"
+    } else {
+        "unrecorded"
+    }
+}
+
+fn tx_refused_error(txid: &str, message: String, member: &str) -> Error {
+    Error::Refused {
+        message,
+        data: serde_json::json!({ "code": TX_REFUSED_CODE, "txid": txid, "refusal": member }),
+    }
+}
+
+/// A refusal held on the request, answered with its member.
+fn held_refused(txid: &str, answer: String) -> Error {
+    let member = held_refusal_member(&answer);
+    tx_refused_error(txid, answer, member)
 }
 
 fn validate_merge_status(status: &TransactionStatus) -> Result<()> {
@@ -2541,7 +2708,12 @@ mod tests {
             "WHERE output_id = ? AND (basket_id IS NOT ",
             "NULL OR spent_by IS NULL)"
         );
-        let strict = concat!("WHERE output_id = ? AND basket_id IS NOT ", "NULL\"#");
+        // The strict guard, followed by the clause that keeps a held row in
+        // what the monitor frees.
+        let strict = concat!(
+            "WHERE output_id = ? AND basket_id IS NOT ",
+            "NULL\n                              AND NOT (? IS NULL AND spendable = 0"
+        );
         assert_eq!(
             src.matches(relaxed).count(),
             1,
@@ -3230,6 +3402,7 @@ mod tests {
                                 self.vout,
                                 ONE_SATS,
                                 25i64,
+                                1i64,
                                 "prefix",
                                 "suffix",
                                 "02cc",
@@ -3605,6 +3778,8 @@ mod tests {
                     vout,
                     ONE_SATS,
                     1i64,
+                    1i64,
+                    Option::<&str>::None,
                     Option::<&str>::None,
                     "t",
                     "t"
@@ -3628,8 +3803,8 @@ mod tests {
         let orphan = conn.execute(
             INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
             rusqlite::params![
-                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, "p", "s", "02cc",
-                "t", "t"
+                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, 1i64, "p", "s",
+                "02cc", "t", "t"
             ],
         );
         assert!(orphan.is_err());
@@ -3859,6 +4034,7 @@ mod tests {
                 0,
                 1000,
                 25,
+                1,
                 "p",
                 "s",
                 "02cc",
@@ -4404,24 +4580,177 @@ mod tests {
         assert_eq!(read("p").0, "proven");
     }
 
+    #[test]
+    fn a_refused_transaction_is_named_by_one_member() {
+        assert_eq!(
+            refusal_member(Some("invalid"), Some("invalidTx")),
+            "invalidTx"
+        );
+        assert_eq!(
+            refusal_member(Some("invalid"), Some("doubleSpend")),
+            "doubleSpend"
+        );
+        assert_eq!(refusal_member(Some("invalid"), Some("aborted")), "aborted");
+        assert_eq!(refusal_member(Some("doubleSpend"), None), "doubleSpend");
+        assert_eq!(refusal_member(Some("invalid"), None), "unrecorded");
+        assert_eq!(refusal_member(None, None), "unrecorded");
+        assert_eq!(
+            held_refusal_member("Transaction t rejected by network (double-spend): x"),
+            "doubleSpend"
+        );
+        assert_eq!(
+            held_refusal_member("Transaction t rejected by network (invalid tx): x"),
+            "invalidTx"
+        );
+        let e = held_refused(
+            "t",
+            "Transaction t rejected by network (invalid tx): x".into(),
+        );
+        let answer = crate::door::errors::rpc_error(serde_json::json!(1), &e);
+        assert_eq!(answer["error"]["code"], -32602);
+        assert_eq!(
+            answer["error"]["data"],
+            serde_json::json!({ "code": "ERR_TX_REFUSED", "txid": "t", "refusal": "invalidTx" })
+        );
+    }
+
+    // =========================================================================
+    // Why a request was refused is recorded on the request its mark moved
+    // =========================================================================
+
+    fn qval_params(binds: Vec<crate::d1::QVal>) -> Vec<rusqlite::types::Value> {
+        use crate::d1::QVal;
+        binds
+            .into_iter()
+            .map(|b| match b {
+                QVal::Null => rusqlite::types::Value::Null,
+                QVal::Int(i) => rusqlite::types::Value::Integer(i),
+                QVal::Text(t) => rusqlite::types::Value::Text(t),
+                QVal::Bool(b) => rusqlite::types::Value::Integer(b as i64),
+                QVal::Blob(b) => rusqlite::types::Value::Blob(b),
+                QVal::Float(f) => rusqlite::types::Value::Real(f),
+            })
+            .collect()
+    }
+
+    /// `RECORD_REFUSAL_SQL` after a mark: the record lands on the request the
+    /// mark moved, bounded; a request marked at another time keeps the record
+    /// it had. (The monitor's own marks and records run in the Worker suite
+    /// `tests/worker_tracker_rule.mjs`, mk12 and st17.)
+    #[test]
+    fn a_refusal_is_recorded_on_the_request_its_mark_moved() {
+        use super::super::tracker_rule::{refusal_record, RECORD_REFUSAL_SQL, REFUSAL_DETAIL_MAX};
+        let conn = one_db();
+        conn.execute_batch(
+            "INSERT INTO proven_tx_reqs (proven_tx_req_id, txid, status, history, raw_tx) VALUES \
+               (1, 'a', 'unmined', '{}', x'00'), \
+               (2, 'b', 'doubleSpend', '{\"refusal\":{\"by\":\"earlier\"}}', x'00');",
+        )
+        .unwrap();
+        let now = "2026-12-09T00:00:00+00:00";
+        for (id, txid) in [(1, "a"), (2, "b")] {
+            conn.execute(
+                "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = ? WHERE proven_tx_req_id = ? \
+                 AND status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg')",
+                rusqlite::params![now, id],
+            )
+            .unwrap();
+            let long = "x".repeat(2 * REFUSAL_DETAIL_MAX);
+            conn.execute(
+                RECORD_REFUSAL_SQL,
+                rusqlite::params_from_iter(qval_params(refusal_record(
+                    now,
+                    "monitor",
+                    "doubleSpend",
+                    Some(&long),
+                    Some("spenderKnown"),
+                    txid,
+                    "doubleSpend",
+                ))),
+            )
+            .unwrap();
+        }
+        let history = |txid: &str| -> serde_json::Value {
+            let h: String = conn
+                .query_row(
+                    "SELECT history FROM proven_tx_reqs WHERE txid = ?",
+                    [txid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&h).unwrap()
+        };
+        let a = history("a");
+        assert_eq!(a["refusal"]["by"], "monitor");
+        assert_eq!(a["refusal"]["outcome"], "doubleSpend");
+        assert_eq!(a["refusal"]["secondSource"], "spenderKnown");
+        assert_eq!(a["refusal"]["when"], now);
+        assert_eq!(
+            a["refusal"]["detail"].as_str().unwrap().len(),
+            REFUSAL_DETAIL_MAX
+        );
+        assert_eq!(history("b")["refusal"]["by"], "earlier");
+
+        // A mark of a request held unfail that the network does not know.
+        conn.execute_batch(
+            "INSERT INTO proven_tx_reqs (proven_tx_req_id, txid, status, history, raw_tx) VALUES (3, 'c', 'unfail', 'attempted', x'00');",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE proven_tx_req_id = ?",
+            rusqlite::params![now, 3],
+        )
+        .unwrap();
+        conn.execute(
+            RECORD_REFUSAL_SQL,
+            rusqlite::params_from_iter(qval_params(refusal_record(
+                now,
+                "monitor",
+                "invalidTx",
+                Some("unfail: the network does not know it"),
+                Some("unknown"),
+                "c",
+                "invalid",
+            ))),
+        )
+        .unwrap();
+        let c = history("c");
+        assert_eq!(c["previous"], "attempted");
+        assert_eq!(c["refusal"]["secondSource"], "unknown");
+        assert_eq!(c["refusal"]["outcome"], "invalidTx");
+    }
+
     // =========================================================================
     // An output is held only where the monitor's re-marks free it
     // =========================================================================
 
-    /// The monitor's statements that offer a transaction's outputs again (at
-    /// the send's take, at the stored proof, ...), as `src/monitor.rs` writes
-    /// them.
+    /// The re-mark's text, pinned: the one statement run at
+    /// the send's take, the stored proof, the canary's SEEN and the unfail
+    /// proof.
+    const REMARK_TEXT_PINNED: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+
+    /// The monitor's statement that offers a transaction's outputs again (at
+    /// the send's take, at the stored proof, ...), read from its one place,
+    /// and no re-mark of a txid's outputs written out beside it.
     fn monitor_remarks() -> Vec<String> {
-        include_str!("../monitor.rs")
+        let shared = crate::monitor::REMARK_FREED_OUTPUTS_SQL;
+        assert_eq!(shared, REMARK_TEXT_PINNED, "the re-mark's text changed");
+        let monitor = include_str!("../monitor.rs");
+        let written_out: Vec<&str> = monitor
             .lines()
             .map(str::trim)
-            .filter(|l| {
-                l.starts_with(
-                    "\"UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0",
-                )
-            })
-            .map(|l| l[1..l.rfind('"').unwrap()].to_string())
-            .collect()
+            .filter(|l| l.contains("UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid"))
+            .collect();
+        assert_eq!(
+            written_out.len(),
+            1,
+            "a re-mark written out beside the shared statement: {written_out:?}"
+        );
+        assert!(
+            monitor.matches("REMARK_FREED_OUTPUTS_SQL").count() >= 5,
+            "the take, the proof, the canary's SEEN and the unfail proof name the shared statement"
+        );
+        vec![shared.to_string()]
     }
 
     /// One row of each class (change, custom instructions) of one
@@ -4467,7 +4796,6 @@ mod tests {
     #[test]
     fn an_output_is_held_only_where_the_monitor_frees_it() {
         let remarks = monitor_remarks();
-        assert_eq!(remarks.len(), 4, "the monitor's re-marks: {remarks:?}");
         let now = "2026-12-08T00:00:00Z";
         for remark in &remarks {
             let freed = held_classes_db(0);
@@ -4479,20 +4807,42 @@ mod tests {
                 .unwrap();
             assert_eq!(vouts_at(&call, 0), freed, "{remark}");
 
+            // A merge's new rows, written by their INSERTs with offer 0: a
+            // wallet payment (vout 0), a basket insertion with instructions
+            // (vout 2) and one without (vout 3): held exactly where the
+            // re-mark frees.
             let merge = held_classes_db(1);
-            let ids: Vec<i64> = {
-                let mut stmt = merge.prepare("SELECT output_id FROM outputs").unwrap();
-                stmt.query_map([], |r| r.get(0))
-                    .unwrap()
-                    .map(|v| v.unwrap())
-                    .collect()
-            };
-            for id in ids {
+            merge.execute("DELETE FROM outputs", []).unwrap();
+            merge
+                .execute(
+                    INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
+                    rusqlite::params![1, 1, 10, "aa", 0, 1, 1, 0, "p", "s", "02cc", now, now],
+                )
+                .unwrap();
+            for (vout, instructions) in [(2, Some("i")), (3, None)] {
                 merge
-                    .execute(HOLD_NEW_OUTPUT_SQL, rusqlite::params![now, id])
+                    .execute(
+                        INTERNALIZE_INSERT_BASKET_OUTPUT_SQL,
+                        rusqlite::params![
+                            1,
+                            1,
+                            10,
+                            "aa",
+                            vout,
+                            1,
+                            1,
+                            0,
+                            instructions,
+                            instructions,
+                            now,
+                            now
+                        ],
+                    )
                     .unwrap();
             }
-            assert_eq!(vouts_at(&merge, 0), freed, "{remark}");
+            assert_eq!(vouts_at(&merge, 0), vec![0, 2], "{remark}");
+            merge.execute(remark, rusqlite::params![now, "aa"]).unwrap();
+            assert!(vouts_at(&merge, 0).is_empty(), "{remark}");
         }
         assert_eq!(
             vouts_at(

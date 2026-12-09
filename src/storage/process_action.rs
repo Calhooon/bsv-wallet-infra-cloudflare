@@ -16,7 +16,10 @@
 use crate::d1::batch::BatchCollector;
 use crate::d1::{QVal, Query};
 use crate::error::{Error, Result};
-use crate::types::{SendWithResult, StorageProcessActionArgs, StorageProcessActionResults};
+use crate::types::{
+    ReviewActionResult, ReviewActionResultStatus, SendWithResult, StorageProcessActionArgs,
+    StorageProcessActionResults,
+};
 use bsv_sdk::primitives::from_var_int;
 use chrono::Utc;
 use serde::Deserialize;
@@ -507,7 +510,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // A script refusal established here is the only immediate-post failure.
         // Missing local parent bytes are no verdict; the monitor keeps re-asking.
         if let Some(reason) = self.local_script_refusal(raw_tx).await? {
-            self.fail_local_script(user_id, provided_txid, &reason)
+            self.fail_local_script(user_id, provided_txid, &reason, "processAction")
                 .await?;
             return Ok(StorageProcessActionResults {
                 send_with_results: Some(vec![SendWithResult {
@@ -538,6 +541,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // RPC on ARC and defeating the whole point of is_delayed; the
         // monitor's send_waiting owns delayed broadcast via the 'unsent'
         // req).
+        // What the broadcaster answered in this call, for the answer below:
+        // `None` when the call sent nothing.
+        let mut sent_word: Option<ReviewActionResultStatus> = None;
         if tx_status == "sending" && !args.is_delayed {
             let beef_hex_opt: Option<String> = input_beef_bytes.as_ref().and_then(|ib| {
                 use bsv_sdk::transaction::Beef;
@@ -605,8 +611,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         ],
                     );
                     let _ = bcast_batch.execute().await;
+                    sent_word = Some(ReviewActionResultStatus::Success);
                 }
                 Err(error) => {
+                    // A refusal or no verdict: the row stays `sending` and the
+                    // monitor sends it again; the answer says the word.
+                    sent_word = Some(match &error {
+                        crate::services::BroadcastError::InvalidTx(_) => {
+                            ReviewActionResultStatus::InvalidTx
+                        }
+                        crate::services::BroadcastError::DoubleSpend(_) => {
+                            ReviewActionResultStatus::DoubleSpend
+                        }
+                        crate::services::BroadcastError::ServiceError(_)
+                        | crate::services::BroadcastError::PolicyRefusal(_) => {
+                            ReviewActionResultStatus::ServiceError
+                        }
+                    });
                     let outcome = match &error {
                         crate::services::BroadcastError::InvalidTx(_) => "invalidTx",
                         crate::services::BroadcastError::DoubleSpend(_) => "doubleSpend",
@@ -632,10 +653,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let mut send_results = Vec::new();
 
         if !args.is_no_send || args.is_send_with {
-            // The main transaction
+            // The main transaction: `unproven` when the broadcaster took it
+            // in this call, else `sending`.
             send_results.push(SendWithResult {
                 txid: provided_txid.to_string(),
-                status: "sending".to_string(),
+                status: if sent_word == Some(ReviewActionResultStatus::Success) {
+                    "unproven"
+                } else {
+                    "sending"
+                }
+                .to_string(),
             });
 
             // Process send_with txids (batch broadcast)
@@ -678,9 +705,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
         bench.done();
 
+        // With `sendWith` companions (each queued for the monitor's send), a
+        // taken send answers no `notDelayedResults`: the reference's own
+        // storage sends the companions with it and answers each `unproven`
+        // and `success`, which its wallet reads as no review.
+        let taken_with_companions =
+            sent_word == Some(ReviewActionResultStatus::Success) && !args.send_with.is_empty();
         Ok(StorageProcessActionResults {
             send_with_results: Some(send_results),
-            not_delayed_results: None,
+            not_delayed_results: sent_word.filter(|_| !taken_with_companions).map(|status| {
+                vec![ReviewActionResult {
+                    txid: provided_txid.to_string(),
+                    status,
+                    competing_txs: None,
+                    competing_beef: None,
+                }]
+            }),
             log: None,
         })
     }
@@ -739,7 +779,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if let Some(bytes) = bytes {
                 if compute_txid(&bytes) == txid {
                     if let Some(reason) = self.local_script_refusal(&bytes).await? {
-                        self.fail_local_script(user_id, txid, &reason).await?;
+                        self.fail_local_script(
+                            user_id,
+                            txid,
+                            &reason,
+                            "updateTransactionStatusAfterBroadcast",
+                        )
+                        .await?;
                     }
                 }
             }

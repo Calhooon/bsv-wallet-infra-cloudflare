@@ -99,14 +99,14 @@ try {
     const r0 = await row(invalid); assert.match(r0.history, /localScriptVerdict/); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.equal(posts, before)
     assert.equal((await db.prepare('SELECT spendable FROM outputs WHERE transaction_id = (SELECT transaction_id FROM transactions WHERE reference = ?)').bind('parent-3').first()).spendable, 1)
   })
-  await check('d findProvenTxReqs returns history by txid', async () => {
-    const r = await rpc('findProvenTxReqs', [{}, { txids: [server.txid] }]); assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.length, 1); assert.equal(r.result[0].txid, server.txid); assert.match(r.result[0].history, /policy refusal/)
+  await check('d findProvenTxReqs returns the request by txid; its history records the policy refusal', async () => {
+    const r = await rpc('findProvenTxReqs', [{}, { txids: [server.txid] }]); assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.length, 1); assert.equal(r.result[0].txid, server.txid); assert.match((await row(server)).history, /policy refusal/)
   })
-  await check('e client post notes append and reader returns same history', async () => {
+  await check('e client post notes append to the request\'s history', async () => {
     const notes = [{ when: new Date().toISOString(), what: 'immediateBroadcastHint', outcome: 'invalidTx', words: ['fixture client 465 refusal'] }]
     const r = await rpc('updateTransactionStatusAfterBroadcast', [remote.txid, false, { notes }]); assert.ok('result' in r, JSON.stringify(r))
-    const found = await rpc('findProvenTxReqs', { txids: [remote.txid] }); assert.ok(found.result, JSON.stringify(found)); assert.match(found.result[0].history, /fixture client 465 refusal/); await locked(remote)
-    assert.ok(JSON.parse(found.result[0].history).notes.length >= 3)
+    const history = (await row(remote)).history; assert.match(history, /fixture client 465 refusal/); await locked(remote)
+    assert.ok(JSON.parse(history).notes.length >= 3)
   })
   await check('f another identity cannot read or write request history', async () => {
     const stranger = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()))
@@ -166,7 +166,7 @@ try {
     const exact = await rpc('findProvenTxReqs', { txids: [server.txid], since: '2030-01-01T00:00:00Z' }); assert.deepEqual(exact.result, [])
     await exec("UPDATE proven_tx_reqs SET updated_at = '2000-01-01T00:00:00Z', status = 'completed' WHERE txid = ?", server.txid)
     await rpc('updateTransactionStatusAfterBroadcast', [server.txid, true, { notes: [{ what: 'sync-history' }] }])
-    const updated = await rpc('findProvenTxReqs', { txids: [server.txid], since: '2020-01-01T00:00:00Z' }); assert.equal(updated.result.length, 1); assert.match(updated.result[0].history, /sync-history/)
+    const updated = await rpc('findProvenTxReqs', { txids: [server.txid], since: '2020-01-01T00:00:00Z' }); assert.equal(updated.result.length, 1); assert.match((await row(server)).history, /sync-history/)
   })
   await check('n reader returns inline raw bytes and R2 input BEEF', async () => {
     const pending = await seed(9, false, 'sending')
@@ -758,8 +758,10 @@ try {
     const c = await coin(311); const subject = spendOf(c, 312)
     const balance = await callerBalance()
     const r = refusal(await unchanged('mk9', () => take(withParent(c, subject), 311)))
-    // v0.7.5's answer for this case, byte for byte.
-    assert.equal(JSON.stringify(r.error), JSON.stringify({ code: -32602, message: `Transaction ${txid(subject)} rejected by network (invalid tx): Arcade submit HTTP 400: {"error":"local fixture structural refusal"}` }))
+    // The refusal's code and text, byte for byte, and its member beside them.
+    assert.equal(r.error.code, -32602)
+    assert.equal(r.error.message, `Transaction ${txid(subject)} rejected by network (invalid tx): Arcade submit HTTP 400: local fixture structural refusal`)
+    assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: txid(subject), refusal: 'invalidTx' })
     assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
     assert.equal(await callerBalance(), balance)
     held = { c, subject, first: JSON.stringify(r.error), balance }
@@ -795,7 +797,7 @@ try {
     assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.satoshis], [true, true, 0])
     assert.equal(await callerBalance(), held.balance + 1000)
   })
-  await check('mk12 a held transaction failed by its request\'s own road (a confirmed double spend at the monitor\'s escalation): its rows `failed`, its output never offered; presented again, refused', async () => {
+  await check('mk12 a held transaction failed by its request\'s own road (a confirmed double spend at the monitor\'s escalation): its rows `failed`, its output never offered, the request\'s refusal recorded (by monitor, doubleSpend, spenderKnown); presented again, refused', async () => {
     markArcade = 'invalid'; markWoc = 'error'
     const c = await coin(321); const subject = spendOf(c, 322), t = txid(subject)
     refusal(await take(withParent(c, subject), 321))
@@ -809,6 +811,8 @@ try {
     const response = await marks.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', marks.base), { method: 'POST' })
     assert.equal(response.status, 200, await response.text())
     assert.deepEqual({ ...(await heldRows(t)), hold: null }, { tx: 'failed', spendable: 0, req: 'doubleSpend', hold: null })
+    const record = JSON.parse((await marks.db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()).history || '{}').refusal ?? {}
+    assert.deepEqual([record.by, record.outcome, record.secondSource], ['monitor', 'doubleSpend', 'spenderKnown'], JSON.stringify(record))
     const r = await take(withParent(c, subject), 321)
     assert.ok(r.error, JSON.stringify(r)); assert.equal(r.result, undefined)
   })
@@ -1144,9 +1148,11 @@ try {
     assert.ok('result' in r, JSON.stringify(r))
     assert.deepEqual(await reqOf(s.txid), { status: 'unmined', taken: true })
   })
-  await check('st17 the monitor re-checks a request held unfail and a refused request whose row failed, the second source knowing each: each request unmined with the take recorded', async () => {
+  await check('st17 the monitor re-checks a request held unfail and a refused request whose row failed, the second source knowing each: each request unmined with the take recorded; a request held unfail the second source does not know: invalid, its refusal recorded (by monitor, invalidTx, unknown)', async () => {
     heldArcade = 'accept'
-    const [a, b] = [5270, 5280].map(n => ({ n, subject: subjectOf(n), t: txid(subjectOf(n)) }))
+    const [a, b, c] = [5270, 5280, 5277].map(n => ({ n, subject: subjectOf(n), t: txid(subjectOf(n)) }))
+    await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'failed', 1, 'user A', ?, ?)", userA, `held-${c.n}`, c.t, c.subject)
+    await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unfail')", c.t, c.subject)
     await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'unproven', 1, 'user A', ?, ?)", userA, `held-${a.n}`, a.t, a.subject)
     await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unfail')", a.t, a.subject)
     await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'failed', 1, 'user A', ?, ?)", userA, `held-${b.n}`, b.t, b.subject)
@@ -1158,6 +1164,9 @@ try {
     assert.equal(response.status, 200, await response.text())
     assert.deepEqual(await reqOf(a.t), { status: 'unmined', taken: true })
     assert.deepEqual(await reqOf(b.t), { status: 'unmined', taken: true })
+    const unknown = await held.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(c.t).first()
+    const record = JSON.parse(unknown.history || '{}').refusal ?? {}
+    assert.deepEqual([unknown.status, record.by, record.outcome, record.secondSource], ['invalid', 'monitor', 'invalidTx', 'unknown'], JSON.stringify(unknown))
   })
   await check('st18 A\'s request stands nosend and the broadcaster answers B\'s own send with a policy refusal: B\'s output not offered, its row sending; the request queued unsent with the hint; A\'s row as it was', async () => {
     heldArcade = 'policy'

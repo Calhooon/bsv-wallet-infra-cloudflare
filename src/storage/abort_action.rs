@@ -161,6 +161,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let now = Utc::now();
         let now_str = now.to_rfc3339();
 
+        #[derive(Deserialize)]
+        struct TxidRow {
+            txid: Option<String>,
+        }
+        let abort_txid: Option<String> =
+            Query::new("SELECT txid FROM transactions WHERE transaction_id = ?")
+                .bind(tx_id)
+                .fetch_optional::<TxidRow>(self.db)
+                .await?
+                .and_then(|r| r.txid);
+
         let mut batch = BatchCollector::new(self.db);
 
         // Release locked inputs (outputs that were marked as spent by this transaction).
@@ -192,8 +203,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
              WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = ?) \
                AND status IN ('unsent', 'nosend', 'sending', 'unprocessed', 'unmined', 'unknown', 'unconfirmed', 'callback')",
-            vec![QVal::Text(now_str), QVal::Int(tx_id)],
+            vec![QVal::Text(now_str.clone()), QVal::Int(tx_id)],
         )?;
+        // The request this abort marked keeps why: aborted by its maker.
+        if let Some(txid) = abort_txid.as_deref() {
+            batch.add(
+                super::tracker_rule::RECORD_REFUSAL_SQL,
+                super::tracker_rule::refusal_record(
+                    &now_str,
+                    "abortAction",
+                    "aborted",
+                    None,
+                    None,
+                    txid,
+                    "invalid",
+                ),
+            )?;
+        }
 
         batch.execute().await?;
 
