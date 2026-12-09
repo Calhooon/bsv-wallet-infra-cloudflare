@@ -251,6 +251,64 @@ try {
     await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, x'00', 'unsent')", c.txid)
     unavailable(await createA([c], 800), c.outpoint, 'sourcePending')
   })
+  // Why a request was refused is kept under its history's `refusal` key.
+  const sender = PrivateKey.fromRandom().toPublicKey().toString()
+  const keyB = PrivateKey.fromRandom(), rpcB = w.session(keyB)
+  await rpcB('findOrInsertUser', [keyB.toPublicKey().toString()])
+  // An AtomicBEEF of a fresh subject, its funding proven at 800000 + n; B internalizes output `index`.
+  const payment = (n, outputs = 1) => {
+    const funding = raw(Buffer.alloc(32, n % 256), 0x51, n)
+    const subject = raw(hash(funding), 0x51, n + 1, outputs)
+    roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
+    return { atomic, subject, t: txid(subject) }
+  }
+  const internalizeB = (n, atomic, index = 0) => rpcB('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'a payment', labels: [], seekPermission: false }])
+  const refusalOf = async t => {
+    const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
+    const h = JSON.parse(r.history || '{}').refusal ?? null
+    return { status: r.status, refusal: h && { by: h.by, outcome: h.outcome, detail: h.detail, secondSource: h.secondSource, when: typeof h.when } }
+  }
+  const monitorRun = async () => {
+    const response = await w.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', w.base), { method: 'POST' })
+    assert.equal(response.status, 200, await response.text())
+  }
+  for (const [n, mode, outcome, status, detail] of [[6401, 'invalid', 'invalidTx', 'invalid', /structural refusal/], [6402, 'double', 'doubleSpend', 'invalid', /DOUBLE_SPEND_ATTEMPTED/]]) {
+    await check(`r1 internalizeAction's own send refused (${mode}) and the second source does not know it: the request records the refusal (by internalizeAction, ${outcome}, the broadcaster's words, the second source's unknown)`, async () => {
+      arcade = mode
+      try {
+        const { atomic, t } = payment(n)
+        const r = await internalizeB(n, atomic)
+        assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, /rejected by network/)
+        const got = await refusalOf(t)
+        assert.equal(got.status, status); assert.ok(got.refusal, 'no refusal recorded')
+        assert.deepEqual({ ...got.refusal, detail: null }, { by: 'internalizeAction', outcome, detail: null, secondSource: 'unknown', when: 'string' })
+        assert.match(got.refusal.detail, detail); assert.ok(got.refusal.detail.length <= 512)
+      } finally { arcade = 'accept' }
+    })
+  }
+  await check('r2 an abort by the transaction\'s maker: the request records the refusal (by abortAction, aborted)', async () => {
+    const s = await w.seed(6403, false, 'nosend')
+    const r = await w.rpc('abortAction', [{}, { reference: s.reference }]); assert.ok(r.result, JSON.stringify(r))
+    assert.deepEqual(await refusalOf(s.txid), { status: 'invalid', refusal: { by: 'abortAction', outcome: 'aborted', detail: null, secondSource: null, when: 'string' } })
+  })
+  await check('r3 a local script refusal in processAction: the request records the refusal (by processAction, invalidTx, the verdict\'s words)', async () => {
+    const s = await w.seed(6404, true)
+    await processW(s)
+    const got = await refusalOf(s.txid)
+    assert.equal(got.status, 'invalid'); assert.ok(got.refusal, 'no refusal recorded')
+    assert.equal(got.refusal.by, 'processAction'); assert.equal(got.refusal.outcome, 'invalidTx'); assert.equal(typeof got.refusal.detail, 'string')
+  })
+  // (The monitor's other marks, its unfail pass's and its double spend's, are run natively:
+  // the unfail pass runs in half the minutes of the clock, the double spend needs spent-status
+  // answers this stub does not give.)
+  await check('r4 the monitor marks a request invalid whose bytes are not its txid: the request records the refusal (by monitor, invalidTx)', async () => {
+    const bad = 'cd'.repeat(32)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unmined')", bad, raw(Buffer.alloc(32, 7), 0x51, 6405))
+    await monitorRun()
+    const a = await refusalOf(bad)
+    assert.equal(a.status, 'invalid'); assert.ok(a.refusal, 'no refusal recorded'); assert.deepEqual([a.refusal.by, a.refusal.outcome], ['monitor', 'invalidTx'])
+  })
   // END
 } finally { await w.mf.dispose() }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)

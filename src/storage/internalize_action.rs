@@ -413,8 +413,17 @@ enum PostOutcome {
     RefusalHeld(String),
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source answered that it does not know it: the call is refused with
-    /// this message.
-    Rejected(String),
+    /// this message; the refusal of this call's own send, when it was one,
+    /// is recorded on the request the compensation writes.
+    Rejected(String, Option<OwnRefusal>),
+}
+
+/// The broadcaster's refusal of a call's own send: `invalidTx` or
+/// `doubleSpend`, and its words.
+#[derive(Clone, PartialEq, Eq)]
+struct OwnRefusal {
+    outcome: &'static str,
+    detail: String,
 }
 
 /// The subject of an AtomicBEEF, as the storage needs it.
@@ -1401,14 +1410,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
-                if let PostOutcome::Rejected(reason) = &post {
+                if let PostOutcome::Rejected(reason, own) = &post {
                     // The call already wrote its transaction row and its
                     // spendable=1 outputs, and D1 has no rollback: the
                     // compensation takes this call's credit back explicitly
                     // (the reference internalizes in one transaction,
                     // internalizeAction.ts:417-437).
-                    self.compensate_rejected_internalize(&txid, &raw_tx, transaction_id, user_id)
-                        .await;
+                    self.compensate_rejected_internalize(
+                        &txid,
+                        &raw_tx,
+                        transaction_id,
+                        user_id,
+                        own.as_ref(),
+                    )
+                    .await;
                     restore?;
                     return Err(Error::ValidationError(reason.clone()));
                 }
@@ -1419,7 +1434,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // SEEN_ON_NETWORK on a later announce or a checked proof (the
                 // monitor's promotions), makes its outputs spendable.
                 let demote = match post {
-                    PostOutcome::Sent | PostOutcome::Rejected(_) => false,
+                    PostOutcome::Sent | PostOutcome::Rejected(..) => false,
                     PostOutcome::Transient => !self.internalize_zero_conf,
                     PostOutcome::PolicyHeld | PostOutcome::Queued | PostOutcome::RefusalHeld(_) => {
                         true
@@ -1813,15 +1828,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid,
                         standing.status
                     );
-                    return Ok(PostOutcome::Rejected(format!(
-                        "Transaction {} rejected by network ({})",
-                        txid,
-                        if standing.status == "doubleSpend" {
-                            "double-spend"
-                        } else {
-                            "invalid tx"
-                        }
-                    )));
+                    return Ok(PostOutcome::Rejected(
+                        format!(
+                            "Transaction {} rejected by network ({})",
+                            txid,
+                            if standing.status == "doubleSpend" {
+                                "double-spend"
+                            } else {
+                                "invalid tx"
+                            }
+                        ),
+                        None,
+                    ));
                 }
                 _ => {}
             }
@@ -1928,10 +1946,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid, msg
                     )),
                     NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(format!(
-                            "Transaction {} rejected by network (double-spend): {}",
-                            txid, msg
-                        )))
+                        return Ok(PostOutcome::Rejected(
+                            format!(
+                                "Transaction {} rejected by network (double-spend): {}",
+                                txid, msg
+                            ),
+                            Some(OwnRefusal {
+                                outcome: "doubleSpend",
+                                detail: msg,
+                            }),
+                        ))
                     }
                 }
             }
@@ -1951,10 +1975,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid, msg
                     )),
                     NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(format!(
-                            "Transaction {} rejected by network (invalid tx): {}",
-                            txid, msg
-                        )))
+                        return Ok(PostOutcome::Rejected(
+                            format!(
+                                "Transaction {} rejected by network (invalid tx): {}",
+                                txid, msg
+                            ),
+                            Some(OwnRefusal {
+                                outcome: "invalidTx",
+                                detail: msg,
+                            }),
+                        ))
                     }
                 }
             }
@@ -2143,6 +2173,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         raw_tx: &[u8],
         transaction_id: i64,
         user_id: i64,
+        own: Option<&OwnRefusal>,
     ) {
         let now = Utc::now();
         let r1 = Query::new(COMPENSATE_FAIL_TX_SQL)
@@ -2162,7 +2193,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // permanently invisible to self-correction. INSERT OR IGNORE keyed
         // on the txid uniqueness in practice (existing row = already
         // covered).
-        let _ = Query::new(COMPENSATE_REQ_SQL)
+        let written = Query::new(COMPENSATE_REQ_SQL)
             .bind(txid)
             .bind(raw_tx)
             .bind(now)
@@ -2170,6 +2201,26 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .bind(txid)
             .execute(self.db)
             .await;
+        // The request this compensation wrote `invalid` keeps why: the
+        // broadcaster's refusal of this call's own send, and the second
+        // source's word that the network does not know it.
+        if let (Ok(meta), Some(own)) = (&written, own) {
+            if meta.changes > 0 {
+                super::tracker_rule::record_refusal(
+                    self.db,
+                    super::tracker_rule::refusal_record(
+                        &now.to_rfc3339(),
+                        "internalizeAction",
+                        own.outcome,
+                        Some(&own.detail),
+                        Some("unknown"),
+                        txid,
+                        "invalid",
+                    ),
+                )
+                .await;
+            }
+        }
         if r1.is_err() || r2.is_err() {
             worker::console_error!(
                 "internalize compensation for rejected txid={} incomplete: tx={:?} outputs={:?}",
@@ -4402,6 +4453,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read("p").0, "proven");
+    }
+
+    // =========================================================================
+    // Why a request was refused is recorded on the request its mark moved
+    // =========================================================================
+
+    fn qval_params(binds: Vec<crate::d1::QVal>) -> Vec<rusqlite::types::Value> {
+        use crate::d1::QVal;
+        binds
+            .into_iter()
+            .map(|b| match b {
+                QVal::Null => rusqlite::types::Value::Null,
+                QVal::Int(i) => rusqlite::types::Value::Integer(i),
+                QVal::Text(t) => rusqlite::types::Value::Text(t),
+                QVal::Bool(b) => rusqlite::types::Value::Integer(b as i64),
+                QVal::Blob(b) => rusqlite::types::Value::Blob(b),
+                QVal::Float(f) => rusqlite::types::Value::Real(f),
+            })
+            .collect()
+    }
+
+    /// The monitor's double-spend mark, then its record: the record lands on
+    /// the request the mark moved, bounded; a request marked at another time
+    /// keeps the record it had.
+    #[test]
+    fn a_refusal_is_recorded_on_the_request_its_mark_moved() {
+        use super::super::tracker_rule::{refusal_record, RECORD_REFUSAL_SQL, REFUSAL_DETAIL_MAX};
+        let conn = one_db();
+        conn.execute_batch(
+            "INSERT INTO proven_tx_reqs (proven_tx_req_id, txid, status, history, raw_tx) VALUES \
+               (1, 'a', 'unmined', '{}', x'00'), \
+               (2, 'b', 'doubleSpend', '{\"refusal\":{\"by\":\"earlier\"}}', x'00');",
+        )
+        .unwrap();
+        let now = "2026-12-09T00:00:00+00:00";
+        for (id, txid) in [(1, "a"), (2, "b")] {
+            conn.execute(
+                "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = ? WHERE proven_tx_req_id = ? \
+                 AND status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg')",
+                rusqlite::params![now, id],
+            )
+            .unwrap();
+            let long = "x".repeat(2 * REFUSAL_DETAIL_MAX);
+            conn.execute(
+                RECORD_REFUSAL_SQL,
+                rusqlite::params_from_iter(qval_params(refusal_record(
+                    now,
+                    "monitor",
+                    "doubleSpend",
+                    Some(&long),
+                    Some("spenderKnown"),
+                    txid,
+                    "doubleSpend",
+                ))),
+            )
+            .unwrap();
+        }
+        let history = |txid: &str| -> serde_json::Value {
+            let h: String = conn
+                .query_row(
+                    "SELECT history FROM proven_tx_reqs WHERE txid = ?",
+                    [txid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&h).unwrap()
+        };
+        let a = history("a");
+        assert_eq!(a["refusal"]["by"], "monitor");
+        assert_eq!(a["refusal"]["outcome"], "doubleSpend");
+        assert_eq!(a["refusal"]["secondSource"], "spenderKnown");
+        assert_eq!(a["refusal"]["when"], now);
+        assert_eq!(
+            a["refusal"]["detail"].as_str().unwrap().len(),
+            REFUSAL_DETAIL_MAX
+        );
+        assert_eq!(history("b")["refusal"]["by"], "earlier");
+
+        // The unfail pass's mark of a request the network does not know.
+        conn.execute_batch(
+            "INSERT INTO proven_tx_reqs (proven_tx_req_id, txid, status, history, raw_tx) VALUES (3, 'c', 'unfail', 'attempted', x'00');",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE proven_tx_req_id = ?",
+            rusqlite::params![now, 3],
+        )
+        .unwrap();
+        conn.execute(
+            RECORD_REFUSAL_SQL,
+            rusqlite::params_from_iter(qval_params(refusal_record(
+                now,
+                "monitor",
+                "invalidTx",
+                Some("unfail: the network does not know it"),
+                Some("unknown"),
+                "c",
+                "invalid",
+            ))),
+        )
+        .unwrap();
+        let c = history("c");
+        assert_eq!(c["previous"], "attempted");
+        assert_eq!(c["refusal"]["secondSource"], "unknown");
+        assert_eq!(c["refusal"]["outcome"], "invalidTx");
     }
 
     // =========================================================================

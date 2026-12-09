@@ -1239,6 +1239,19 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
             .bind(req_id)
             .execute(db)
             .await;
+            crate::storage::tracker_rule::record_refusal(
+                db,
+                crate::storage::tracker_rule::refusal_record(
+                    &now,
+                    "monitor",
+                    "invalidTx",
+                    Some("its raw_tx does not hash to its txid"),
+                    None,
+                    &txid,
+                    "invalid",
+                ),
+            )
+            .await;
             continue;
         }
 
@@ -1470,6 +1483,18 @@ async fn escalate_unknown_req<P: ProofService>(
                 "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = ? WHERE proven_tx_req_id = ? \
                  AND status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg')",
                 vec![QVal::Text(now.clone()), QVal::Int(req_id)],
+            );
+            let _ = batch.add(
+                crate::storage::tracker_rule::RECORD_REFUSAL_SQL,
+                crate::storage::tracker_rule::refusal_record(
+                    &now,
+                    "monitor",
+                    "doubleSpend",
+                    Some(&format!("an input is spent by {spending_txid}")),
+                    Some("spenderKnown"),
+                    txid,
+                    "doubleSpend",
+                ),
             );
             let _ = batch.add(
                 "UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ?",
@@ -2369,6 +2394,19 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     .bind(now.as_str())
                     .bind(req_id)
                     .execute(db)
+                    .await;
+                    crate::storage::tracker_rule::record_refusal(
+                        db,
+                        crate::storage::tracker_rule::refusal_record(
+                            &now,
+                            "monitor",
+                            "invalidTx",
+                            Some("unfail: the network does not know it"),
+                            Some("unknown"),
+                            &txid,
+                            "invalid",
+                        ),
+                    )
                     .await;
                     console_log!("Unfail invalid (network-unknown): txid={}", txid);
                 } else {

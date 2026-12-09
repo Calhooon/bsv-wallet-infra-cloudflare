@@ -510,7 +510,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // A script refusal established here is the only immediate-post failure.
         // Missing local parent bytes are no verdict; the monitor keeps re-asking.
         if let Some(reason) = self.local_script_refusal(raw_tx).await? {
-            self.fail_local_script(user_id, provided_txid, &reason)
+            self.fail_local_script(user_id, provided_txid, &reason, "processAction")
                 .await?;
             return Ok(StorageProcessActionResults {
                 send_with_results: Some(vec![SendWithResult {
@@ -773,7 +773,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if let Some(bytes) = bytes {
                 if compute_txid(&bytes) == txid {
                     if let Some(reason) = self.local_script_refusal(&bytes).await? {
-                        self.fail_local_script(user_id, txid, &reason).await?;
+                        self.fail_local_script(
+                            user_id,
+                            txid,
+                            &reason,
+                            "updateTransactionStatusAfterBroadcast",
+                        )
+                        .await?;
                     }
                 }
             }

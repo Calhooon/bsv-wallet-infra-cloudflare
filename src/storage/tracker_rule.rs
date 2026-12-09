@@ -113,6 +113,60 @@ pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = j
          ELSE json_object('previous', history) END, \
     '$.broadcastTaken', json_object('when', ?, 'by', ?)) WHERE txid = ?";
 
+/// Why a broadcast request was marked refused (`invalid`, `doubleSpend`),
+/// under the history's own `refusal` key: `{when, by, outcome, detail,
+/// secondSource}`. `outcome` is `invalidTx`, `doubleSpend` or `aborted`;
+/// `detail` the broadcaster's or the check's words, at most
+/// `REFUSAL_DETAIL_MAX` characters; `secondSource` what the second source
+/// answered, where it was asked. Written only onto the request the mark
+/// itself moved: its status is the mark's and its `updated_at` the mark's own.
+/// Binds: when, by, outcome, detail, second_source, txid, status, updated_at.
+pub(crate) const RECORD_REFUSAL_SQL: &str = "UPDATE proven_tx_reqs SET history = json_set(\
+    CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
+         ELSE json_object('previous', history) END, \
+    '$.refusal', json_object('when', ?, 'by', ?, 'outcome', ?, 'detail', ?, 'secondSource', ?)) \
+     WHERE txid = ? AND status = ? AND updated_at = ?";
+
+/// The most characters of a refusal's `detail`.
+pub(crate) const REFUSAL_DETAIL_MAX: usize = 512;
+
+/// The binds of `RECORD_REFUSAL_SQL` for the mark of `txid` to `status` at
+/// `when` (the mark's own `updated_at`).
+pub(crate) fn refusal_record(
+    when: &str,
+    by: &str,
+    outcome: &str,
+    detail: Option<&str>,
+    second_source: Option<&str>,
+    txid: &str,
+    status: &str,
+) -> Vec<QVal> {
+    let detail: Option<String> =
+        detail.map(|d| d.chars().take(REFUSAL_DETAIL_MAX).collect::<String>());
+    vec![
+        QVal::Text(when.to_string()),
+        QVal::Text(by.to_string()),
+        QVal::Text(outcome.to_string()),
+        detail.into(),
+        second_source.map(str::to_string).into(),
+        QVal::Text(txid.to_string()),
+        QVal::Text(status.to_string()),
+        QVal::Text(when.to_string()),
+    ]
+}
+
+/// Runs `RECORD_REFUSAL_SQL` with `refusal_record`'s binds; an error is
+/// logged, never answered.
+pub(crate) async fn record_refusal(db: &worker::D1Database, binds: Vec<QVal>) {
+    let mut q = Query::new(RECORD_REFUSAL_SQL);
+    for b in binds {
+        q = q.bind(b);
+    }
+    if let Err(e) = q.execute(db).await {
+        worker::console_error!("the refusal of a broadcast request was not recorded: {}", e);
+    }
+}
+
 pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value) -> Result<()> {
     Query::new(APPEND_NOTE_SQL)
         .bind(note.to_string())
@@ -199,6 +253,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         user_id: i64,
         txid: &str,
         reason: &str,
+        by: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let mut batch = BatchCollector::new(self.db);
@@ -218,6 +273,10 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             ],
         )?;
         batch.add(&format!("UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend') AND EXISTS (SELECT 1 FROM transactions WHERE transaction_id IN ({IDS}))"), vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
+        batch.add(
+            RECORD_REFUSAL_SQL,
+            refusal_record(&now, by, "invalidTx", Some(reason), None, txid, "invalid"),
+        )?;
         batch.add(&format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id IN ({IDS})"), vec![QVal::Text(now), QVal::Text(txid.into()), QVal::Int(user_id)])?;
         batch.execute().await?;
         Ok(())
