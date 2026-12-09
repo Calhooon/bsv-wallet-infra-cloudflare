@@ -188,6 +188,25 @@ try {
     assert.ok(r.result, JSON.stringify(r)); assert.equal(posts, before)
     assert.deepEqual(answerOf(r), { swr: [[s.txid, 'sending']], ndr: null })
   })
+  // listActions lists failed actions under the reference's special-operation label.
+  const FAILED_ACTIONS_LABEL_ID = '97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153'
+  const listA = labels => w.rpc('listActions', [{ identityKey: '' }, { labels, limit: 1000 }])
+  const described = (r, d) => { assert.ok(r.result, JSON.stringify(r)); return r.result.actions.filter(a => a.description === d) }
+  await check('l1 a failed action is listed under the failed-actions label (status failed), with an ordinary label beside it as a filter; the default list and an ordinary label do not list it', async () => {
+    const named = await coinA(6201, 1000)
+    const d = 'a failed refund 6201'
+    const r = await w.rpc('createAction', [{ identityKey: '' }, { description: d, labels: ['refund-6201'], inputs: [{ outpoint: named.outpoint, inputDescription: 'the payment' }], outputs: [{ lockingScript: p2pkh(7).toString('hex'), satoshis: 800, outputDescription: 'the refund' }], options: { namedInputsOnly: true } }])
+    assert.ok(r.result, JSON.stringify(r)); await abortA(r)
+    assert.equal((await w.db.prepare('SELECT status FROM transactions WHERE reference = ?').bind(r.result.reference).first()).status, 'failed')
+    assert.deepEqual(described(await listA([FAILED_ACTIONS_LABEL_ID]), d).map(a => a.status), ['failed'])
+    assert.deepEqual(described(await listA([FAILED_ACTIONS_LABEL_ID, 'refund-6201']), d).map(a => a.status), ['failed'])
+    assert.deepEqual(described(await listA([FAILED_ACTIONS_LABEL_ID, 'another-label']), d), [])
+    const all = await listA([FAILED_ACTIONS_LABEL_ID]); assert.ok(all.result.actions.every(a => a.status === 'failed'), JSON.stringify(all.result.actions.map(a => a.status)))
+    assert.deepEqual(described(await listA([]), d), [])
+    assert.deepEqual(described(await listA(['refund-6201']), d), [])
+    const unfail = await listA([FAILED_ACTIONS_LABEL_ID, 'unfail'])
+    assert.ok(unfail.error, JSON.stringify(unfail)); assert.equal(unfail.error.code, -32602); assert.match(unfail.error.message, /unfail/)
+  })
   // END
 } finally { await w.mf.dispose() }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)

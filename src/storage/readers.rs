@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::d1::chunks::{fetch_all_chunked, json_in, placeholders};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::{
     d1::{QVal, Query},
     door::bounds::MAX_LIST_LIMIT,
@@ -281,6 +281,11 @@ const VALID_OUTPUT_STATUSES: &str = "'completed', 'unproven', 'nosend', 'sending
 
 /// Status set for BALANCE computation — excludes 'nosend' (deliberately
 /// unbroadcast txs are not money until sent; TS specOpWalletBalance parity).
+/// The reference's `listActions` label that lists failed actions
+/// (`specOpFailedActions`, `wallet-toolbox/src/sdk/types.ts`).
+pub const SPEC_OP_FAILED_ACTIONS: &str =
+    "97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153";
+
 const BALANCE_OUTPUT_STATUSES: &str = "'completed', 'unproven', 'sending'";
 
 impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'a, B> {
@@ -647,13 +652,31 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let include_outputs = args.include_outputs.unwrap_or(false);
         let include_output_locking_scripts = args.include_output_locking_scripts.unwrap_or(false);
 
-        let valid_statuses =
-            "'completed', 'unprocessed', 'sending', 'unproven', 'unsigned', 'nosend', 'nonfinal'";
+        // The reference's failed-actions label (`specOpFailedActions`) lists
+        // the actions whose status is `failed`; the other labels named beside
+        // it filter as labels do.
+        let failed_only = args.labels.iter().any(|l| l == SPEC_OP_FAILED_ACTIONS);
+        let labels: Vec<String> = args
+            .labels
+            .iter()
+            .filter(|l| l.as_str() != SPEC_OP_FAILED_ACTIONS)
+            .cloned()
+            .collect();
+        if failed_only && labels.iter().any(|l| l == "unfail") {
+            return Err(Error::ValidationError(
+                "listActions: 'unfail' beside the failed-actions label is not served; the label lists failed actions only".to_string(),
+            ));
+        }
+        let valid_statuses = if failed_only {
+            "'failed'"
+        } else {
+            "'completed', 'unprocessed', 'sending', 'unproven', 'unsigned', 'nosend', 'nonfinal'"
+        };
 
         // Look up label IDs if provided
-        let label_ids = self.resolve_label_ids(user_id, &args.labels).await?;
-        if !args.labels.is_empty() {
-            if label_query_mode == "all" && label_ids.len() < args.labels.len() {
+        let label_ids = self.resolve_label_ids(user_id, &labels).await?;
+        if !labels.is_empty() {
+            if label_query_mode == "all" && label_ids.len() < labels.len() {
                 return Ok(ListActionsResult {
                     total_actions: 0,
                     actions: vec![],
