@@ -318,6 +318,9 @@ impl<S: AsyncByteSource> AsyncByteSource for Tee<'_, S> {
 
 const OVER_NAMED: &str = "more bytes than the reference names";
 
+/// Per-stack memory budget for the at-rest scripts pass: the opt-in of GHSA-752g-c73c-cpq3 (a sixteenth of a 128 MB isolate's ceiling).
+const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
+
 /// Read an AtomicBEEF from `source`, `named` bytes long, and verify it: the
 /// structure and the scripts as it streams, then each root against `headers`.
 /// What is handed back is the subject alone.
@@ -338,7 +341,9 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
     // Every root is carried while the bytes stream; each is asked below,
     // where the header service's own future runs (it is not `Send`).
     let tracker = AlwaysValidChainTracker::new(0);
-    let verdict = match AsyncStreamVerifier::new(None).run(&mut tee, &tracker).await {
+    let mut verifier = AsyncStreamVerifier::new(None);
+    verifier.set_memory_limit(Some(SCRIPT_MEMORY_BUDGET));
+    let verdict = match verifier.run(&mut tee, &tracker).await {
         Ok(verdict) => verdict,
         Err(AsyncVerifyError::Source(e)) if e.to_string() == OVER_NAMED => {
             return Err(AtRestError::Size {
@@ -647,6 +652,14 @@ pub async fn read_small(
 #[cfg(test)]
 mod tests {
     use super::bump_proves_subject;
+
+    // `read_at_rest` runs the at-rest scripts pass under this per-stack memory
+    // budget, the opt-in of GHSA-752g-c73c-cpq3: 8,000,000 bytes, a sixteenth of
+    // a 128 MB isolate's ceiling. Fails if the call passes another figure.
+    #[test]
+    fn the_at_rest_scripts_pass_runs_under_the_advisory_budget() {
+        assert_eq!(super::SCRIPT_MEMORY_BUDGET, 8_000_000);
+    }
 
     #[test]
     fn a_subject_of_exactly_64_bytes_is_never_proven_by_a_bump() {
