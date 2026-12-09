@@ -160,6 +160,34 @@ try {
       await abortA(r)
     }
   })
+  // processAction's answer after its own send says what the broadcaster answered in the call.
+  const processW = s => w.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
+  const answerOf = r => ({ swr: r.result.sendWithResults?.map(x => [x.txid, x.status]) ?? null, ndr: r.result.notDelayedResults?.map(x => [x.txid, x.status]) ?? null })
+  for (const [n, mode, swr, ndr, txStatus] of [
+    [6101, 'accept', 'unproven', 'success', 'unproven'],
+    [6102, 'invalid', 'sending', 'invalidTx', 'sending'],
+    [6103, 'double', 'sending', 'doubleSpend', 'sending'],
+    [6104, 'unverified', 'sending', 'serviceError', 'sending'],
+  ]) {
+    await check(`p1 processAction whose own send the broadcaster answers ${mode}: sendWithResults ${swr}, notDelayedResults ${ndr}; the row ${txStatus}`, async () => {
+      arcade = mode
+      try {
+        const s = await w.seed(n, false, 'unsigned', true)
+        const before = posts
+        const r = await processW(s)
+        assert.ok(r.result, JSON.stringify(r)); assert.ok(posts > before, 'nothing sent')
+        assert.deepEqual(answerOf(r), { swr: [[s.txid, swr]], ndr: [[s.txid, ndr]] })
+        assert.equal((await w.row(s)).tx_status, txStatus)
+      } finally { arcade = 'accept' }
+    })
+  }
+  await check('p2 processAction that sends nothing in the call (isDelayed): sendWithResults sending, no notDelayedResults', async () => {
+    const s = await w.seed(6105, false, 'unsigned', true)
+    const before = posts
+    const r = await w.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: true, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
+    assert.ok(r.result, JSON.stringify(r)); assert.equal(posts, before)
+    assert.deepEqual(answerOf(r), { swr: [[s.txid, 'sending']], ndr: null })
+  })
   // END
 } finally { await w.mf.dispose() }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
