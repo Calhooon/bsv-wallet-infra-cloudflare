@@ -38,18 +38,22 @@ are named by their program and their date, and the manifest then read 0.1.0.
   request is queued `unsent` for the monitor's next send. Refused by the
   network: the standing request and every other user's rows are left as they
   are; only the caller's own row is failed.
-- **What is held.** On the three paths below, an output held is one the
-  monitor frees at the send's take or at the stored proof: a wallet
-  payment's, and a basket insertion's that carries its instructions
-  (`customInstructions`). It is held (spendable `0`) until the monitor's
-  send of the transaction is taken or its proof is stored.
+- **What is held.** With `INTERNALIZE_ZERO_CONF` on (`true`, `1` or `yes`),
+  an output held on the three paths below is one the monitor frees at the
+  send's take or at the stored proof: a wallet payment's, and a basket
+  insertion's that carries its instructions (`customInstructions`). With it
+  off or unset, a payment presented at rest holds every output the call
+  wrote, as a transient fault does; the other two paths hold the outputs the
+  monitor frees. An output the monitor frees is held (spendable `0`) until
+  the monitor's send of the transaction is taken or its proof is stored.
 - **A payment presented at rest** (`beefAtRest`, past the D1 line) is never
   posted from the call. When the second source says the network holds it, it
   is answered as a take. Otherwise, or when the second source gives no
-  answer, the outputs the monitor frees are held, the caller's inputs are
-  given back, and a request the call writes, or a standing `nosend` request,
-  is queued `unsent` for the monitor's send; the answer carries
-  `sendWithResults` `unproven` and `notDelayedResults` `serviceError`.
+  answer, the outputs the monitor frees are held with `INTERNALIZE_ZERO_CONF`
+  on, and every output the call wrote with it off or unset; the caller's
+  inputs are given back, and a request the call writes, or a standing
+  `nosend` request, is queued `unsent` for the monitor's send; the answer
+  carries `sendWithResults` `unproven` and `notDelayedResults` `serviceError`.
 - **A call that ends in an error at its broadcast request holds what the
   monitor frees.** When `internalizeAction` answers an error at its broadcast
   request (a read or a write of the request, its BEEF or its notes) before

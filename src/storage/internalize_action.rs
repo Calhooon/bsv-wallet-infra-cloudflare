@@ -357,7 +357,7 @@ const INTERNALIZE_INSERT_BASKET_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
 /// The outputs the monitor offers again at the send's take and at the stored
 /// proof (`send_waiting`, `store_proof_result`): a wallet payment's
 /// (`change = 1`), and a basket insertion's that carries its instructions.
-/// An output is held only where it is one of these.
+/// The two hold statements below hold an output only where it is one of these.
 macro_rules! freed_by_the_monitor {
     () => {
         "(change = 1 OR custom_instructions IS NOT NULL)"
@@ -1876,7 +1876,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // A BEEF at rest is never made whole to be posted (NL-7). The
                 // subject the network already holds needs no broadcast; one it
                 // does not know, or gives no answer for, is queued for the
-                // monitor's send, the outputs the monitor frees held meanwhile.
+                // monitor's send. Meanwhile, with INTERNALIZE_ZERO_CONF on, the
+                // outputs the monitor frees are held; with it off or unset,
+                // every output the call wrote is held (the demotion below).
                 BeefBlob::AtRest { .. } => {
                     if self.network_knows_txid(txid).await == NetworkWord::Knows {
                         Ok(crate::services::BroadcastResult {
