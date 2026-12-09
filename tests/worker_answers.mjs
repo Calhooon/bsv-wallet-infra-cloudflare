@@ -343,6 +343,65 @@ try {
       refusedWith(await internalizeB(n, atomic), t, refusal)
     })
   }
+  // Payments presented at rest (past the D1 line), the second source not knowing them: held.
+  const atRestBucket = await w.mf.getR2Bucket('BEEF_AT_REST')
+  const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b }
+  // `extra` more outputs follow the first; the funding's 1,000 satoshis are shared among them.
+  const largePayment = (n, extra = 0) => {
+    const value = Buffer.alloc(8); value.writeUInt32LE(Math.floor(1000 / (1 + extra)))
+    const funding = raw(Buffer.alloc(32, n % 256), 0x51, n)
+    const carrier = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d]), u16(5000), Buffer.alloc(5000, 0x5a)])
+    const subject = Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([2 + extra]), ...Array.from({ length: 1 + extra }, () => Buffer.concat([value, Buffer.from([1, 0x51])])), Buffer.alloc(8), Buffer.from([0xfd]), u16(carrier.length), carrier, u32(n + 1)])
+    roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
+    assert.ok(atomic.length > 4096)
+    return { atomic, subject, t: txid(subject) }
+  }
+  const paid = (n, index) => ({ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } })
+  const kept = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'kept', customInstructions: 'fixture instructions' } })
+  const plain = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'plain' } })
+  const presentAtRest = async (n, atomic, outputs, label = 'first') => {
+    const key = `fixture/at-rest-${n}-${label}.beef`
+    const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
+    const before = posts
+    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs, description: 'outputs at rest', labels: [], seekPermission: false }])
+    return { r, posts: posts - before }
+  }
+  const userB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
+  const rowsOf = async t => (await w.db.prepare('SELECT vout, spendable, change, custom_instructions IS NOT NULL AS kept FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()).results.map(o => [o.vout, o.spendable, o.change, o.kept])
+  await check('h1 a second presentation of a held payment at rest names a wallet payment, a basket insertion with instructions and one without: each new row is written by its INSERT held where the monitor frees it (the payment, the insertion with instructions), offered where not', async () => {
+    const n = 6601, { atomic, t } = largePayment(n, 3)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)])
+    assert.ok(first.r.result, JSON.stringify(first.r)); assert.equal(first.posts, 0)
+    await w.exec('CREATE TABLE IF NOT EXISTS fixture_inserted (txid TEXT, vout INTEGER, spendable INTEGER)')
+    await w.exec(`CREATE TRIGGER fixture_insert_seen AFTER INSERT ON outputs WHEN NEW.txid = '${t}' BEGIN INSERT INTO fixture_inserted VALUES (NEW.txid, NEW.vout, NEW.spendable); END`)
+    let r
+    try { r = await presentAtRest(n, atomic, [paid(n, 1), kept(2), plain(3)], 'again') } finally { await w.exec('DROP TRIGGER fixture_insert_seen') }
+    assert.ok(r.r.result, JSON.stringify(r.r)); assert.deepEqual([r.r.result.accepted, r.r.result.isMerge], [true, true])
+    const seen = (await w.db.prepare('SELECT vout, spendable FROM fixture_inserted WHERE txid = ? ORDER BY vout').bind(t).all()).results.map(o => [o.vout, o.spendable])
+    assert.deepEqual(seen, [[1, 0], [2, 0], [3, 1]])
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0], [1, 0], [2, 0], [3, 1]])
+  })
+  await check('h2 a held payment at rest presented again by its user as a basket insertion without instructions: not re-classed (mergeResults merged false), kept a wallet payment, and offered at the monitor\'s take', async () => {
+    const n = 6602, { atomic, t } = largePayment(n)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)])
+    assert.ok(first.r.result, JSON.stringify(first.r))
+    assert.deepEqual(await rowsOf(t), [[0, 0, 1, 0]])
+    const again = await presentAtRest(n, atomic, [plain(0)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.r.result.isMerge, true)
+    assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: false }])
+    assert.deepEqual(await rowsOf(t), [[0, 0, 1, 0]])
+    arcTakes = true
+    try { await monitorRun() } finally { arcTakes = false }
+    assert.deepEqual(await rowsOf(t), [[0, 1, 1, 0]])
+  })
+  await check('h3 a held payment at rest presented again as a basket insertion with instructions: re-classed (still freed by the monitor), merged', async () => {
+    const n = 6603, { atomic, t } = largePayment(n)
+    await presentAtRest(n, atomic, [paid(n, 0)])
+    const again = await presentAtRest(n, atomic, [kept(0)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: true }])
+    assert.deepEqual(await rowsOf(t), [[0, 0, 0, 1]])
+  })
   // END
 } finally { await w.mf.dispose() }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)

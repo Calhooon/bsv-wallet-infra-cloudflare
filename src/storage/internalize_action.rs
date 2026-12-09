@@ -333,31 +333,39 @@ const INTERNALIZE_EXISTING_OUTPUTS_SQL: &str = "SELECT output_id, user_id, trans
 /// (transaction_id, vout, user_id); when one stands the statement writes
 /// nothing (`changes == 0`) and the output is merged onto that row. The
 /// script follows by a second statement (the blob store needs the row's id).
+/// A wallet payment's row is one the monitor frees: it is written held
+/// (spendable 0) when `offer` is 0, offered when 1.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, derivation_prefix, derivation_suffix, sender_identity_key,
-/// created_at, updated_at.
+/// script_length, offer, derivation_prefix, derivation_suffix,
+/// sender_identity_key, created_at, updated_at.
 const INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         derivation_prefix, derivation_suffix, sender_identity_key, \
         provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', 1, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', ?, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
-/// A basket insertion's outputs row, under the same key and the same rule.
+/// A basket insertion's outputs row, under the same key and the same rule;
+/// written held (spendable 0) when `offer` is 0 and it carries its
+/// instructions (one the monitor frees), else offered.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, custom_instructions, created_at, updated_at.
+/// script_length, offer, custom_instructions, custom_instructions,
+/// created_at, updated_at.
 const INTERNALIZE_INSERT_BASKET_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         custom_instructions, provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', 1, 0, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', \
+        CASE WHEN ? = 0 AND ? IS NOT NULL THEN 0 ELSE 1 END, 0, \
+        ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
 /// The outputs the monitor offers again at the send's take and at the stored
 /// proof (`send_waiting`, `store_proof_result`): a wallet payment's
 /// (`change = 1`), and a basket insertion's that carries its instructions.
-/// The two hold statements below hold an output only where it is one of these.
+/// The call's hold below, and a merge's INSERTs above, hold an output only
+/// where it is one of these.
 macro_rules! freed_by_the_monitor {
     () => {
         "(change = 1 OR custom_instructions IS NOT NULL)"
@@ -368,13 +376,6 @@ macro_rules! freed_by_the_monitor {
 /// Binds: updated_at, transaction_id, user_id.
 const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
     "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ? AND ",
-    freed_by_the_monitor!()
-);
-
-/// A merge's new output held until the monitor frees it.
-/// Binds: updated_at, output_id.
-const HOLD_NEW_OUTPUT_SQL: &str = concat!(
-    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE output_id = ? AND ",
     freed_by_the_monitor!()
 );
 
@@ -1187,6 +1188,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
+                            .bind(offer)
                             .bind(payment.derivation_prefix.as_str())
                             .bind(payment.derivation_suffix.as_str())
                             .bind(payment.sender_identity_key.as_str())
@@ -1210,13 +1212,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             continue;
                         }
                         let new_out_id = out_meta.last_row_id;
-                        if offer == 0 {
-                            Query::new(HOLD_NEW_OUTPUT_SQL)
-                                .bind(now)
-                                .bind(new_out_id)
-                                .execute(self.db)
-                                .await?;
-                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", new_out_id, "locking_script", &od.locking_script)
@@ -1258,17 +1253,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         // resurrecting a spent stake that a later hand picked
                         // (double-spend orphan). Same guard the wallet-payment
                         // merge above already carries (audit minor-6).
+                        // A held row the monitor frees is not re-classed
+                        // out of what it frees (an insertion that carries
+                        // no instructions): the merge writes nothing and
+                        // says so (`merged: false`).
                         let meta = Query::new(
                             r#"UPDATE outputs
                             SET basket_id = ?, type = 'custom', change = 0,
                                 custom_instructions = ?, derivation_prefix = NULL,
                                 derivation_suffix = NULL, sender_identity_key = NULL, updated_at = ?
-                            WHERE output_id = ? AND basket_id IS NOT NULL"#,
+                            WHERE output_id = ? AND basket_id IS NOT NULL
+                              AND NOT (? IS NULL AND spendable = 0 AND spent_by IS NULL
+                                       AND (change = 1 OR custom_instructions IS NOT NULL))"#,
                         )
                         .bind(basket_id)
                         .bind(insertion.custom_instructions.as_deref())
                         .bind(now)
                         .bind(output_id)
+                        .bind(insertion.custom_instructions.as_deref())
                         .execute(self.db)
                         .await?;
                         // #56 fix 13: the strict basket-guard refusing the
@@ -1294,6 +1296,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
+                            .bind(offer)
+                            .bind(insertion.custom_instructions.as_deref())
                             .bind(insertion.custom_instructions.as_deref())
                             .bind(now)
                             .bind(now)
@@ -1316,13 +1320,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         }
 
                         let output_id = meta.last_row_id;
-                        if offer == 0 {
-                            Query::new(HOLD_NEW_OUTPUT_SQL)
-                                .bind(now)
-                                .bind(output_id)
-                                .execute(self.db)
-                                .await?;
-                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", output_id, "locking_script", &od.locking_script)
@@ -2677,7 +2674,12 @@ mod tests {
             "WHERE output_id = ? AND (basket_id IS NOT ",
             "NULL OR spent_by IS NULL)"
         );
-        let strict = concat!("WHERE output_id = ? AND basket_id IS NOT ", "NULL\"#");
+        // The strict guard, followed by the clause that keeps a held row in
+        // what the monitor frees.
+        let strict = concat!(
+            "WHERE output_id = ? AND basket_id IS NOT ",
+            "NULL\n                              AND NOT (? IS NULL AND spendable = 0"
+        );
         assert_eq!(
             src.matches(relaxed).count(),
             1,
@@ -3366,6 +3368,7 @@ mod tests {
                                 self.vout,
                                 ONE_SATS,
                                 25i64,
+                                1i64,
                                 "prefix",
                                 "suffix",
                                 "02cc",
@@ -3741,6 +3744,8 @@ mod tests {
                     vout,
                     ONE_SATS,
                     1i64,
+                    1i64,
+                    Option::<&str>::None,
                     Option::<&str>::None,
                     "t",
                     "t"
@@ -3764,8 +3769,8 @@ mod tests {
         let orphan = conn.execute(
             INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
             rusqlite::params![
-                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, "p", "s", "02cc",
-                "t", "t"
+                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, 1i64, "p", "s",
+                "02cc", "t", "t"
             ],
         );
         assert!(orphan.is_err());
@@ -3995,6 +4000,7 @@ mod tests {
                 0,
                 1000,
                 25,
+                1,
                 "p",
                 "s",
                 "02cc",
@@ -4766,20 +4772,42 @@ mod tests {
                 .unwrap();
             assert_eq!(vouts_at(&call, 0), freed, "{remark}");
 
+            // A merge's new rows, written by their INSERTs with offer 0: a
+            // wallet payment (vout 0), a basket insertion with instructions
+            // (vout 2) and one without (vout 3): held exactly where the
+            // re-mark frees.
             let merge = held_classes_db(1);
-            let ids: Vec<i64> = {
-                let mut stmt = merge.prepare("SELECT output_id FROM outputs").unwrap();
-                stmt.query_map([], |r| r.get(0))
-                    .unwrap()
-                    .map(|v| v.unwrap())
-                    .collect()
-            };
-            for id in ids {
+            merge.execute("DELETE FROM outputs", []).unwrap();
+            merge
+                .execute(
+                    INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
+                    rusqlite::params![1, 1, 10, "aa", 0, 1, 1, 0, "p", "s", "02cc", now, now],
+                )
+                .unwrap();
+            for (vout, instructions) in [(2, Some("i")), (3, None)] {
                 merge
-                    .execute(HOLD_NEW_OUTPUT_SQL, rusqlite::params![now, id])
+                    .execute(
+                        INTERNALIZE_INSERT_BASKET_OUTPUT_SQL,
+                        rusqlite::params![
+                            1,
+                            1,
+                            10,
+                            "aa",
+                            vout,
+                            1,
+                            1,
+                            0,
+                            instructions,
+                            instructions,
+                            now,
+                            now
+                        ],
+                    )
                     .unwrap();
             }
-            assert_eq!(vouts_at(&merge, 0), freed, "{remark}");
+            assert_eq!(vouts_at(&merge, 0), vec![0, 2], "{remark}");
+            merge.execute(remark, rusqlite::params![now, "aa"]).unwrap();
+            assert!(vouts_at(&merge, 0).is_empty(), "{remark}");
         }
         assert_eq!(
             vouts_at(
