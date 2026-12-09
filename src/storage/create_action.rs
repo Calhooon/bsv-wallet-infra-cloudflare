@@ -340,13 +340,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         // the outpoint and the precise reason. The outer
                         // wrapper aborts the action, releasing any inputs
                         // locked so far.
-                        let reason = self
+                        let (reason, member) = self
                             .diagnose_unavailable_input(user_id, txid_str, vout_val)
                             .await;
-                        return Err(Error::ValidationError(format!(
+                        let message = format!(
                             "createAction: explicit input {}.{} is unavailable ({})",
                             txid_str, vout_val, reason
-                        )));
+                        );
+                        return Err(match member {
+                            Some(member) => Error::Refused {
+                                message,
+                                data: serde_json::json!({
+                                    "code": INPUT_UNAVAILABLE_CODE,
+                                    "outpoint": format!("{}.{}", txid_str, vout_val),
+                                    "reason": member,
+                                }),
+                            },
+                            None => Error::ValidationError(message),
+                        });
                     }
                 }
             }
@@ -787,19 +798,30 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     }
 
     /// Diagnose why an explicitly-named createAction input could not be locked
-    /// (G2 failure path only). Best-effort read — if the diagnostic query
-    /// itself fails, return a generic reason rather than masking the original
-    /// unavailability error.
-    async fn diagnose_unavailable_input(&self, user_id: i64, txid: &str, vout: i64) -> String {
+    /// (G2 failure path only): the reason's text and the member
+    /// (`unavailable_reason`). Best-effort read — if the diagnostic query
+    /// itself fails, return a generic reason and no member rather than masking
+    /// the original unavailability error. The id of an action that holds the
+    /// input goes to the log alone.
+    async fn diagnose_unavailable_input(
+        &self,
+        user_id: i64,
+        txid: &str,
+        vout: i64,
+    ) -> (String, Option<&'static str>) {
         #[derive(Deserialize)]
         struct DiagRow {
             spendable: Option<f64>,
             spent_by: Option<f64>,
             status: Option<String>,
+            spender_status: Option<String>,
+            req_status: Option<String>,
         }
 
         let row: Option<DiagRow> = match Query::new(
-            r#"SELECT o.spendable, o.spent_by, t.status
+            r#"SELECT o.spendable, o.spent_by, t.status,
+                      (SELECT s.status FROM transactions s WHERE s.transaction_id = o.spent_by) AS spender_status,
+                      (SELECT r.status FROM proven_tx_reqs r WHERE r.txid = o.txid) AS req_status
                FROM outputs o
                JOIN transactions t ON o.transaction_id = t.transaction_id
                WHERE o.user_id = ? AND o.txid = ? AND o.vout = ?
@@ -813,28 +835,42 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         {
             Ok(r) => r,
             Err(_) => {
-                return "not spendable — diagnostic lookup failed".to_string();
+                return ("not spendable — diagnostic lookup failed".to_string(), None);
             }
         };
 
         match row {
-            None => "outpoint not tracked by storage for this user".to_string(),
+            None => (
+                "outpoint not tracked by storage for this user".to_string(),
+                Some(unavailable_reason(None)),
+            ),
             Some(r) => {
-                if let Some(spent_by) = r.spent_by {
-                    return format!(
-                        "already spent or locked by transaction_id {}",
+                let spendable = r.spendable.map(|v| v as i64).unwrap_or(0);
+                let status = r.status.unwrap_or_else(|| "unknown".to_string());
+                let member = unavailable_reason(Some(UnavailableRow {
+                    spendable,
+                    spent_by: r.spent_by.is_some(),
+                    source_status: &status,
+                    spender_status: r.spender_status.as_deref(),
+                    req_status: r.req_status.as_deref(),
+                }));
+                let text = if let Some(spent_by) = r.spent_by {
+                    worker::console_log!(
+                        "createAction: explicit input {}.{} is held by transaction_id {}",
+                        txid,
+                        vout,
                         spent_by as i64
                     );
-                }
-                let spendable = r.spendable.map(|v| v as i64).unwrap_or(0);
-                if spendable == 0 {
-                    return "not spendable (spendable=0 — spent externally, relinquished, or never confirmed spendable)".to_string();
-                }
-                let status = r.status.unwrap_or_else(|| "unknown".to_string());
-                format!(
-                    "source transaction status '{}' is not spendable (need completed/unproven/nosend/sending)",
-                    status
-                )
+                    "already spent or locked by another action".to_string()
+                } else if spendable == 0 {
+                    "not spendable (spendable=0 — spent externally, relinquished, or never confirmed spendable)".to_string()
+                } else {
+                    format!(
+                        "source transaction status '{}' is not spendable (need completed/unproven/nosend/sending)",
+                        status
+                    )
+                };
+                (text, Some(member))
             }
         }
     }
@@ -1749,6 +1785,54 @@ async fn decode_blob_with_r2(
 /// Parse input source txids directly from raw transaction binary.
 /// This avoids Transaction::from_binary which doesn't populate source_txid.
 /// Format: version(4) + varint(vin_count) + [prev_txid(32) + prev_vout(4) + varint(script_len) + script + sequence(4)] ...
+/// The `data.code` of a named input that cannot be used.
+pub(crate) const INPUT_UNAVAILABLE_CODE: &str = "ERR_INPUT_UNAVAILABLE";
+
+/// What the diagnosis read of a named input's row.
+struct UnavailableRow<'r> {
+    spendable: i64,
+    spent_by: bool,
+    source_status: &'r str,
+    spender_status: Option<&'r str>,
+    req_status: Option<&'r str>,
+}
+
+/// The `data.reason` of a named input that cannot be used:
+/// - `unknown`: no row of this user for the outpoint;
+/// - `heldByAction`: locked by an action not yet signed (`unsigned`,
+///   `unprocessed`), or free again when read (taken by another call);
+/// - `spent`: spent by an action past signing, or marked spent;
+/// - `sourceFailed`: its transaction failed, or its broadcast request was
+///   refused (`invalid`, `doubleSpend`);
+/// - `sourcePending`: its transaction waits on its send or its proof (held
+///   until the send is taken or the proof is stored), or is not yet signed.
+fn unavailable_reason(row: Option<UnavailableRow<'_>>) -> &'static str {
+    let Some(r) = row else {
+        return "unknown";
+    };
+    if r.spent_by {
+        return match r.spender_status {
+            Some("unsigned") | Some("unprocessed") => "heldByAction",
+            _ => "spent",
+        };
+    }
+    if r.source_status == "failed" || matches!(r.req_status, Some("invalid") | Some("doubleSpend"))
+    {
+        return "sourceFailed";
+    }
+    if r.spendable == 0 {
+        return match r.req_status {
+            Some(req) if req != "completed" && r.source_status != "completed" => "sourcePending",
+            _ => "spent",
+        };
+    }
+    if ["completed", "unproven", "nosend", "sending"].contains(&r.source_status) {
+        "heldByAction"
+    } else {
+        "sourcePending"
+    }
+}
+
 /// The satoshis of a named input that step 7a can lock (the same predicate,
 /// read without the lock). Binds: user_id, txid, vout.
 const NAMED_INPUT_SATS_SQL: &str = "SELECT o.satoshis FROM outputs o \
@@ -1943,6 +2027,76 @@ mod tests {
     // =========================================================================
     // varint_size
     // =========================================================================
+
+    #[test]
+    fn an_unavailable_input_is_named_by_one_reason_a_case() {
+        let row = |spendable, spent_by, source_status, spender_status, req_status| {
+            Some(UnavailableRow {
+                spendable,
+                spent_by,
+                source_status,
+                spender_status,
+                req_status,
+            })
+        };
+        assert_eq!(unavailable_reason(None), "unknown");
+        assert_eq!(
+            unavailable_reason(row(0, true, "completed", Some("unsigned"), None)),
+            "heldByAction"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, true, "completed", Some("unprocessed"), None)),
+            "heldByAction"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, true, "completed", Some("unproven"), None)),
+            "spent"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, true, "completed", None, None)),
+            "spent"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "completed", None, None)),
+            "spent"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "completed", None, Some("completed"))),
+            "spent"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "failed", None, None)),
+            "sourceFailed"
+        );
+        assert_eq!(
+            unavailable_reason(row(1, false, "failed", None, None)),
+            "sourceFailed"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "unproven", None, Some("invalid"))),
+            "sourceFailed"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "unproven", None, Some("doubleSpend"))),
+            "sourceFailed"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "unproven", None, Some("unsent"))),
+            "sourcePending"
+        );
+        assert_eq!(
+            unavailable_reason(row(0, false, "sending", None, Some("unmined"))),
+            "sourcePending"
+        );
+        assert_eq!(
+            unavailable_reason(row(1, false, "unsigned", None, None)),
+            "sourcePending"
+        );
+        assert_eq!(
+            unavailable_reason(row(1, false, "completed", None, None)),
+            "heldByAction"
+        );
+    }
 
     #[test]
     fn test_varint_size_zero() {

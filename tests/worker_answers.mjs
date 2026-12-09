@@ -207,6 +207,50 @@ try {
     const unfail = await listA([FAILED_ACTIONS_LABEL_ID, 'unfail'])
     assert.ok(unfail.error, JSON.stringify(unfail)); assert.equal(unfail.error.code, -32602); assert.match(unfail.error.message, /unfail/)
   })
+  // A named input that cannot be used: -32602, and a stable member in the error's data.
+  const unavailable = (r, outpoint, reason) => {
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r))
+    assert.match(r.error.message, /^createAction: explicit input [0-9a-f]{64}\.\d+ is unavailable/)
+    assert.doesNotMatch(r.error.message, /transaction_id|\d{2,} *\)/, r.error.message)
+    assert.deepEqual(r.error.data, { code: 'ERR_INPUT_UNAVAILABLE', outpoint, reason })
+  }
+  await check('u1 a named input locked by another action not yet signed: data.reason heldByAction; the text names no row id', async () => {
+    const c = await coinA(6301, 1000)
+    const first = await createA([c], 800, { namedInputsOnly: true }); assert.ok(first.result, JSON.stringify(first))
+    unavailable(await createA([c], 800), c.outpoint, 'heldByAction')
+    await abortA(first)
+  })
+  await check('u2 a named input spent by a signed action: data.reason spent', async () => {
+    const c = await coinA(6302, 1000)
+    const first = await createA([c], 800, { namedInputsOnly: true }); assert.ok(first.result, JSON.stringify(first))
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE reference = ?", first.result.reference)
+    unavailable(await createA([c], 800), c.outpoint, 'spent')
+    const gone = await coinA(6303, 1000)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', gone.txid)
+    unavailable(await createA([gone], 800), gone.outpoint, 'spent')
+  })
+  await check('u3 a named input this user does not hold: data.reason unknown', async () => {
+    const outpoint = `${'ab'.repeat(32)}.0`
+    unavailable(await createA([{ outpoint }], 800), outpoint, 'unknown')
+  })
+  await check('u4 a named input whose transaction failed or was refused: data.reason sourceFailed', async () => {
+    const failed = await coinA(6304, 1000)
+    await w.exec("UPDATE transactions SET status = 'failed' WHERE txid = ?", failed.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', failed.txid)
+    unavailable(await createA([failed], 800), failed.outpoint, 'sourceFailed')
+    const refused = await coinA(6305, 1000)
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE txid = ?", refused.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', refused.txid)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, x'00', 'invalid')", refused.txid)
+    unavailable(await createA([refused], 800), refused.outpoint, 'sourceFailed')
+  })
+  await check('u5 a named input whose transaction waits on its send (held until the send is taken or the proof stored): data.reason sourcePending', async () => {
+    const c = await coinA(6306, 1000)
+    await w.exec("UPDATE transactions SET status = 'unproven' WHERE txid = ?", c.txid)
+    await w.exec('UPDATE outputs SET spendable = 0 WHERE txid = ?', c.txid)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, x'00', 'unsent')", c.txid)
+    unavailable(await createA([c], 800), c.outpoint, 'sourcePending')
+  })
   // END
 } finally { await w.mf.dispose() }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)

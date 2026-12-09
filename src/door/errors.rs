@@ -25,12 +25,14 @@ pub fn public_parts(e: &Error) -> (i32, String) {
         Error::PaymentSize { size, budget } => {
             (INVALID_PARAMS, super::payment::description(*size, *budget))
         }
+        Error::Refused { message, .. } => (INVALID_PARAMS, message.clone()),
     }
 }
 
 /// The JSON-RPC error answer of the call `id` failing with `e`; a collapsed
 /// fault is logged with its own text. A payment over the budget carries
-/// `data`: the code `ERR_PAYMENT_SIZE`, the `budget` and the `size` where known.
+/// `data`: the code `ERR_PAYMENT_SIZE`, the `budget` and the `size` where known;
+/// a `Refused` refusal carries its own `data`.
 pub fn rpc_error(id: Value, e: &Error) -> Value {
     #[cfg(target_arch = "wasm32")]
     if matches!(e, Error::DatabaseError(_) | Error::InternalError(_)) {
@@ -40,6 +42,9 @@ pub fn rpc_error(id: Value, e: &Error) -> Value {
     let mut answer = JsonRpcError::new(id, code, message);
     if let Error::PaymentSize { size, budget } = e {
         answer.error.data = Some(super::payment::data(*size, *budget));
+    }
+    if let Error::Refused { data, .. } = e {
+        answer.error.data = Some(data.clone());
     }
     serde_json::to_value(answer).unwrap_or(Value::Null)
 }
@@ -66,6 +71,29 @@ mod tests {
         assert_eq!(
             public_parts(&Error::NotFound("output 99".into())),
             (NOT_FOUND, "output 99".to_string())
+        );
+    }
+
+    #[test]
+    fn a_refusal_with_data_is_minus_32602_with_its_text_and_data() {
+        let answer = rpc_error(
+            json!(4),
+            &Error::Refused {
+                message: "explicit input x.0 is unavailable".into(),
+                data: json!({ "code": "ERR_INPUT_UNAVAILABLE", "reason": "spent" }),
+            },
+        );
+        assert_eq!(
+            answer,
+            json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32602,
+                    "message": "explicit input x.0 is unavailable",
+                    "data": { "code": "ERR_INPUT_UNAVAILABLE", "reason": "spent" },
+                },
+                "id": 4,
+            })
         );
     }
 

@@ -15,6 +15,13 @@ pub enum Error {
         size: Option<u64>,
         budget: u64,
     },
+    /// A refusal of the caller's arguments that carries a machine-readable
+    /// member in the error's `data`: `-32602` with `message`, as a
+    /// `ValidationError`'s text.
+    Refused {
+        message: String,
+        data: serde_json::Value,
+    },
 }
 
 impl fmt::Display for Error {
@@ -27,6 +34,7 @@ impl fmt::Display for Error {
             Error::PaymentSize { size, budget } => {
                 write!(f, "{}", crate::door::payment::description(*size, *budget))
             }
+            Error::Refused { message, .. } => write!(f, "Validation error: {}", message),
         }
     }
 }
@@ -157,6 +165,7 @@ mod tests {
                 Error::PaymentSize { size, budget } => {
                     (-32602, crate::door::payment::description(*size, *budget))
                 }
+                Error::Refused { message, .. } => (-32602, message.clone()),
             };
             assert_eq!(code, expected_code, "wrong code for {:?}", error);
         }
@@ -197,6 +206,7 @@ mod tests {
                 Error::PaymentSize { size, budget } => {
                     crate::door::payment::description(*size, *budget)
                 }
+                Error::Refused { message, .. } => message.clone(),
             })
             .collect();
 
