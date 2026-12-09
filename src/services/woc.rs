@@ -581,7 +581,7 @@ impl ProofService for WocProvider {
                         depth: None,
                     },
                     // An entry carrying any other error is no answer for its
-                    // txid: never "known".
+                    // txid.
                     Some(d) if d.error.is_some() => TxStatusDetail {
                         txid: txid.clone(),
                         status: "error".to_string(),

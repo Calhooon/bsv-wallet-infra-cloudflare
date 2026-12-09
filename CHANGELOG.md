@@ -41,26 +41,40 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - **A payment presented at rest** (`beefAtRest`, past the D1 line) is never
   posted from the call. When the second source says the network holds it, it
   is answered as a take. Otherwise, or when the second source gives no
-  answer, its outputs are not offered under either `INTERNALIZE_ZERO_CONF`
-  setting, the caller's inputs are given back, and its request is queued
-  `unsent` for the monitor's send; the answer carries `sendWithResults`
-  `unproven` and `notDelayedResults` `serviceError`.
-- **The second source's word.** An entry of WhatsOnChain's `/txs/status`
-  answer counts as "the network holds it" only when it carries no error; an
-  entry carrying an error other than `unknown` is no answer for its txid
-  (status `error`).
+  answer, its outputs are held until the monitor's send of it is taken or its
+  proof is stored, the caller's inputs are given back, and a request the call
+  writes, or a standing `nosend` request, is queued `unsent` for the
+  monitor's send; the answer carries `sendWithResults` `unproven` and
+  `notDelayedResults` `serviceError`.
+- **A call that ends in an error before a take leaves nothing offered.** When
+  `internalizeAction` answers an error before any broadcaster's take (a read
+  or a write of the broadcast request, its BEEF or its notes fails), the
+  outputs the call wrote are held and the caller's inputs are given back; an
+  error of either step is logged.
+- **A second presentation by the same user offers nothing the first held.**
+  A merge with no proof of its own onto a row that is not `completed`, whose
+  request records neither a proof nor a take, writes a new output held
+  (spendable `0`), and an output it names now as a wallet payment keeps the
+  spendable it had; onto a row whose request is proven or taken, a merge
+  offers as before.
+- **The second source's word.** In WhatsOnChain's `/txs/status` answer, an
+  entry with no error says the network holds the transaction; an entry with
+  the error `unknown` says it does not; any other entry is no answer for its
+  txid (status `error`). `abortAction` refuses to abort a `nosend`,
+  `sending` or `unprocessed` transaction whose entry is answered with such an
+  error, as it refuses one the network holds.
 - **The writes after a take are best-effort.** Once a broadcaster has taken
-  the transaction (or the second source says the network holds it), the
-  call's own writes for it (the request, its BEEF, the take record, the moves
-  of the request and of the waiting rows) never become the call's answer: an
-  error is logged (`internalize: ... was not written after its take`), the
-  call does not retry it, and the caller is answered the take, its inputs
-  still spent.
+  the transaction (or the second source says the network holds it, or the
+  payment carries a checked proof), the call's own writes for it (the
+  request, its BEEF, the take record, the moves of the request and of the
+  waiting rows) are best-effort: an error is logged (`internalize: ... was
+  not written after its take`) and not retried, and the call answers the
+  take, the caller's inputs still spent.
 - **A take is recorded on the request** under the history's own
-  `broadcastTaken` key (`{when, by}`, never among the bounded notes) wherever
-  this server learns the network holds the transaction: its own sends
-  (`internalizeAction`'s, `processAction`'s, the monitor's) and the second
-  source's word (`internalizeAction`, a client's report of its own send by
+  `broadcastTaken` key (`{when, by}`, never among the bounded notes) at this
+  server's own sends (`internalizeAction`'s, `processAction`'s, the
+  monitor's) and wherever the second source's word moves a request
+  (`internalizeAction`, a client's report of its own send by
   `updateTransactionStatusAfterBroadcast`, and the monitor's re-checks of
   `unfail` and refused requests). A request in flight with no take recorded
   is sent again; a broadcaster's "already known" counts as a take.
@@ -68,7 +82,10 @@ are named by their program and their date, and the manifest then read 0.1.0.
   secret, no scheduled task.
 - **Tests.** `tests/worker_tracker_rule.mjs` drives two users and a counting
   broadcaster through each standing state and the paths that record a take
-  (`st1` to `st19`, `mk15`, `mk16`); `tests/worker_beef_at_rest.mjs` reads a
+  (`st1` to `st23`, `mk15`, `mk16`), a request write that errs on a held
+  path (`st20`), a second presentation onto a held, a taken and a proven row
+  (`st21`, `st22`), and an abort whose second-source entry carries an error
+  (`st23`); `tests/worker_beef_at_rest.mjs` reads a
   payment at rest the network does not know queued `unsent`; a native test
   reads the standing request's classes over the real migrations.
 
