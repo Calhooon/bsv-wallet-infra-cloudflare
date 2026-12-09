@@ -393,7 +393,7 @@ print(json.dumps(statements))
     assert.equal(r.result.accepted, true)
     assert.equal(r.result.txid, txid)
     // The subject is unproven and unknown to the broadcast services: left to
-    // the monitor, the outputs demoted until it is seen (INTERNALIZE_ZERO_CONF false).
+    // the monitor's send, its request unsent, the outputs not offered until it is seen.
     assert.deepEqual(r.result.sendWithResults, [{ txid, status: 'unproven' }])
     const tx = await db.prepare('SELECT transaction_id, status, input_beef IS NULL AS in_r2 FROM transactions WHERE txid = ?').bind(txid).first()
     assert.equal(tx.status, 'unproven')
@@ -402,7 +402,7 @@ print(json.dumps(statements))
     assert.equal(stored.length, beef.length)
     assert.equal(sha256(stored), sha256(beef))
     const req = await db.prepare('SELECT proven_tx_req_id, status, length(raw_tx) AS raw FROM proven_tx_reqs WHERE txid = ?').bind(txid).first()
-    assert.equal(req.status, 'unmined')
+    assert.equal(req.status, 'unsent')
     assert.equal(req.raw, raw.length)
     assert.equal(sha256(await blobBytes(`proven_tx_reqs/${req.proven_tx_req_id}/input_beef`)), sha256(beef))
     const output = await db.prepare('SELECT o.satoshis, o.spendable, b.name FROM outputs o JOIN output_baskets b ON b.basket_id = o.basket_id WHERE o.txid = ? AND o.vout = 0').bind(txid).first()

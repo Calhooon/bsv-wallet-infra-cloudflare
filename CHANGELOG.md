@@ -4,6 +4,105 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.7.10, 2026-12-08: internalizeAction reads a standing broadcast request before it sends
+
+### Changed
+
+- **When `internalizeAction` takes a transaction that carries no proof and a
+  broadcast request for its txid already stands, it answers from that request
+  when the request records a proof, a broadcaster's take, or the network's
+  refusal; otherwise the call sends the transaction itself and answers by the
+  broadcaster's outcome.** The request is read first:
+  - **proven** (the request `completed`, or a proof stored for the txid):
+    answered from the record, nothing sent;
+  - **taken**: a broadcaster's take recorded on the request
+    (`broadcastTaken` in its history) while the request is in flight
+    (`unmined`, `unknown`, `unconfirmed`, `callback`, `reorg`): answered from
+    the record, nothing sent;
+  - **refused** (`invalid`, `doubleSpend`): nothing sent; the second source
+    is asked once. When it says the network holds the transaction, the call
+    is answered as for a take, and the request is `unmined` with the take
+    recorded. Otherwise the call is refused `-32602`, "Transaction {txid}
+    rejected by network (invalid tx | double-spend)", the caller's own row is
+    `failed` and its outputs are not offered, as for any transaction the
+    network refuses;
+  - a refusal held on the request: answered with the held refusal;
+  - any other state (no proof, take or refusal recorded): the call sends the
+    transaction itself and answers by the broadcaster's outcome, as for a
+    transaction it has never seen.
+- **What a send of a standing request leaves.** Taken: a request waiting on a
+  send (`nosend`, `unsent`, `sending`, `unprocessed`) is `unmined`; every
+  request the send was taken for has the take recorded; and the rows waiting
+  on a send (`nosend`, `sending`, `unprocessed`) are `unproven`, as the
+  monitor's send leaves them. No verdict, or a policy hint: a `nosend`
+  request is queued `unsent` for the monitor's next send. Refused by the
+  network: the standing request and every other user's rows are left as they
+  are; only the caller's own row is failed.
+- **What is held.** With `INTERNALIZE_ZERO_CONF` on (`true`, `1` or `yes`),
+  an output held on the three paths below is one the monitor frees at the
+  send's take or at the stored proof: a wallet payment's, and a basket
+  insertion's that carries its instructions (`customInstructions`). With it
+  off or unset, a payment presented at rest holds every output the call
+  wrote, as a transient fault does; the other two paths hold the outputs the
+  monitor frees. An output the monitor frees is held (spendable `0`) until
+  the monitor's send of the transaction is taken or its proof is stored.
+- **A payment presented at rest** (`beefAtRest`, past the D1 line) is never
+  posted from the call. When the second source says the network holds it, it
+  is answered as a take. Otherwise, or when the second source gives no
+  answer, the outputs the monitor frees are held with `INTERNALIZE_ZERO_CONF`
+  on, and every output the call wrote with it off or unset; the caller's
+  inputs are given back, and a request the call writes, or a standing
+  `nosend` request, is queued `unsent` for the monitor's send; the answer
+  carries `sendWithResults` `unproven` and `notDelayedResults` `serviceError`.
+- **A call that ends in an error at its broadcast request holds what the
+  monitor frees.** When `internalizeAction` answers an error at its broadcast
+  request (a read or a write of the request, its BEEF or its notes) before
+  any broadcaster's take, the outputs the call wrote that the monitor frees
+  are held and the caller's inputs are given back; an error of either step is
+  logged.
+- **A merge with no proof of its own onto a row whose request records neither
+  a proof nor a take holds what the monitor frees.** Onto a row that is not
+  `completed`, whose request records neither a proof nor a take, such a
+  merge writes a new output the monitor frees held, and an output it names
+  now as a wallet payment keeps the spendable it had; onto a row whose
+  request is proven or taken, a merge offers what it writes.
+- **The second source's word.** In WhatsOnChain's `/txs/status` answer, an
+  entry with no error says the network holds the transaction; an entry with
+  the error `unknown` says it does not; any other entry is no answer for its
+  txid (status `error`). `abortAction` refuses to abort a `nosend`,
+  `sending` or `unprocessed` transaction whose entry is answered with such an
+  error, as it refuses one the network holds.
+- **The writes after a take are best-effort.** Once a broadcaster has taken
+  the transaction (or the second source says the network holds it, or the
+  payment carries a checked proof), the call's own writes for it (the
+  request, its BEEF, the take record, the moves of the request and of the
+  waiting rows) are best-effort: an error is logged (`internalize: ... was
+  not written after its take`) and not retried, and the call answers the
+  take, the caller's inputs still spent.
+- **A take is recorded on the request** under the history's own
+  `broadcastTaken` key (`{when, by}`, never among the bounded notes) at this
+  server's own sends (`internalizeAction`'s, `processAction`'s, the
+  monitor's) and wherever the second source's word moves a request
+  (`internalizeAction`, a client's report of its own send by
+  `updateTransactionStatusAfterBroadcast`, and the monitor's re-checks of
+  `unfail` and refused requests). A request in flight with no take recorded
+  is sent again; a broadcaster's "already known" counts as a take.
+- **A host changes nothing:** no migration, no setting, binding, variable or
+  secret, no scheduled task.
+- **Tests.** `tests/worker_tracker_rule.mjs` drives two users and a counting
+  broadcaster through each standing state and the paths that record a take
+  (`st1` to `st23`, `mk15`, `mk16`), a request write that errs on a held
+  path (`st20`), a second presentation onto a held, a taken and a proven row
+  (`st21`, `st22`), and an abort whose second-source entry carries an error
+  (`st23`), and one transaction named as a wallet payment and as two basket
+  insertions, one carrying its instructions, at rest, through the monitor's
+  take, the stored proof, a request write that errs and a second
+  presentation (`st24` to `st28`); `tests/worker_beef_at_rest.mjs` reads a
+  payment at rest the network does not know queued `unsent`; native tests
+  read the standing request's classes over the real migrations, and hold the
+  call's and the merge's holds to the monitor's own statements that free
+  them.
+
 ## 0.7.9, 2026-11-28: bsv-rs 0.8.15
 
 ### Changed

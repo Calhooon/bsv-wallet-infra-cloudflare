@@ -596,6 +596,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ?",
                         vec![QVal::Text(now_str.clone()), QVal::Text(provided_txid.to_string())],
                     );
+                    let _ = bcast_batch.add(
+                        super::tracker_rule::RECORD_TAKEN_SQL,
+                        vec![
+                            QVal::Text(now_str.clone()),
+                            QVal::Text("processAction".to_string()),
+                            QVal::Text(provided_txid.to_string()),
+                        ],
+                    );
                     let _ = bcast_batch.execute().await;
                 }
                 Err(error) => {
@@ -750,7 +758,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let now = Utc::now().to_rfc3339();
         let mut batch = BatchCollector::new(self.db);
         batch.add("UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND user_id = ? AND status NOT IN ('completed', 'failed')", vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
-        batch.add("UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')", vec![QVal::Text(now), QVal::Text(txid.into())])?;
+        batch.add("UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')", vec![QVal::Text(now.clone()), QVal::Text(txid.into())])?;
+        // The network holds it: a take, recorded.
+        batch.add(
+            super::tracker_rule::RECORD_TAKEN_SQL,
+            vec![
+                QVal::Text(now),
+                QVal::Text("updateTransactionStatusAfterBroadcast".into()),
+                QVal::Text(txid.into()),
+            ],
+        )?;
         batch.execute().await?;
         Ok(())
     }

@@ -140,6 +140,45 @@ const RECORD_REFUSAL_HELD_SQL: &str = "UPDATE proven_tx_reqs SET history = json_
     '$.refusalHeld', json_object('when', ?, 'answer', ?)) \
      WHERE txid = ? AND status != 'completed'";
 
+/// What a broadcast request standing for the txid records, read before an
+/// incoming payment with no proof is sent: `proven` (completed, or a proof
+/// stored for the txid), `refused` (`invalid`, `doubleSpend`), `taken` (a
+/// broadcaster's take recorded, `broadcastTaken`, while the request is in
+/// flight), else `open`: the call sends the transaction itself.
+/// Binds: txid.
+const STANDING_REQ_SQL: &str = "SELECT CASE \
+    WHEN r.status = 'completed' OR r.proven_tx_id IS NOT NULL \
+         OR EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = r.txid) THEN 'proven' \
+    WHEN r.status IN ('invalid', 'doubleSpend') THEN 'refused' \
+    WHEN r.status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'reorg') \
+         AND (CASE WHEN json_valid(r.history) THEN json_type(r.history, '$.broadcastTaken') END) = 'object' \
+         THEN 'taken' \
+    ELSE 'open' END AS standing, r.status AS status \
+    FROM proven_tx_reqs r WHERE r.txid = ?";
+
+/// A standing request this call's own send was taken for: in flight now
+/// (`send_waiting`'s take, `monitor.rs`). Binds: updated_at, txid.
+const STANDING_TAKEN_REQ_SQL: &str =
+    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
+     WHERE txid = ? AND status IN ('nosend', 'unsent', 'sending', 'unprocessed')";
+
+/// The rows of the transaction that were waiting on its send: sent.
+/// Binds: updated_at, txid.
+const STANDING_TAKEN_TX_SQL: &str = "UPDATE transactions SET status = 'unproven', updated_at = ? \
+     WHERE txid = ? AND status IN ('sending', 'nosend', 'unprocessed')";
+
+/// A refused standing request whose transaction the second source says the
+/// network holds: in flight. Binds: updated_at, txid.
+const STANDING_KNOWN_REQ_SQL: &str =
+    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
+     WHERE txid = ? AND status IN ('invalid', 'doubleSpend')";
+
+/// A standing `nosend` request this call's own send left without a take:
+/// queued for the monitor's send. Binds: updated_at, txid.
+const STANDING_QUEUED_REQ_SQL: &str =
+    "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
+     WHERE txid = ? AND status = 'nosend'";
+
 /// The answer a held refusal gave, while the request for the txid is not
 /// `completed` and the caller's row (bound second) is neither `completed`
 /// nor proven. `REFUSAL_HELD_ON_MERGE_SQL` holds while none of that row's
@@ -183,6 +222,23 @@ fn network_word(
         Some(s) if s.status == "known" || s.status == "mined" => NetworkWord::Knows,
         Some(s) if s.status == "unknown" => NetworkWord::DoesNotKnow,
         _ => NetworkWord::Unavailable,
+    }
+}
+
+/// A write after a take: its error is logged, never the call's answer (the
+/// network holds the transaction, so the caller's inputs stay spent).
+fn written_after_take<T>(txid: &str, what: &str, written: Result<T>) -> Option<T> {
+    match written {
+        Ok(v) => Some(v),
+        Err(e) => {
+            worker::console_error!(
+                "internalize: {} of {} was not written after its take: {}",
+                what,
+                txid,
+                e
+            );
+            None
+        }
     }
 }
 
@@ -298,6 +354,30 @@ const INTERNALIZE_INSERT_BASKET_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', 1, 0, ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
+/// The outputs the monitor offers again at the send's take and at the stored
+/// proof (`send_waiting`, `store_proof_result`): a wallet payment's
+/// (`change = 1`), and a basket insertion's that carries its instructions.
+/// The two hold statements below hold an output only where it is one of these.
+macro_rules! freed_by_the_monitor {
+    () => {
+        "(change = 1 OR custom_instructions IS NOT NULL)"
+    };
+}
+
+/// A call's outputs held until the monitor frees them.
+/// Binds: updated_at, transaction_id, user_id.
+const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ? AND ",
+    freed_by_the_monitor!()
+);
+
+/// A merge's new output held until the monitor frees it.
+/// Binds: updated_at, output_id.
+const HOLD_NEW_OUTPUT_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE output_id = ? AND ",
+    freed_by_the_monitor!()
+);
+
 /// The subject's proof request. `proven_tx_reqs.txid` is unique: when a
 /// request stands (another writer's) the statement writes nothing
 /// (`changes == 0`) and that request serves this call too. input_beef
@@ -319,6 +399,12 @@ enum PostOutcome {
     /// A policy refusal (B5, #50): outputs demoted, inputs held, the req
     /// queued `unsent` for the monitor's re-announce.
     PolicyHeld,
+    /// A BEEF at rest the second source does not know, or gives no answer
+    /// for: never posted from the request; the outputs the monitor frees are
+    /// held until its send of it is taken or its proof is stored, the inputs are
+    /// given back, and a request this call writes, or a standing `nosend`
+    /// one, is queued `unsent` for the monitor's send.
+    Queued,
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source could not be asked (an error): the rows are held, as a
     /// transient fault's are, but never credited, whatever
@@ -735,6 +821,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 return Err(Error::ValidationError(answer));
             }
         }
+        // What this call writes is offered (spendable 1) unless it merges,
+        // with no proof of its own, onto a row that is not `completed` and
+        // whose request records neither a proof nor a broadcaster's take:
+        // then a new output the monitor frees is held, and a re-basketed
+        // wallet payment keeps its spendable, as the presentation that wrote
+        // the row left it. A first presentation is decided at step 10.
+        let offer: i64 = match &existing_tx {
+            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
+                i64::from(self.standing_req_offers(&txid).await?)
+            }
+            _ => 1,
+        };
 
         // Step 4: Extract and validate output specifications
         let mut outputs_data: Vec<OutputData> = Vec::new();
@@ -1038,12 +1136,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             // 2026-07-08 resurrection incident.
                             r#"UPDATE outputs
                             SET basket_id = ?, type = 'P2PKH', change = 1,
-                                spendable = CASE WHEN spent_by IS NULL THEN 1 ELSE spendable END,
+                                spendable = CASE WHEN spent_by IS NULL AND ? = 1 THEN 1 ELSE spendable END,
                                 derivation_prefix = ?, derivation_suffix = ?,
                                 sender_identity_key = ?, custom_instructions = NULL, updated_at = ?
                             WHERE output_id = ? AND (basket_id IS NOT NULL OR spent_by IS NULL)"#,
                         )
                         .bind(change_basket_id)
+                        .bind(offer)
                         .bind(payment.derivation_prefix.as_str())
                         .bind(payment.derivation_suffix.as_str())
                         .bind(payment.sender_identity_key.as_str())
@@ -1093,6 +1192,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             continue;
                         }
                         let new_out_id = out_meta.last_row_id;
+                        if offer == 0 {
+                            Query::new(HOLD_NEW_OUTPUT_SQL)
+                                .bind(now)
+                                .bind(new_out_id)
+                                .execute(self.db)
+                                .await?;
+                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", new_out_id, "locking_script", &od.locking_script)
@@ -1192,6 +1298,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         }
 
                         let output_id = meta.last_row_id;
+                        if offer == 0 {
+                            Query::new(HOLD_NEW_OUTPUT_SQL)
+                                .bind(now)
+                                .bind(output_id)
+                                .execute(self.db)
+                                .await?;
+                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", output_id, "locking_script", &od.locking_script)
@@ -1245,8 +1358,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 {
                     Ok(post) => post,
                     Err(e) => {
-                        // The call answers the first error; a restore that
-                        // also fails is logged.
+                        // No take: the call answers the first error with the
+                        // outputs the monitor frees held and the inputs given
+                        // back; a hold or a restore that also fails is logged.
+                        if let Err(demote_err) = Query::new(HOLD_CALL_OUTPUTS_SQL)
+                            .bind(now)
+                            .bind(transaction_id)
+                            .bind(user_id)
+                            .execute(self.db)
+                            .await
+                        {
+                            worker::console_error!(
+                                "internalize: outputs of txid={} not held after an error: {}",
+                                txid,
+                                demote_err
+                            );
+                        }
                         if let Err(restore_err) = self
                             .restore_internalized_inputs(&input_transitions, now)
                             .await
@@ -1261,8 +1388,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     }
                 };
                 // Every outcome but a take gives back what step 7b
-                // transitioned: the refusals, the policy hold and the
-                // transient fault under either INTERNALIZE_ZERO_CONF setting.
+                // transitioned: the refusals, the policy hold, a payment at
+                // rest queued for the monitor's send, and the transient fault
+                // whatever INTERNALIZE_ZERO_CONF says.
                 // The restore and the steps after it are independent: when the
                 // restore errs, the credit of a transaction that was not taken
                 // is still taken back below, and the call then answers the
@@ -1293,7 +1421,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 let demote = match post {
                     PostOutcome::Sent | PostOutcome::Rejected(_) => false,
                     PostOutcome::Transient => !self.internalize_zero_conf,
-                    PostOutcome::PolicyHeld | PostOutcome::RefusalHeld(_) => true,
+                    PostOutcome::PolicyHeld | PostOutcome::Queued | PostOutcome::RefusalHeld(_) => {
+                        true
+                    }
                 };
 
                 if demote {
@@ -1317,14 +1447,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                                             // hard-rejects upstream in create_proven_tx_req, and a policy
                                             // refusal is demoted under either setting; only the transient
                                             // ServiceError path keeps its outputs here.
-                    if let Err(e) = Query::new(
-                        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?",
-                    )
-                    .bind(now)
-                    .bind(transaction_id)
-                    .bind(user_id)
-                    .execute(self.db)
-                    .await
+                    let hold = if post == PostOutcome::Queued && self.internalize_zero_conf {
+                        // A transaction at rest queued for the monitor's send
+                        // holds what the monitor frees; with
+                        // INTERNALIZE_ZERO_CONF off it holds every output, as
+                        // a transient fault does.
+                        HOLD_CALL_OUTPUTS_SQL
+                    } else {
+                        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?"
+                    };
+                    if let Err(e) = Query::new(hold)
+                        .bind(now)
+                        .bind(transaction_id)
+                        .bind(user_id)
+                        .execute(self.db)
+                        .await
                     {
                         // The first error is answered.
                         restore?;
@@ -1606,6 +1743,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(row.and_then(|r| r.proven_tx_id.map(|id| id as i64)))
     }
 
+    /// Whether the request standing for the txid records a proof or a
+    /// broadcaster's take (`STANDING_REQ_SQL`'s `proven`, `taken`).
+    async fn standing_req_offers(&self, txid: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct OffersRow {
+            standing: String,
+        }
+        let row: Option<OffersRow> = Query::new(STANDING_REQ_SQL)
+            .bind(txid)
+            .fetch_optional(self.db)
+            .await?;
+        Ok(row.is_some_and(|r| r.standing == "proven" || r.standing == "taken"))
+    }
+
     /// Returns what the broadcast left: anything but `Sent` marks the outputs
     /// non-spendable until the monitor confirms the broadcast.
     async fn create_proven_tx_req(
@@ -1617,30 +1768,75 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         transaction_id: i64,
     ) -> Result<PostOutcome> {
         #[derive(Deserialize)]
-        #[allow(dead_code)]
-        struct IdRow {
-            proven_tx_req_id: Option<f64>,
+        struct StandingRow {
+            standing: String,
+            status: String,
         }
 
-        let existing: Option<IdRow> =
-            Query::new("SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(self.db)
-                .await?;
+        let standing: Option<StandingRow> = Query::new(STANDING_REQ_SQL)
+            .bind(txid)
+            .fetch_optional(self.db)
+            .await?;
 
-        if existing.is_some() {
+        // A request standing for the txid answers a payment with no proof
+        // when it records a proof, a broadcaster's take, or the network's
+        // refusal; otherwise this call sends the transaction itself, below.
+        if let Some(standing) = &standing {
+            if has_verified_proof {
+                return Ok(PostOutcome::Sent);
+            }
+            match standing.standing.as_str() {
+                "proven" => return Ok(PostOutcome::Sent),
+                "refused" => {
+                    // The second source is asked once: a transaction the
+                    // network holds is answered as one a broadcaster took,
+                    // and its request is set in flight with the take.
+                    if self.network_knows_txid(txid).await == NetworkWord::Knows {
+                        let now = Utc::now();
+                        let taken = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
+                            .bind(now.to_rfc3339())
+                            .bind("internalizeAction")
+                            .bind(txid)
+                            .execute(self.db)
+                            .await;
+                        written_after_take(txid, "the take", taken);
+                        let moved = Query::new(STANDING_KNOWN_REQ_SQL)
+                            .bind(now)
+                            .bind(txid)
+                            .execute(self.db)
+                            .await;
+                        written_after_take(txid, "the request's status", moved);
+                        return Ok(PostOutcome::Sent);
+                    }
+                    worker::console_log!(
+                        "internalize: {} refused; its broadcast request reads {}",
+                        txid,
+                        standing.status
+                    );
+                    return Ok(PostOutcome::Rejected(format!(
+                        "Transaction {} rejected by network ({})",
+                        txid,
+                        if standing.status == "doubleSpend" {
+                            "double-spend"
+                        } else {
+                            "invalid tx"
+                        }
+                    )));
+                }
+                _ => {}
+            }
             // A refusal held on the standing request, with nothing credited:
             // this call's rows are held as that call's were, and it is
             // answered the same.
-            if !has_verified_proof {
-                if let Some(answer) = self
-                    .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, transaction_id)
-                    .await?
-                {
-                    return Ok(PostOutcome::RefusalHeld(answer));
-                }
+            if let Some(answer) = self
+                .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, transaction_id)
+                .await?
+            {
+                return Ok(PostOutcome::RefusalHeld(answer));
             }
-            return Ok(PostOutcome::Sent);
+            if standing.standing == "taken" {
+                return Ok(PostOutcome::Sent);
+            }
         }
 
         // Broadcast the FULL BEEF (not just raw_tx) to ensure ARC/TAAL receive
@@ -1665,6 +1861,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // "missing inputs" (spent by ITSELF, past the cache window), which
         // maps to DoubleSpend/InvalidTx and used to de-credit a genuinely
         // mined payment with no proven_tx_req row for the canary to rescue.
+        let mut queued = false;
         let broadcast_result = if has_verified_proof {
             Ok(crate::services::BroadcastResult {
                 txid: txid.to_string(),
@@ -1678,9 +1875,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 BeefBlob::Inline(bytes) => self.broadcast.broadcast_beef(&hex::encode(bytes)).await,
                 // A BEEF at rest is never made whole to be posted (NL-7). The
                 // subject the network already holds needs no broadcast; one it
-                // does not is left to the monitor as a transient fault is,
-                // and the caller treats it so (INTERNALIZE_ZERO_CONF decides
-                // whether the outputs stay spendable meanwhile).
+                // does not know, or gives no answer for, is queued for the
+                // monitor's send. Meanwhile, with INTERNALIZE_ZERO_CONF on, the
+                // outputs the monitor frees are held; with it off or unset,
+                // every output the call wrote is held (the demotion below).
                 BeefBlob::AtRest { .. } => {
                     if self.network_knows_txid(txid).await == NetworkWord::Knows {
                         Ok(crate::services::BroadcastResult {
@@ -1693,6 +1891,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             "internalize: {} rests in R2 and the network does not know it; the broadcast is the monitor's",
                             txid
                         );
+                        queued = true;
                         Err(crate::services::BroadcastError::ServiceError(
                             "a BEEF at rest is not posted from the request".to_string(),
                         ))
@@ -1702,6 +1901,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         };
         let mut policy_hint = None;
         let post = match broadcast_result {
+            Err(_) if queued => PostOutcome::Queued,
             Ok(_result) => {
                 // Broadcast succeeded (new or already known) -- proceed
                 PostOutcome::Sent
@@ -1783,9 +1983,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // directly, matching reference semantics. input_beef is potentially
         // huge (AtomicBEEF of refund flows can be 100+ KB) — use two-phase
         // so R2 overflow works.
+        // After a take, or with a checked proof, every write below is
+        // best-effort: an error is logged and the call answers the take; the
+        // caller's inputs stay spent.
+        let taken = post == PostOutcome::Sent;
         let req_meta = Query::new(INTERNALIZE_INSERT_REQ_SQL)
             .bind(txid)
-            .bind(if policy_hint.is_some() {
+            .bind(if policy_hint.is_some() || post == PostOutcome::Queued {
                 "unsent"
             } else {
                 "unmined"
@@ -1794,28 +1998,81 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .bind(now)
             .bind(now)
             .execute(self.db)
-            .await?;
+            .await;
+        let req_meta = if taken {
+            written_after_take(txid, "the request", req_meta)
+        } else {
+            Some(req_meta?)
+        };
         // `changes == 0`: a request for this txid stands, made by another
         // writer since the read above. It serves this call as it is, and its
         // BEEF is its writer's to store; what this call's broadcast left is
         // still what the caller is told.
-        if req_meta.changes > 0 {
+        if let Some(req_meta) = req_meta.filter(|m| m.changes > 0) {
             let req_id = req_meta.last_row_id;
 
-            let ib_d1 = self
+            let stored = match self
                 .put_input_beef("proven_tx_reqs", req_id, input_beef)
-                .await?;
-            Query::new(
-                "UPDATE proven_tx_reqs SET input_beef = ?, updated_at = ? WHERE proven_tx_req_id = ?",
-            )
-            .bind(ib_d1)
-            .bind(now)
-            .bind(req_id)
-            .execute(self.db)
-            .await?;
+                .await
+            {
+                Ok(ib_d1) => Query::new(
+                    "UPDATE proven_tx_reqs SET input_beef = ?, updated_at = ? WHERE proven_tx_req_id = ?",
+                )
+                .bind(ib_d1)
+                .bind(now)
+                .bind(req_id)
+                .execute(self.db)
+                .await
+                .map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if taken {
+                written_after_take(txid, "the request's BEEF", stored);
+            } else {
+                stored?;
+            }
         }
         if let Some(note) = policy_hint {
             super::tracker_rule::append_note(self.db, txid, note).await?;
+        }
+        if taken && !has_verified_proof {
+            // This call's own send was taken: recorded on the request, and a
+            // request that stood waiting on a send, with the rows waiting on
+            // it, is now in flight, as the monitor's take leaves them.
+            let recorded = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
+                .bind(now.to_rfc3339())
+                .bind("internalizeAction")
+                .bind(txid)
+                .execute(self.db)
+                .await;
+            written_after_take(txid, "the take", recorded);
+            if standing.is_some() {
+                let moved = Query::new(STANDING_TAKEN_REQ_SQL)
+                    .bind(now)
+                    .bind(txid)
+                    .execute(self.db)
+                    .await;
+                written_after_take(txid, "the request's status", moved);
+                let moved = Query::new(STANDING_TAKEN_TX_SQL)
+                    .bind(now)
+                    .bind(txid)
+                    .execute(self.db)
+                    .await;
+                written_after_take(txid, "the waiting rows' status", moved);
+            }
+        } else if standing.is_some()
+            && matches!(
+                post,
+                PostOutcome::Transient | PostOutcome::PolicyHeld | PostOutcome::Queued
+            )
+        {
+            // No take: a standing `nosend` request is queued for the
+            // monitor's send, as a request this call would have written is.
+            Query::new(STANDING_QUEUED_REQ_SQL)
+                .bind(now)
+                .bind(txid)
+                .execute(self.db)
+                .await?;
         }
         if let PostOutcome::RefusalHeld(answer) = &post {
             // Best-effort: the caller's rows are held below whatever this
@@ -4058,6 +4315,196 @@ mod tests {
         assert_eq!(
             VALID_ATOMIC_BEEF_TEXT,
             "The tx parameter must be valid AtomicBEEF"
+        );
+    }
+
+    #[test]
+    fn test_the_standing_request_reads_proven_refused_taken_or_open() {
+        // What a broadcast request standing for a txid lets an incoming
+        // payment with no proof be answered from: proven (completed, or a
+        // proof stored for the txid), refused (invalid, doubleSpend), taken
+        // (a broadcaster's take recorded while it is in flight), else open,
+        // and the call sends the transaction itself.
+        let conn = mk_db();
+        let read = |txid: &str| -> (String, String) {
+            conn.query_row(STANDING_REQ_SQL, [txid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let stand = |txid: &str, status: &str, history: &str| {
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, raw_tx, history) VALUES (?, ?, x'00', ?)",
+                rusqlite::params![txid, status, history],
+            )
+            .unwrap();
+        };
+        let take = |txid: &str| {
+            conn.execute(
+                super::super::tracker_rule::RECORD_TAKEN_SQL,
+                rusqlite::params!["now", "internalizeAction", txid],
+            )
+            .unwrap()
+        };
+        for (status, standing) in [
+            ("completed", "proven"),
+            ("invalid", "refused"),
+            ("doubleSpend", "refused"),
+            ("nosend", "open"),
+            ("unsent", "open"),
+            ("sending", "open"),
+            ("unprocessed", "open"),
+            ("unmined", "open"),
+            ("unknown", "open"),
+            ("unconfirmed", "open"),
+            ("callback", "open"),
+            ("reorg", "open"),
+            ("unfail", "open"),
+        ] {
+            let txid = format!("s-{status}");
+            stand(&txid, status, "{}");
+            assert_eq!(read(&txid), (standing.to_string(), status.to_string()));
+        }
+        // A take recorded counts while the request is in flight, and only then.
+        for (status, standing) in [
+            ("unmined", "taken"),
+            ("unknown", "taken"),
+            ("unconfirmed", "taken"),
+            ("callback", "taken"),
+            ("reorg", "taken"),
+            ("unsent", "open"),
+            ("nosend", "open"),
+            ("unprocessed", "open"),
+            ("invalid", "refused"),
+            ("completed", "proven"),
+        ] {
+            let txid = format!("t-{status}");
+            stand(&txid, status, "attempted 3 times");
+            assert_eq!(take(&txid), 1);
+            assert_eq!(read(&txid).0, standing, "{status}");
+        }
+        // The take is kept under its own key: a history that was not an
+        // object is kept under `previous`, and the bounded notes are not
+        // where it lives.
+        let history: String = conn
+            .query_row(
+                "SELECT history FROM proven_tx_reqs WHERE txid = 't-unmined'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let history: serde_json::Value = serde_json::from_str(&history).unwrap();
+        assert_eq!(history["previous"], "attempted 3 times");
+        assert_eq!(history["broadcastTaken"]["by"], "internalizeAction");
+        // A stored proof is read as proven whatever the request's status.
+        stand("p", "unsent", "{}");
+        conn.execute(
+            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES ('p', 1, 0, 'b', 'r', x'00', x'00')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read("p").0, "proven");
+    }
+
+    // =========================================================================
+    // An output is held only where the monitor's re-marks free it
+    // =========================================================================
+
+    /// The monitor's statements that offer a transaction's outputs again (at
+    /// the send's take, at the stored proof, ...), as `src/monitor.rs` writes
+    /// them.
+    fn monitor_remarks() -> Vec<String> {
+        include_str!("../monitor.rs")
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                l.starts_with(
+                    "\"UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0",
+                )
+            })
+            .map(|l| l[1..l.rfind('"').unwrap()].to_string())
+            .collect()
+    }
+
+    /// One row of each class (change, custom instructions) of one
+    /// transaction, at `spendable`: the vouts 0 to 3.
+    fn held_classes_db(spendable: i64) -> rusqlite::Connection {
+        let conn = one_db();
+        conn.execute(
+            "INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid) \
+             VALUES (1, 1, 'unproven', 'held', 0, 'held', 'aa')",
+            [],
+        )
+        .unwrap();
+        for (vout, change, instructions) in [
+            (0, 1, None),
+            (1, 1, Some("i")),
+            (2, 0, Some("i")),
+            (3, 0, None),
+        ] {
+            conn.execute(
+                "INSERT INTO outputs (user_id, transaction_id, basket_id, txid, vout, satoshis, spendable, change, \
+                 custom_instructions, provided_by, purpose, type) \
+                 VALUES (1, 1, 10, 'aa', ?, 1, ?, ?, ?, 'storage', 'receive', 'custom')",
+                rusqlite::params![vout, spendable, change, instructions],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn vouts_at(conn: &rusqlite::Connection, spendable: i64) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare("SELECT vout FROM outputs WHERE spendable = ? ORDER BY vout")
+            .unwrap();
+        stmt.query_map([spendable], |r| r.get(0))
+            .unwrap()
+            .map(|v| v.unwrap())
+            .collect()
+    }
+
+    /// The holds of a call and of a merge hold exactly the rows each of the
+    /// monitor's re-marks frees: a wallet payment's, a basket insertion's
+    /// that carries its instructions.
+    #[test]
+    fn an_output_is_held_only_where_the_monitor_frees_it() {
+        let remarks = monitor_remarks();
+        assert_eq!(remarks.len(), 4, "the monitor's re-marks: {remarks:?}");
+        let now = "2026-12-08T00:00:00Z";
+        for remark in &remarks {
+            let freed = held_classes_db(0);
+            freed.execute(remark, rusqlite::params![now, "aa"]).unwrap();
+            let freed = vouts_at(&freed, 1);
+
+            let call = held_classes_db(1);
+            call.execute(HOLD_CALL_OUTPUTS_SQL, rusqlite::params![now, 1, 1])
+                .unwrap();
+            assert_eq!(vouts_at(&call, 0), freed, "{remark}");
+
+            let merge = held_classes_db(1);
+            let ids: Vec<i64> = {
+                let mut stmt = merge.prepare("SELECT output_id FROM outputs").unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|v| v.unwrap())
+                    .collect()
+            };
+            for id in ids {
+                merge
+                    .execute(HOLD_NEW_OUTPUT_SQL, rusqlite::params![now, id])
+                    .unwrap();
+            }
+            assert_eq!(vouts_at(&merge, 0), freed, "{remark}");
+        }
+        assert_eq!(
+            vouts_at(
+                &{
+                    let c = held_classes_db(0);
+                    c.execute(&remarks[0], rusqlite::params![now, "aa"])
+                        .unwrap();
+                    c
+                },
+                1
+            ),
+            vec![0, 1, 2]
         );
     }
 }

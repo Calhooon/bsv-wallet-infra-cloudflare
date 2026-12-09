@@ -141,7 +141,8 @@ pub struct ProofResult {
 /// Status of a single transaction from batch status check.
 pub struct TxStatusDetail {
     pub txid: String,
-    /// "mined", "known" (mempool), or "unknown" (not found)
+    /// "mined", "known" (mempool), "unknown" (not found), or "error" (the
+    /// provider answered the txid with an error: no answer, never "known")
     pub status: String,
     /// Confirmation depth (Some for mined/known, None for unknown)
     pub depth: Option<u32>,
