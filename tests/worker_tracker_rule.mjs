@@ -758,8 +758,10 @@ try {
     const c = await coin(311); const subject = spendOf(c, 312)
     const balance = await callerBalance()
     const r = refusal(await unchanged('mk9', () => take(withParent(c, subject), 311)))
-    // v0.7.5's answer for this case, byte for byte.
-    assert.equal(JSON.stringify(r.error), JSON.stringify({ code: -32602, message: `Transaction ${txid(subject)} rejected by network (invalid tx): Arcade submit HTTP 400: {"error":"local fixture structural refusal"}` }))
+    // The refusal's code and text, byte for byte, and its member beside them.
+    assert.equal(r.error.code, -32602)
+    assert.equal(r.error.message, `Transaction ${txid(subject)} rejected by network (invalid tx): Arcade submit HTTP 400: {"error":"local fixture structural refusal"}`)
+    assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: txid(subject), refusal: 'invalidTx' })
     assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
     assert.equal(await callerBalance(), balance)
     held = { c, subject, first: JSON.stringify(r.error), balance }

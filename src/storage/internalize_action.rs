@@ -819,7 +819,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let is_merge = existing_tx.is_some();
 
         if let Some(ref etx) = existing_tx {
-            validate_merge_status(&etx.status)?;
+            match validate_merge_status(&etx.status) {
+                // The caller's own row failed: the refusal's member beside
+                // the text.
+                Err(Error::ValidationError(message))
+                    if matches!(etx.status, TransactionStatus::Failed) =>
+                {
+                    return Err(self.tx_refused(&txid, message).await);
+                }
+                other => other?,
+            }
             // A row held on a refusal, with nothing credited: the call is
             // answered as the presentation that wrote it was, before any
             // write.
@@ -827,7 +836,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .refusal_held_answer(REFUSAL_HELD_ON_MERGE_SQL, &txid, etx.transaction_id)
                 .await?
             {
-                return Err(Error::ValidationError(answer));
+                return Err(held_refused(&txid, answer));
             }
         }
         // What this call writes is offered (spendable 1) unless it merges,
@@ -1425,7 +1434,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     )
                     .await;
                     restore?;
-                    return Err(Error::ValidationError(reason.clone()));
+                    return Err(self.tx_refused(&txid, reason.clone()).await);
                 }
                 // A policy refusal (B5, #50) demotes whatever INTERNALIZE_ZERO_CONF
                 // says: Arcade files a script failure under 461 and an input sum
@@ -1511,7 +1520,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 if let PostOutcome::RefusalHeld(reason) = post {
                     // The rows stay held without credit; the caller is
                     // answered the refusal.
-                    return Err(Error::ValidationError(reason));
+                    return Err(held_refused(&txid, reason));
                 }
             }
         }
@@ -2167,6 +2176,33 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     ///
     /// No row of another user is touched. Best-effort (errors logged, not
     /// propagated — the caller is already returning the reject).
+    /// The refusal of an internalizeAction whose transaction was refused:
+    /// `message`, and in its data the member read from the request for
+    /// `txid` (`refusal_member`).
+    async fn tx_refused(&self, txid: &str, message: String) -> Error {
+        #[derive(Deserialize)]
+        struct Row {
+            status: Option<String>,
+            outcome: Option<String>,
+        }
+        let row: Option<Row> = match Query::new(REFUSAL_OF_REQ_SQL)
+            .bind(txid)
+            .fetch_optional(self.db)
+            .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                worker::console_error!("internalize: the refusal of {} was not read: {}", txid, e);
+                None
+            }
+        };
+        let member = refusal_member(
+            row.as_ref().and_then(|r| r.status.as_deref()),
+            row.as_ref().and_then(|r| r.outcome.as_deref()),
+        );
+        tx_refused_error(txid, message, member)
+    }
+
     async fn compensate_rejected_internalize(
         &self,
         txid: &str,
@@ -2267,6 +2303,55 @@ fn input_mark_decision(
             set_spent_by: user_tx_id,
         },
     }
+}
+
+/// The `data.code` of an internalizeAction refused because its transaction
+/// was refused.
+pub(crate) const TX_REFUSED_CODE: &str = "ERR_TX_REFUSED";
+
+/// The status of the request for a txid and the outcome its refusal record
+/// keeps. Binds: txid.
+const REFUSAL_OF_REQ_SQL: &str = "SELECT status, \
+    CASE WHEN json_valid(history) THEN json_extract(history, '$.refusal.outcome') END AS outcome \
+    FROM proven_tx_reqs WHERE txid = ?";
+
+/// `data.refusal` of a refused transaction, from its request: the outcome
+/// its refusal record keeps (`invalidTx`, `doubleSpend`, `aborted`); with no
+/// record, `doubleSpend` for a request marked `doubleSpend`, else
+/// `unrecorded`.
+fn refusal_member(status: Option<&str>, outcome: Option<&str>) -> &'static str {
+    match outcome {
+        Some("invalidTx") => "invalidTx",
+        Some("doubleSpend") => "doubleSpend",
+        Some("aborted") => "aborted",
+        _ if status == Some("doubleSpend") => "doubleSpend",
+        _ => "unrecorded",
+    }
+}
+
+/// `data.refusal` of a refusal held on the request, read from the held
+/// answer's own words.
+fn held_refusal_member(answer: &str) -> &'static str {
+    if answer.contains("rejected by network (double-spend)") {
+        "doubleSpend"
+    } else if answer.contains("rejected by network (invalid tx)") {
+        "invalidTx"
+    } else {
+        "unrecorded"
+    }
+}
+
+fn tx_refused_error(txid: &str, message: String, member: &str) -> Error {
+    Error::Refused {
+        message,
+        data: serde_json::json!({ "code": TX_REFUSED_CODE, "txid": txid, "refusal": member }),
+    }
+}
+
+/// A refusal held on the request, answered with its member.
+fn held_refused(txid: &str, answer: String) -> Error {
+    let member = held_refusal_member(&answer);
+    tx_refused_error(txid, answer, member)
 }
 
 fn validate_merge_status(status: &TransactionStatus) -> Result<()> {
@@ -4453,6 +4538,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read("p").0, "proven");
+    }
+
+    #[test]
+    fn a_refused_transaction_is_named_by_one_member() {
+        assert_eq!(
+            refusal_member(Some("invalid"), Some("invalidTx")),
+            "invalidTx"
+        );
+        assert_eq!(
+            refusal_member(Some("invalid"), Some("doubleSpend")),
+            "doubleSpend"
+        );
+        assert_eq!(refusal_member(Some("invalid"), Some("aborted")), "aborted");
+        assert_eq!(refusal_member(Some("doubleSpend"), None), "doubleSpend");
+        assert_eq!(refusal_member(Some("invalid"), None), "unrecorded");
+        assert_eq!(refusal_member(None, None), "unrecorded");
+        assert_eq!(
+            held_refusal_member("Transaction t rejected by network (double-spend): x"),
+            "doubleSpend"
+        );
+        assert_eq!(
+            held_refusal_member("Transaction t rejected by network (invalid tx): x"),
+            "invalidTx"
+        );
+        let e = held_refused(
+            "t",
+            "Transaction t rejected by network (invalid tx): x".into(),
+        );
+        let answer = crate::door::errors::rpc_error(serde_json::json!(1), &e);
+        assert_eq!(answer["error"]["code"], -32602);
+        assert_eq!(
+            answer["error"]["data"],
+            serde_json::json!({ "code": "ERR_TX_REFUSED", "txid": "t", "refusal": "invalidTx" })
+        );
     }
 
     // =========================================================================

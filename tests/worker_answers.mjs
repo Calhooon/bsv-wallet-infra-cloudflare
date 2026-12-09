@@ -309,6 +309,40 @@ try {
     const a = await refusalOf(bad)
     assert.equal(a.status, 'invalid'); assert.ok(a.refusal, 'no refusal recorded'); assert.deepEqual([a.refusal.by, a.refusal.outcome], ['monitor', 'invalidTx'])
   })
+  // A refused transaction answers one member, on its first and on its second presentation.
+  const refusedWith = (r, t, refusal) => {
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r))
+    assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: t, refusal }, JSON.stringify(r))
+    return r.error.message
+  }
+  for (const [n, mode, refusal] of [[6501, 'invalid', 'invalidTx'], [6502, 'double', 'doubleSpend']]) {
+    await check(`v1 a payment the network refuses (${mode}): the first presentation and the second (its own row failed) carry data.refusal ${refusal}; the texts stay`, async () => {
+      arcade = mode
+      try {
+        const { atomic, t } = payment(n)
+        const first = refusedWith(await internalizeB(n, atomic), t, refusal)
+        assert.match(first, /rejected by network/)
+        const second = refusedWith(await internalizeB(n, atomic), t, refusal)
+        assert.match(second, /invalid status: Failed/)
+      } finally { arcade = 'accept' }
+    })
+  }
+  await check('v2 a payment whose maker aborted it: data.refusal aborted on both presentations', async () => {
+    const n = 6503, { atomic, subject, t } = payment(n)
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", t, subject)
+    const a = await w.rpc('abortAction', [{}, { reference: `held-${n}` }]); assert.ok(a.result, JSON.stringify(a))
+    assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), /rejected by network/)
+    assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), /invalid status: Failed/)
+  })
+  for (const [n, status, refusal] of [[6504, 'invalid', 'unrecorded'], [6505, 'doubleSpend', 'doubleSpend']]) {
+    await check(`v3 a request marked ${status} with no record of why: data.refusal ${refusal} on both presentations`, async () => {
+      const { atomic, subject, t } = payment(n)
+      await w.exec('INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, ?)', t, subject, status)
+      refusedWith(await internalizeB(n, atomic), t, refusal)
+      refusedWith(await internalizeB(n, atomic), t, refusal)
+    })
+  }
   // END
 } finally { await w.mf.dispose() }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
