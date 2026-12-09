@@ -4,7 +4,7 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.7.12, unreleased: the at-rest scripts pass runs under a memory budget of 8,000,000 bytes
+## 0.7.12, 2026-12-09: the at-rest scripts pass runs under a memory budget of 8,000,000 bytes
 
 ### Changed
 
