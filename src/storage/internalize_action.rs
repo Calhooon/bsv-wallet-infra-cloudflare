@@ -379,6 +379,9 @@ const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
     freed_by_the_monitor!()
 );
 
+/// Whether a broadcast request stands for the txid. Binds: txid.
+const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ? LIMIT 1";
+
 /// The subject's proof request. `proven_tx_reqs.txid` is unique: when a
 /// request stands (another writer's) the statement writes nothing
 /// (`changes == 0`) and that request serves this call too. input_beef
@@ -846,7 +849,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // then a new output the monitor frees is held, and a re-basketed
         // wallet payment keeps its spendable, as the presentation that wrote
         // the row left it. A first presentation is decided at step 10.
+        //
+        // A merge with no proof onto a row for which no broadcast request
+        // stands at all (a first presentation whose request was never
+        // written) is decided as a first presentation is: what it writes is
+        // offered, and step 10's send-or-hold writes the request and sends
+        // the transaction or queues it.
+        let heal = match &existing_tx {
+            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
+                Query::new(REQ_STANDS_SQL)
+                    .bind(txid.as_str())
+                    .fetch_optional::<serde_json::Value>(self.db)
+                    .await?
+                    .is_none()
+            }
+            _ => false,
+        };
         let offer: i64 = match &existing_tx {
+            _ if heal => 1,
             Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
                 i64::from(self.standing_req_offers(&txid).await?)
             }
@@ -1347,7 +1367,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         //   Layer 1: Inline link — if proven_tx exists, link immediately
         //   Layer 2: Monitor — create proven_tx_req so monitor finds/confirms proof
         //   Layer 3: Safety net — review_status() catches any missed links
-        if !is_merge {
+        if !is_merge || heal {
             let mut linked = false;
 
             if has_proof {
@@ -1416,6 +1436,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
+                // A presentation that heals one whose request was never
+                // written: at the take, the outputs the monitor frees are
+                // offered, as the monitor's take offers them (best-effort,
+                // as every write after a take is).
+                if heal && post == PostOutcome::Sent {
+                    let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
+                        .bind(now)
+                        .bind(txid.as_str())
+                        .execute(self.db)
+                        .await;
+                    written_after_take(&txid, "the outputs' offer", freed);
+                }
                 if let PostOutcome::Rejected(reason, own) = &post {
                     // The call already wrote its transaction row and its
                     // spendable=1 outputs, and D1 has no rollback: the

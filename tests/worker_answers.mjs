@@ -162,7 +162,7 @@ try {
   })
   // processAction's answer after its own send says what the broadcaster answered in the call.
   const processW = s => w.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
-  const answerOf = r => ({ swr: r.result.sendWithResults?.map(x => [x.txid, x.status]) ?? null, ndr: r.result.notDelayedResults?.map(x => [x.txid, x.status]) ?? null })
+  const answerOf = r => ({ swr: (r.r ?? r).result.sendWithResults?.map(x => [x.txid, x.status]) ?? null, ndr: (r.r ?? r).result.notDelayedResults?.map(x => [x.txid, x.status]) ?? null })
   for (const [n, mode, swr, ndr, txStatus] of [
     [6101, 'accept', 'unproven', 'success', 'unproven'],
     [6102, 'invalid', 'sending', 'invalidTx', 'sending'],
@@ -401,6 +401,53 @@ try {
     const again = await presentAtRest(n, atomic, [kept(0)], 'again')
     assert.ok(again.r.result, JSON.stringify(again.r)); assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: true }])
     assert.deepEqual(await rowsOf(t), [[0, 0, 0, 1]])
+  })
+  // Presenting again heals a first presentation whose broadcast request was never written.
+  const reqOf = async t => {
+    const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
+    return r ? { status: r.status, taken: !!JSON.parse(r.history || '{}').broadcastTaken } : null
+  }
+  const reqInsertErrs = t => w.exec(`CREATE TRIGGER fixture_req_insert_errs BEFORE INSERT ON proven_tx_reqs WHEN NEW.txid = '${t}' BEGIN SELECT RAISE(ABORT, 'fixture: the store errs'); END`)
+  await check('x1 a payment at rest whose request cannot be written, presented again: the request stands queued unsent and the answer is a first presentation\'s (sendWithResults unproven, notDelayedResults serviceError); the monitor\'s take offers it', async () => {
+    const n = 6701, { atomic, t } = largePayment(n)
+    await reqInsertErrs(t)
+    let first
+    try { first = await presentAtRest(n, atomic, [paid(n, 0)]) } finally { await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+    assert.ok(first.r.error, JSON.stringify(first.r)); assert.equal(await reqOf(t), null)
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+    const again = await presentAtRest(n, atomic, [paid(n, 0)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.posts, 0)
+    assert.deepEqual([again.r.result.accepted, again.r.result.isMerge], [true, true])
+    assert.deepEqual(answerOf(again), { swr: [[t, 'unproven']], ndr: [[t, 'serviceError']] })
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+    arcTakes = true
+    try { await monitorRun() } finally { arcTakes = false }
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
+  })
+  await check('x2 a payment whose send gets no verdict and whose request cannot be written, presented again when the broadcaster takes it: sent in the call, the request unmined with the take recorded, the output offered', async () => {
+    const n = 6702, { atomic, t } = payment(n)
+    await reqInsertErrs(t)
+    arcade = 'unverified'
+    let first
+    try { first = await internalizeB(n, atomic) } finally { arcade = 'accept'; await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+    assert.ok(first.error, JSON.stringify(first)); assert.equal(await reqOf(t), null)
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
+    const before = posts
+    const again = await internalizeB(n, atomic)
+    assert.ok(again.result, JSON.stringify(again)); assert.deepEqual([again.result.accepted, again.result.isMerge], [true, true])
+    assert.equal(posts - before, 1, 'submissions in the call')
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
+  })
+  await check('x3 a merge onto a row whose request stands sends nothing and writes no request', async () => {
+    const n = 6703, { atomic, t } = largePayment(n, 1)
+    const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
+    const again = await presentAtRest(n, atomic, [paid(n, 1)], 'again')
+    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.posts, 0)
+    assert.deepEqual(answerOf(again), { swr: null, ndr: null })
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
   })
   // END
 } finally { await w.mf.dispose() }
