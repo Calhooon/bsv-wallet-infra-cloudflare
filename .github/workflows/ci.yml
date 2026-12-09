@@ -109,7 +109,9 @@ jobs:
 
         node tests/worker_tracker_rule.mjs
 
-        node tests/worker_reorg_gate.mjs'
+        node tests/worker_reorg_gate.mjs
+
+        node tests/worker_answers.mjs'
   scrub:
     name: scrub
     runs-on: ubuntu-latest

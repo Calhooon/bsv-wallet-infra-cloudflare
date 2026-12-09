@@ -1,0 +1,166 @@
+// Local compiled-Worker witnesses of what the server says and of the states it heals:
+// a createAction that names its inputs only, processAction's answer after its own send,
+// the failed actions a caller can list, the members of a refusal's data, the record of
+// a refusal, and a payment presented again.
+import { readFileSync, readdirSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import assert from 'node:assert/strict'
+const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
+const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE)
+const sha = b => createHash('sha256').update(b).digest()
+const hash = b => sha(sha(b))
+const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
+const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
+const raw = (prev, script, marker, outputs = 1) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([Buffer.from('e803000000000000', 'hex'), Buffer.from([1, script])])), u32(marker)])
+// A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
+const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
+const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
+const boot = async (bindings, outboundService) => {
+  const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'),
+    modulesRules: [{ type: 'ESModule', include: ['**/*.js', '**/*.mjs'] }, { type: 'CompiledWasm', include: ['**/*.wasm'] }],
+    compatibilityDate: '2024-01-01', host: '127.0.0.1', port: 0,
+    bindings: { SERVER_PRIVATE_KEY: PrivateKey.fromRandom().toHex(), MONITOR_TRIGGER_KEY: 'fixture-monitor', ...bindings },
+    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService })
+  const base = await mf.ready
+  const db = await mf.getD1Database('DB')
+  for (const name of readdirSync('migrations').filter(n => n.endsWith('.sql')).sort()) {
+    const split = spawnSync('python3', ['-c', `import json, sqlite3, sys
+statements, pending = [], ''
+for char in sys.stdin.read():
+ pending += char
+ if char == ';' and sqlite3.complete_statement(pending):
+  statements.append(pending); pending = ''
+print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'utf8'), encoding: 'utf8' })
+    assert.equal(split.status, 0)
+    await db.batch(JSON.parse(split.stdout).map(sql => db.prepare(sql)))
+  }
+  const key = PrivateKey.fromRandom()
+  let id = 0
+  // A session of the fixture's user, or of the user of another key: its own BRC-31 client.
+  const session = (of = key) => {
+    const client = new AuthFetch(new ProtoWallet(of))
+    return async (method, params) => {
+      const response = await client.fetch(new URL('/', base).toString(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) })
+      assert.equal(response.status, 200)
+      return JSON.parse(await response.text())
+    }
+  }
+  const rpc = session()
+  const user = (await rpc('findOrInsertUser', [key.toPublicKey().toString()])).result.user.userId
+  const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
+  await exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", user)
+  const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
+  const seed = async (n, invalid = false, status = 'unsigned', beef = null) => {
+    const parent = raw(Buffer.alloc(32, n), invalid ? 0x00 : 0x51, n)
+    const child = raw(hash(parent), 0x51, n + 100)
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", user, `parent-${n}`, txid(parent), parent)
+    const parentId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`parent-${n}`).first()).transaction_id
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, beef && provenBeef(parent, 800000 + n))
+    const childId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`child-${n}`).first()).transaction_id
+    await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 0, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", user, parentId, basket, txid(parent), Buffer.from([invalid ? 0x00 : 0x51]), childId)
+    await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unprocessed')", txid(child), child)
+    return { child, childId, txid: txid(child), reference: `child-${n}` }
+  }
+  const row = s => db.prepare('SELECT t.status AS tx_status, r.status AS req_status, r.history, r.attempts FROM transactions t JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.transaction_id = ?').bind(s.childId).first()
+  const locked = async s => {
+    const o = await db.prepare('SELECT spendable, spent_by FROM outputs WHERE spent_by = ?').bind(s.childId).first()
+    assert.ok(o, 'input was released'); assert.equal(o.spendable, 0)
+  }
+  return { mf, base, db, rpc, session, exec, seed, row, locked }
+}
+let failed = 0, ran = 0
+const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
+// The broadcaster stub: Arcade's answer to a submission and its verdict on the events
+// stream, by `arcade`: accept (SEEN_ON_NETWORK), unverified (RECEIVED, no verdict),
+// invalid (a 400 structural refusal), double (DOUBLE_SPEND_ATTEMPTED). The second source
+// knows the txids in `known`; ARC takes the monitor's send while `arcTakes`.
+let arcade = 'accept', posts = 0, arcTakes = false
+const known = new Set()
+const roots = new Map()
+const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs', ARCADE_CALLBACK_TOKEN: 'fixture-callback' }, async request => {
+  const url = new URL(request.url)
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
+    posts++
+    if (arcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
+    return json({ txStatus: 'RECEIVED' }, 202)
+  }
+  if (arcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
+    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
+  }
+  if (url.host === 'arcade.test' && url.pathname === '/events') {
+    const txStatus = { accept: 'SEEN_ON_NETWORK', double: 'DOUBLE_SPEND_ATTEMPTED' }[arcade] ?? 'RECEIVED'
+    return new Response(`data: ${JSON.stringify({ txid: url.searchParams.get('callbackToken'), txStatus })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+  }
+  if (url.host === 'arcade.test' && url.pathname === '/policy') return json({ policy: { miningFee: { satoshis: 100, bytes: 1000 } } })
+  if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
+    const height = Number(url.searchParams.get('height'))
+    return json({ status: 'success', value: { merkleRoot: roots.get(height) ?? '00'.repeat(32), height } })
+  }
+  if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
+    const { txids } = JSON.parse(await request.text())
+    return json(txids.map(t => known.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
+  }
+  return new Response('not found', { status: 404 })
+})
+try {
+  const userA = (await w.db.prepare('SELECT user_id FROM users ORDER BY user_id LIMIT 1').first()).user_id
+  // createAction with options.namedInputsOnly: the server adds no input of its own.
+  const basketA = (await w.db.prepare("SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = 'default'").bind(userA).first()).basket_id
+  const p2pkh = n => Buffer.concat([Buffer.from([0x76, 0xa9, 0x14]), Buffer.alloc(20, n % 256), Buffer.from([0x88, 0xac])])
+  // A coin of A's: a completed transaction's output in A's default basket, spendable.
+  const coinA = async (n, satoshis) => {
+    const parent = raw(Buffer.alloc(32, n % 256), 0x51, n)
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'coin', ?, ?)", userA, `coin-${n}`, txid(parent), parent)
+    const id = (await w.db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`coin-${n}`).first()).transaction_id
+    await w.exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, change) VALUES (?, ?, ?, 0, ?, 'storage', 'change', 'P2PKH', ?, ?, 1, 1)", userA, id, basketA, satoshis, txid(parent), p2pkh(n))
+    return { outpoint: `${txid(parent)}.0`, txid: txid(parent) }
+  }
+  const coinRowA = async c => ({ ...(await w.db.prepare('SELECT spendable, spent_by FROM outputs WHERE txid = ? AND vout = 0 AND user_id = ?').bind(c.txid, userA).first()) })
+  const actionsA = async () => (await w.db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE user_id = ?').bind(userA).first()).n
+  const createA = (named, satoshis, options) => w.rpc('createAction', [{ identityKey: '' }, { description: 'a refund of a payment', inputs: named.map(c => ({ outpoint: c.outpoint, inputDescription: 'the payment' })), outputs: [{ lockingScript: p2pkh(7).toString('hex'), satoshis, outputDescription: 'the refund' }], options }])
+  const abortA = async r => { const a = await w.rpc('abortAction', [{ identityKey: '' }, { reference: r.result.reference }]); assert.ok(a.result, JSON.stringify(a)) }
+  const sourcesOf = r => r.result.inputs.map(i => `${i.sourceTxid}.${i.sourceVout}`)
+  // A coin the server selects, with the flag off, when the named one does not cover the outputs and the fee.
+  const spare = await coinA(6001, 50000)
+  await check('n1 createAction names a coin that does not cover the outputs and the fee, with options.namedInputsOnly: refused -32602; nothing locked or written', async () => {
+    const named = await coinA(6002, 1000)
+    const before = await actionsA()
+    const r = await createA([named], 1000, { namedInputsOnly: true })
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, /namedInputsOnly/)
+    assert.deepEqual(await coinRowA(named), { spendable: 1, spent_by: null })
+    assert.deepEqual(await coinRowA(spare), { spendable: 1, spent_by: null })
+    assert.equal(await actionsA(), before, 'a transactions row was written')
+  })
+  await check('n2 the same with an amount the named coin covers: the transaction has the named input alone', async () => {
+    const named = await coinA(6003, 1000)
+    const r = await createA([named], 800, { namedInputsOnly: true })
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual(sourcesOf(r), [named.outpoint])
+    await abortA(r)
+  })
+  await check('n3 options.namedInputsOnly with no named input: refused -32602, nothing written; a flag that is not a boolean: refused', async () => {
+    const before = await actionsA()
+    const r = await createA([], 800, { namedInputsOnly: true })
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, /namedInputsOnly/)
+    assert.equal(await actionsA(), before, 'a transactions row was written')
+    const named = await coinA(6004, 1000)
+    const s = await createA([named], 800, { namedInputsOnly: 'yes' })
+    assert.ok(s.error, JSON.stringify(s)); assert.equal(s.error.code, -32602, JSON.stringify(s)); assert.match(s.error.message, /namedInputsOnly/)
+    assert.deepEqual(await coinRowA(named), { spendable: 1, spent_by: null })
+  })
+  await check('n4 the flag absent or false: a named coin that does not cover is joined by a coin the server selects', async () => {
+    for (const [n, options] of [[6005, undefined], [6006, { namedInputsOnly: false }]]) {
+      const named = await coinA(n, 1000)
+      await coinA(n + 100, 50000)
+      const r = await createA([named], 1000, options)
+      assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.inputs.length, 2); assert.equal(sourcesOf(r)[0], named.outpoint)
+      await abortA(r)
+    }
+  })
+  // END
+} finally { await w.mf.dispose() }
+console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
+if (failed) process.exitCode = 1

@@ -400,10 +400,28 @@ async fn handle_create_action<
 
     let (user_id, _auth) = storage.resolve_auth(auth).await?;
     let args_val = extract_args(&params, true);
+    // `options.namedInputsOnly` is not a member of the key library's
+    // `CreateActionOptions`, so the typed parse drops it: it is read here from
+    // the request itself, beside that parse.
+    let named_inputs_only = named_inputs_only(&args_val)?;
     let args: CreateActionArgs = serde_json::from_value(args_val)?;
-    let result = storage.create_action(user_id, args).await?;
+    let result = storage
+        .create_action(user_id, args, named_inputs_only)
+        .await?;
     let result_val = serde_json::to_value(&result)?;
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+}
+
+/// `options.namedInputsOnly` of a `createAction` request: absent or `null`
+/// is `false`; any value but a boolean is refused.
+pub(crate) fn named_inputs_only(args: &Value) -> Result<bool, Error> {
+    match args.get("options").and_then(|o| o.get("namedInputsOnly")) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::ValidationError(
+            "createAction: options.namedInputsOnly must be a boolean".to_string(),
+        )),
+    }
 }
 
 async fn handle_process_action<

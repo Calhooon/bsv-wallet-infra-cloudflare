@@ -161,6 +161,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         &self,
         user_id: i64,
         args: CreateActionArgs,
+        named_inputs_only: bool,
     ) -> Result<StorageCreateActionResult> {
         let bench = std::cell::RefCell::new(crate::bench::BenchTimer::new("create_action"));
         // =====================================================================
@@ -178,6 +179,42 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             return Err(Error::ValidationError(
                 "createAction requires at least one output".to_string(),
             ));
+        }
+
+        // Named inputs only: the server adds no input of its own. Refused
+        // before any write when no input is named, or when the named inputs
+        // that can be spent do not cover the outputs and the fee; an input
+        // that cannot be spent is answered at step 7a, as without the flag.
+        if named_inputs_only {
+            if user_inputs.is_empty() {
+                return Err(Error::ValidationError(
+                    "createAction: options.namedInputsOnly requires at least one named input"
+                        .to_string(),
+                ));
+            }
+            let mut named_sats: u64 = 0;
+            let mut all_found = true;
+            for ui in &user_inputs {
+                let (txid_str, vout_val) = split_outpoint(&ui.outpoint.to_string());
+                let row: Option<SatsRow> = Query::new(NAMED_INPUT_SATS_SQL)
+                    .bind(user_id)
+                    .bind(txid_str.as_str())
+                    .bind(vout_val)
+                    .fetch_optional(self.db)
+                    .await?;
+                match row.and_then(|r| r.satoshis) {
+                    Some(s) => named_sats += s as u64,
+                    None => all_found = false,
+                }
+            }
+            if all_found {
+                let total_output_sats: u64 = outputs.iter().map(|o| o.satoshis).sum();
+                let est_size = estimate_tx_size(user_inputs.len(), outputs.len() + 1, &outputs);
+                let est_fee = ceiling_div(est_size * FEE_RATE, 1000);
+                if named_sats < total_output_sats + est_fee {
+                    return Err(named_inputs_short(named_sats, total_output_sats, est_fee));
+                }
+            }
         }
 
         // =====================================================================
@@ -327,6 +364,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
                 if total_available >= total_output_sats + est_fee {
                     break; // Have enough
+                }
+
+                if named_inputs_only {
+                    // The outer wrapper aborts the action, releasing the
+                    // named inputs locked at step 7a.
+                    return Err(named_inputs_short(
+                        total_available,
+                        total_output_sats,
+                        est_fee,
+                    ));
                 }
 
                 // Need more — select the best-fit change UTXO
@@ -1702,6 +1749,38 @@ async fn decode_blob_with_r2(
 /// Parse input source txids directly from raw transaction binary.
 /// This avoids Transaction::from_binary which doesn't populate source_txid.
 /// Format: version(4) + varint(vin_count) + [prev_txid(32) + prev_vout(4) + varint(script_len) + script + sequence(4)] ...
+/// The satoshis of a named input that step 7a can lock (the same predicate,
+/// read without the lock). Binds: user_id, txid, vout.
+const NAMED_INPUT_SATS_SQL: &str = "SELECT o.satoshis FROM outputs o \
+     JOIN transactions t ON o.transaction_id = t.transaction_id \
+     WHERE o.user_id = ? AND o.txid = ? AND o.vout = ? \
+       AND o.spent_by IS NULL AND o.spendable = 1 \
+       AND t.status IN ('completed', 'unproven', 'nosend', 'sending') \
+     LIMIT 1";
+
+#[derive(Deserialize)]
+struct SatsRow {
+    satoshis: Option<f64>,
+}
+
+/// `"<txid>.<vout>"` as step 7a reads it.
+fn split_outpoint(outpoint: &str) -> (String, i64) {
+    let dot = outpoint.rfind('.').unwrap_or(0);
+    (
+        outpoint[..dot].to_string(),
+        outpoint[dot + 1..].parse().unwrap_or(0),
+    )
+}
+
+/// The refusal of a call with `options.namedInputsOnly` whose named inputs
+/// do not cover its outputs and the fee.
+fn named_inputs_short(named: u64, outputs: u64, fee: u64) -> Error {
+    Error::ValidationError(format!(
+        "createAction: the named inputs ({named} sats) do not cover the outputs ({outputs} sats) \
+         and the fee (~{fee} sats); options.namedInputsOnly adds no other input"
+    ))
+}
+
 fn parse_input_txids(raw_tx: &[u8]) -> Vec<String> {
     let mut result = Vec::new();
     if raw_tx.len() < 5 {
