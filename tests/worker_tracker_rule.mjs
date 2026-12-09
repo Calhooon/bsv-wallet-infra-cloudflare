@@ -875,7 +875,8 @@ try {
 // then internalizes it. The fixture's settings; the broadcaster stub counts every submission.
 let heldArcade = 'accept', heldPosts = 0
 const heldKnown = new Set(), heldWocError = new Set()
-const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
+let fresh24 = null, heldArcTakes = false
+const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs', ARCADE_CALLBACK_TOKEN: 'fixture-callback' }, async request => {
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
   if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
@@ -883,6 +884,11 @@ const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.tes
     if (heldArcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
     if (heldArcade === 'policy') return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
     return json({ txStatus: 'RECEIVED' }, 202)
+  }
+  // While `heldArcTakes`, ARC takes the monitor's send of a BEEF at rest.
+  if (heldArcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
+    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
   }
   if (url.host === 'arcade.test' && url.pathname === '/events') {
     const txStatus = heldArcade === 'accept' ? 'SEEN_ON_NETWORK' : 'RECEIVED'
@@ -1221,6 +1227,87 @@ try {
     assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, /Cannot abort/)
     assert.equal((await held.row(s)).tx_status, 'nosend')
     await held.locked(s)
+  })
+  // One transaction at rest, several outputs named in one call: a wallet payment, a basket
+  // insertion that carries its instructions ('kept'), and one that carries none ('plain').
+  const paid = (n, index) => ({ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } })
+  const kept = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'kept', customInstructions: 'fixture instructions' } })
+  const plain = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'plain' } })
+  const presentAtRestNamed = async (n, atomic, outputs, label = 'first') => {
+    const key = `fixture/at-rest-${n}-${label}.beef`
+    const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
+    const before = heldPosts
+    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs, description: 'outputs at rest', labels: [], seekPermission: false }])
+    return { r, posts: heldPosts - before }
+  }
+  const spendableOf = async t => (await held.db.prepare('SELECT vout, spendable FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()).results.map(o => [o.vout, o.spendable])
+  // The outpoints of t that B's listOutputs lists in a basket.
+  const listedOf = async (t, basket) => {
+    const r = await rpcB('listOutputs', [{ identityKey: '' }, { basket, limit: 1000 }])
+    assert.ok(r.result, JSON.stringify(r))
+    return r.result.outputs.filter(o => o.outpoint.txid === t).map(o => `${t}.${o.outpoint.vout}`).sort()
+  }
+  const listedAll = async t => [...await listedOf(t, 'default'), ...await listedOf(t, 'kept'), ...await listedOf(t, 'plain')]
+  const monitorRunHeld = async () => {
+    const response = await held.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', held.base), { method: 'POST' })
+    assert.equal(response.status, 200, await response.text())
+  }
+  await check('st24 a transaction at rest the second source does not know, named as a wallet payment, a basket insertion with instructions and one without: nothing sent; the payment and the insertion with instructions held; the insertion without instructions listed, spendable', async () => {
+    heldArcade = 'accept'
+    const n = 5330, { atomic, t } = largePayment(n, 2)
+    const { r, posts } = await presentAtRestNamed(n, atomic, [paid(n, 0), kept(1), plain(2)])
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual([r.result.accepted, r.result.isMerge], [true, false]); assert.equal(posts, 0)
+    fresh24 = t
+    assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
+    assert.deepEqual(await spendableOf(t), [[0, 0], [1, 0], [2, 1]])
+    assert.deepEqual(await listedAll(t), [`${t}.2`])
+  })
+  await check('st25 the monitor\'s send of the transaction of st24 is taken: the payment and the insertion with instructions listed and spendable; the insertion without instructions as it was', async () => {
+    assert.ok(fresh24, 'no transaction from st24')
+    heldArcade = 'accept'; heldArcTakes = true
+    try { await monitorRunHeld() } finally { heldArcTakes = false }
+    assert.deepEqual(await reqOf(fresh24), { status: 'unmined', taken: true })
+    assert.deepEqual(await spendableOf(fresh24), [[0, 1], [1, 1], [2, 1]])
+    assert.deepEqual(await listedAll(fresh24), [`${fresh24}.0`, `${fresh24}.1`, `${fresh24}.2`])
+  })
+  await check('st26 the same three outputs at rest over A\'s request standing unmined with no take recorded: the payment and the insertion with instructions held, the one without listed; once the proof is stored, all three listed and spendable', async () => {
+    heldArcade = 'accept'
+    const n = 5340, { atomic, subject, t } = largePayment(n, 2)
+    await held.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'unproven', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
+    await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unmined')", t, subject)
+    const { r, posts } = await presentAtRestNamed(n, atomic, [paid(n, 0), kept(1), plain(2)])
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual([r.result.accepted, r.result.isMerge], [true, false]); assert.equal(posts, 0)
+    assert.deepEqual(await reqOf(t), { status: 'unmined', taken: false })
+    assert.deepEqual(await spendableOf(t), [[0, 0], [1, 0], [2, 1]])
+    assert.deepEqual(await listedAll(t), [`${t}.2`])
+    const leaf = hash(subject), sibling = Buffer.alloc(32, 0x5d), height = 900800
+    const merklePath = Buffer.concat([Buffer.from([0xfe]), u32(height), Buffer.from([1, 2, 0, 2]), leaf, Buffer.from([1, 0]), sibling]).toString('hex')
+    roots.set(height, Buffer.from(hash(Buffer.concat([leaf, sibling]))).reverse().toString('hex'))
+    const response = await held.mf.dispatchFetch(new URL('/arcade/callback', held.base), { method: 'POST', headers: { authorization: 'Bearer fixture-callback', 'content-type': 'application/json' }, body: JSON.stringify({ txid: t, txStatus: 'MINED', blockHash: 'cd'.repeat(32), blockHeight: height, merklePath }) })
+    assert.equal(response.status, 200, await response.text())
+    assert.equal((await held.db.prepare('SELECT status FROM proven_tx_reqs WHERE txid = ?').bind(t).first()).status, 'completed')
+    assert.deepEqual(await spendableOf(t), [[0, 1], [1, 1], [2, 1]])
+    assert.deepEqual(await listedAll(t), [`${t}.0`, `${t}.1`, `${t}.2`])
+  })
+  await check('st27 the same three outputs at rest, and the request cannot be written: B\'s call answers the error, nothing sent; the payment and the insertion with instructions held; the insertion without instructions listed, spendable', async () => {
+    heldArcade = 'accept'
+    const n = 5350, { atomic, t } = largePayment(n, 2)
+    await held.exec(`CREATE TRIGGER fixture_req_insert_errs BEFORE INSERT ON proven_tx_reqs WHEN NEW.txid = '${t}' BEGIN SELECT RAISE(ABORT, 'fixture: the store errs'); END`)
+    let answer
+    try { answer = await presentAtRestNamed(n, atomic, [paid(n, 0), kept(1), plain(2)]) } finally { await held.exec('DROP TRIGGER fixture_req_insert_errs') }
+    assert.ok(answer.r.error, JSON.stringify(answer.r)); assert.equal(answer.posts, 0, 'submissions in B\'s call')
+    assert.deepEqual(await spendableOf(t), [[0, 0], [1, 0], [2, 1]])
+    assert.deepEqual(await listedAll(t), [`${t}.2`])
+  })
+  await check('st28 B presents a payment at rest the second source does not know, then presents it again naming a wallet payment, a basket insertion with instructions and one without: a merge, nothing sent; the payments and the insertion with instructions held; the insertion without instructions listed, spendable', async () => {
+    heldArcade = 'accept'
+    const n = 5360, { atomic, t } = largePayment(n, 3)
+    const first = await presentAtRestNamed(n, atomic, [paid(n, 0)])
+    leftToMonitor(first.r, first.posts, t)
+    const { r, posts } = await presentAtRestNamed(n, atomic, [paid(n, 1), kept(2), plain(3)], 'again')
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual([r.result.accepted, r.result.isMerge], [true, true]); assert.equal(posts, 0)
+    assert.deepEqual(await spendableOf(t), [[0, 0], [1, 0], [2, 0], [3, 1]])
+    assert.deepEqual(await listedAll(t), [`${t}.3`])
   })
 } finally { await held.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)

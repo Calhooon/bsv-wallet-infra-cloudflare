@@ -334,25 +334,49 @@ const INTERNALIZE_EXISTING_OUTPUTS_SQL: &str = "SELECT output_id, user_id, trans
 /// nothing (`changes == 0`) and the output is merged onto that row. The
 /// script follows by a second statement (the blob store needs the row's id).
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, spendable, derivation_prefix, derivation_suffix,
-/// sender_identity_key, created_at, updated_at.
+/// script_length, derivation_prefix, derivation_suffix, sender_identity_key,
+/// created_at, updated_at.
 const INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         derivation_prefix, derivation_suffix, sender_identity_key, \
         provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', ?, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'P2PKH', 1, 1, ?, ?, ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
 /// A basket insertion's outputs row, under the same key and the same rule.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, spendable, custom_instructions, created_at, updated_at.
+/// script_length, custom_instructions, created_at, updated_at.
 const INTERNALIZE_INSERT_BASKET_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         custom_instructions, provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', ?, 0, ?, 'storage', 'receive', ?, ?) \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', 1, 0, ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
+
+/// The outputs the monitor offers again at the send's take and at the stored
+/// proof (`send_waiting`, `store_proof_result`): a wallet payment's
+/// (`change = 1`), and a basket insertion's that carries its instructions.
+/// An output is held only where it is one of these.
+macro_rules! freed_by_the_monitor {
+    () => {
+        "(change = 1 OR custom_instructions IS NOT NULL)"
+    };
+}
+
+/// A call's outputs held until the monitor frees them.
+/// Binds: updated_at, transaction_id, user_id.
+const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ? AND ",
+    freed_by_the_monitor!()
+);
+
+/// A merge's new output held until the monitor frees it.
+/// Binds: updated_at, output_id.
+const HOLD_NEW_OUTPUT_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE output_id = ? AND ",
+    freed_by_the_monitor!()
+);
 
 /// The subject's proof request. `proven_tx_reqs.txid` is unique: when a
 /// request stands (another writer's) the statement writes nothing
@@ -376,8 +400,8 @@ enum PostOutcome {
     /// queued `unsent` for the monitor's re-announce.
     PolicyHeld,
     /// A BEEF at rest the second source does not know, or gives no answer
-    /// for: never posted from the request; the outputs are held until the
-    /// monitor's send of it is taken or its proof is stored, the inputs are
+    /// for: never posted from the request; the outputs the monitor frees are
+    /// held until its send of it is taken or its proof is stored, the inputs are
     /// given back, and a request this call writes, or a standing `nosend`
     /// one, is queued `unsent` for the monitor's send.
     Queued,
@@ -800,9 +824,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // What this call writes is offered (spendable 1) unless it merges,
         // with no proof of its own, onto a row that is not `completed` and
         // whose request records neither a proof nor a broadcaster's take:
-        // then a new or re-basketed output is written held, as the
-        // presentation that wrote the row left it. A first presentation is
-        // decided at step 10.
+        // then a new output the monitor frees is held, and a re-basketed
+        // wallet payment keeps its spendable, as the presentation that wrote
+        // the row left it. A first presentation is decided at step 10.
         let offer: i64 = match &existing_tx {
             Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
                 i64::from(self.standing_req_offers(&txid).await?)
@@ -1145,7 +1169,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
-                            .bind(offer)
                             .bind(payment.derivation_prefix.as_str())
                             .bind(payment.derivation_suffix.as_str())
                             .bind(payment.sender_identity_key.as_str())
@@ -1169,6 +1192,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             continue;
                         }
                         let new_out_id = out_meta.last_row_id;
+                        if offer == 0 {
+                            Query::new(HOLD_NEW_OUTPUT_SQL)
+                                .bind(now)
+                                .bind(new_out_id)
+                                .execute(self.db)
+                                .await?;
+                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", new_out_id, "locking_script", &od.locking_script)
@@ -1246,7 +1276,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.vout as i64)
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
-                            .bind(offer)
                             .bind(insertion.custom_instructions.as_deref())
                             .bind(now)
                             .bind(now)
@@ -1269,6 +1298,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         }
 
                         let output_id = meta.last_row_id;
+                        if offer == 0 {
+                            Query::new(HOLD_NEW_OUTPUT_SQL)
+                                .bind(now)
+                                .bind(output_id)
+                                .execute(self.db)
+                                .await?;
+                        }
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
                             .put("outputs", output_id, "locking_script", &od.locking_script)
@@ -1322,18 +1358,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 {
                     Ok(post) => post,
                     Err(e) => {
-                        // No take: the call answers the first error with
-                        // nothing of this call offered and the inputs given
-                        // back; a demotion or a restore that also fails is
-                        // logged.
-                        if let Err(demote_err) = Query::new(
-                            "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?",
-                        )
-                        .bind(now)
-                        .bind(transaction_id)
-                        .bind(user_id)
-                        .execute(self.db)
-                        .await
+                        // No take: the call answers the first error with the
+                        // outputs the monitor frees held and the inputs given
+                        // back; a hold or a restore that also fails is logged.
+                        if let Err(demote_err) = Query::new(HOLD_CALL_OUTPUTS_SQL)
+                            .bind(now)
+                            .bind(transaction_id)
+                            .bind(user_id)
+                            .execute(self.db)
+                            .await
                         {
                             worker::console_error!(
                                 "internalize: outputs of txid={} not held after an error: {}",
@@ -1414,14 +1447,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                                             // hard-rejects upstream in create_proven_tx_req, and a policy
                                             // refusal is demoted under either setting; only the transient
                                             // ServiceError path keeps its outputs here.
-                    if let Err(e) = Query::new(
-                        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?",
-                    )
-                    .bind(now)
-                    .bind(transaction_id)
-                    .bind(user_id)
-                    .execute(self.db)
-                    .await
+                    let hold = if post == PostOutcome::Queued && self.internalize_zero_conf {
+                        // A transaction at rest queued for the monitor's send
+                        // holds what the monitor frees; with
+                        // INTERNALIZE_ZERO_CONF off it holds every output, as
+                        // a transient fault does.
+                        HOLD_CALL_OUTPUTS_SQL
+                    } else {
+                        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?"
+                    };
+                    if let Err(e) = Query::new(hold)
+                        .bind(now)
+                        .bind(transaction_id)
+                        .bind(user_id)
+                        .execute(self.db)
+                        .await
                     {
                         // The first error is answered.
                         restore?;
@@ -1836,7 +1876,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // A BEEF at rest is never made whole to be posted (NL-7). The
                 // subject the network already holds needs no broadcast; one it
                 // does not know, or gives no answer for, is queued for the
-                // monitor's send, its outputs not offered meanwhile.
+                // monitor's send, the outputs the monitor frees held meanwhile.
                 BeefBlob::AtRest { .. } => {
                     if self.network_knows_txid(txid).await == NetworkWord::Knows {
                         Ok(crate::services::BroadcastResult {
@@ -3188,7 +3228,6 @@ mod tests {
                                 self.vout,
                                 ONE_SATS,
                                 25i64,
-                                1i64,
                                 "prefix",
                                 "suffix",
                                 "02cc",
@@ -3564,7 +3603,6 @@ mod tests {
                     vout,
                     ONE_SATS,
                     1i64,
-                    1i64,
                     Option::<&str>::None,
                     "t",
                     "t"
@@ -3588,8 +3626,8 @@ mod tests {
         let orphan = conn.execute(
             INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
             rusqlite::params![
-                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, 1i64, "p", "s",
-                "02cc", "t", "t"
+                ONE_USER, 999i64, ONE_BASKET, ONE_TXID, 0i64, ONE_SATS, 25i64, "p", "s", "02cc",
+                "t", "t"
             ],
         );
         assert!(orphan.is_err());
@@ -3819,7 +3857,6 @@ mod tests {
                 0,
                 1000,
                 25,
-                1,
                 "p",
                 "s",
                 "02cc",
@@ -4363,5 +4400,109 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read("p").0, "proven");
+    }
+
+    // =========================================================================
+    // An output is held only where the monitor's re-marks free it
+    // =========================================================================
+
+    /// The monitor's statements that offer a transaction's outputs again (at
+    /// the send's take, at the stored proof, ...), as `src/monitor.rs` writes
+    /// them.
+    fn monitor_remarks() -> Vec<String> {
+        include_str!("../monitor.rs")
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                l.starts_with(
+                    "\"UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0",
+                )
+            })
+            .map(|l| l[1..l.rfind('"').unwrap()].to_string())
+            .collect()
+    }
+
+    /// One row of each class (change, custom instructions) of one
+    /// transaction, at `spendable`: the vouts 0 to 3.
+    fn held_classes_db(spendable: i64) -> rusqlite::Connection {
+        let conn = one_db();
+        conn.execute(
+            "INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid) \
+             VALUES (1, 1, 'unproven', 'held', 0, 'held', 'aa')",
+            [],
+        )
+        .unwrap();
+        for (vout, change, instructions) in [
+            (0, 1, None),
+            (1, 1, Some("i")),
+            (2, 0, Some("i")),
+            (3, 0, None),
+        ] {
+            conn.execute(
+                "INSERT INTO outputs (user_id, transaction_id, basket_id, txid, vout, satoshis, spendable, change, \
+                 custom_instructions, provided_by, purpose, type) \
+                 VALUES (1, 1, 10, 'aa', ?, 1, ?, ?, ?, 'storage', 'receive', 'custom')",
+                rusqlite::params![vout, spendable, change, instructions],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn vouts_at(conn: &rusqlite::Connection, spendable: i64) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare("SELECT vout FROM outputs WHERE spendable = ? ORDER BY vout")
+            .unwrap();
+        stmt.query_map([spendable], |r| r.get(0))
+            .unwrap()
+            .map(|v| v.unwrap())
+            .collect()
+    }
+
+    /// The holds of a call and of a merge hold exactly the rows each of the
+    /// monitor's re-marks frees: a wallet payment's, a basket insertion's
+    /// that carries its instructions.
+    #[test]
+    fn an_output_is_held_only_where_the_monitor_frees_it() {
+        let remarks = monitor_remarks();
+        assert_eq!(remarks.len(), 4, "the monitor's re-marks: {remarks:?}");
+        let now = "2026-12-08T00:00:00Z";
+        for remark in &remarks {
+            let freed = held_classes_db(0);
+            freed.execute(remark, rusqlite::params![now, "aa"]).unwrap();
+            let freed = vouts_at(&freed, 1);
+
+            let call = held_classes_db(1);
+            call.execute(HOLD_CALL_OUTPUTS_SQL, rusqlite::params![now, 1, 1])
+                .unwrap();
+            assert_eq!(vouts_at(&call, 0), freed, "{remark}");
+
+            let merge = held_classes_db(1);
+            let ids: Vec<i64> = {
+                let mut stmt = merge.prepare("SELECT output_id FROM outputs").unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|v| v.unwrap())
+                    .collect()
+            };
+            for id in ids {
+                merge
+                    .execute(HOLD_NEW_OUTPUT_SQL, rusqlite::params![now, id])
+                    .unwrap();
+            }
+            assert_eq!(vouts_at(&merge, 0), freed, "{remark}");
+        }
+        assert_eq!(
+            vouts_at(
+                &{
+                    let c = held_classes_db(0);
+                    c.execute(&remarks[0], rusqlite::params![now, "aa"])
+                        .unwrap();
+                    c
+                },
+                1
+            ),
+            vec![0, 1, 2]
+        );
     }
 }
