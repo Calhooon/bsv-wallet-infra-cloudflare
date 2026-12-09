@@ -60,6 +60,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   secret or a header, nor the word after it; at most 160 characters. The
   refusal record and the text of `internalizeAction`'s refusal carry these
   words alone, and `error.data` carries the refusal's member alone.
+- **`findProvenTxReqs` returns a request's history without its `notes` and
+  without its `refusal` record**, to every caller that holds the
+  transaction; its other keys, such as `broadcastTaken`, stay. A history
+  that is not JSON is returned `{}`. A reader on the reference's toolbox
+  takes a history without `notes`.
 - **An `internalizeAction` refused because its transaction was refused
   carries one member** beside its text, on the first presentation ("rejected
   by network", or a refusal held on the request) and on a later one whose
@@ -101,13 +106,16 @@ are named by their program and their date, and the manifest then read 0.1.0.
   take, refusal, double spend and no verdict, a delayed call, and a call
   with a `sendWith` companion (`p1` to `p3`); the failed-actions label
   (`l1`); each reason of an unavailable named input (`u1` to `u6`); the
-  refusal record on each path and the words it keeps (`r1` to `r5`); one
+  refusal record on each path and the words it keeps (`r1` to `r5`); what
+  `findProvenTxReqs` returns of a history, to the maker and to a second
+  holder (`r6`); one
   member on both presentations (`v1` to `v3`); a held output written held
   and kept freeable (`h1` to `h3`); a payment presented again with no
   broadcast request (`x1` to `x4`); the ARC host asked and what is read
   from a page (`a1`). `tests/worker_tracker_rule.mjs` reads the record of
   the monitor's double-spend mark (`mk12`) and of its unfail pass's mark
-  (`st17`). Native tests read the reasons and members, the refusal record's
+  (`st17`), and the notes of a request's history from the stored row (`d`,
+  `e`, `m`). Native tests read the reasons and members, the refusal record's
   statement, the words kept of a broadcaster's answer, what is read from an
   ARC answer, and the merge's INSERTs against the monitor's statement.
 

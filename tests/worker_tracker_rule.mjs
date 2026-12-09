@@ -99,14 +99,14 @@ try {
     const r0 = await row(invalid); assert.match(r0.history, /localScriptVerdict/); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.equal(posts, before)
     assert.equal((await db.prepare('SELECT spendable FROM outputs WHERE transaction_id = (SELECT transaction_id FROM transactions WHERE reference = ?)').bind('parent-3').first()).spendable, 1)
   })
-  await check('d findProvenTxReqs returns history by txid', async () => {
-    const r = await rpc('findProvenTxReqs', [{}, { txids: [server.txid] }]); assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.length, 1); assert.equal(r.result[0].txid, server.txid); assert.match(r.result[0].history, /policy refusal/)
+  await check('d findProvenTxReqs returns the request by txid; its history records the policy refusal', async () => {
+    const r = await rpc('findProvenTxReqs', [{}, { txids: [server.txid] }]); assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.length, 1); assert.equal(r.result[0].txid, server.txid); assert.match((await row(server)).history, /policy refusal/)
   })
-  await check('e client post notes append and reader returns same history', async () => {
+  await check('e client post notes append to the request\'s history', async () => {
     const notes = [{ when: new Date().toISOString(), what: 'immediateBroadcastHint', outcome: 'invalidTx', words: ['fixture client 465 refusal'] }]
     const r = await rpc('updateTransactionStatusAfterBroadcast', [remote.txid, false, { notes }]); assert.ok('result' in r, JSON.stringify(r))
-    const found = await rpc('findProvenTxReqs', { txids: [remote.txid] }); assert.ok(found.result, JSON.stringify(found)); assert.match(found.result[0].history, /fixture client 465 refusal/); await locked(remote)
-    assert.ok(JSON.parse(found.result[0].history).notes.length >= 3)
+    const history = (await row(remote)).history; assert.match(history, /fixture client 465 refusal/); await locked(remote)
+    assert.ok(JSON.parse(history).notes.length >= 3)
   })
   await check('f another identity cannot read or write request history', async () => {
     const stranger = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()))
@@ -166,7 +166,7 @@ try {
     const exact = await rpc('findProvenTxReqs', { txids: [server.txid], since: '2030-01-01T00:00:00Z' }); assert.deepEqual(exact.result, [])
     await exec("UPDATE proven_tx_reqs SET updated_at = '2000-01-01T00:00:00Z', status = 'completed' WHERE txid = ?", server.txid)
     await rpc('updateTransactionStatusAfterBroadcast', [server.txid, true, { notes: [{ what: 'sync-history' }] }])
-    const updated = await rpc('findProvenTxReqs', { txids: [server.txid], since: '2020-01-01T00:00:00Z' }); assert.equal(updated.result.length, 1); assert.match(updated.result[0].history, /sync-history/)
+    const updated = await rpc('findProvenTxReqs', { txids: [server.txid], since: '2020-01-01T00:00:00Z' }); assert.equal(updated.result.length, 1); assert.match((await row(server)).history, /sync-history/)
   })
   await check('n reader returns inline raw bytes and R2 input BEEF', async () => {
     const pending = await seed(9, false, 'sending')

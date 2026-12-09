@@ -356,6 +356,24 @@ try {
       }
     } finally { arcade = 'accept' }
   })
+  await check('r6 findProvenTxReqs returns a request\'s history without its notes and without its refusal record, to each user who holds the transaction; the take\'s record stays', async () => {
+    const s = await w.seed(6407, false, 'nosend')
+    const r = await w.rpc('abortAction', [{}, { reference: s.reference }]); assert.ok(r.result, JSON.stringify(r))
+    const taken = { when: '2026-01-01T00:00:00.000Z', by: 'fixture' }
+    await w.exec("UPDATE proven_tx_reqs SET history = json_set(history, '$.notes', json(?), '$.broadcastTaken', json(?)) WHERE txid = ?", JSON.stringify([{ when: '2026-01-01T00:00:00.000Z', what: 'fixtureNote', words: ['a broadcaster text'] }]), JSON.stringify(taken), s.txid)
+    const stored = JSON.parse((await w.row(s)).history)
+    assert.ok(stored.notes && stored.refusal, 'the fixture holds a note and a refusal record')
+    const userOfB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid) VALUES (?, 'holder-6407', 'completed', 0, 'fixture', ?)", userOfB, s.txid)
+    for (const [who, call] of [['the second holder', rpcB], ['the maker', w.rpc]]) {
+      const found = await call('findProvenTxReqs', [{}, { txids: [s.txid] }])
+      assert.ok(found.result, JSON.stringify(found)); assert.equal(found.result.length, 1, who)
+      const history = JSON.parse(found.result[0].history)
+      assert.equal(history.notes, undefined, `${who}: ${found.result[0].history}`)
+      assert.equal(history.refusal, undefined, `${who}: ${found.result[0].history}`)
+      assert.deepEqual(history.broadcastTaken, taken, who)
+    }
+  })
   // A refused transaction answers one member, on its first and on its second presentation.
   const refusedWith = (r, t, refusal) => {
     assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r))
