@@ -30,6 +30,13 @@ pub const BEEF_TOO_LARGE: &str = "the BEEF is too large to process";
 /// What a caller is told when its transaction is refused by measure.
 pub const TX_TOO_LARGE: &str = "the transaction is too large to process";
 
+/// What a caller is told when the measure cannot read its BEEF to the end:
+/// the inline door's refusal of a BEEF it cannot parse.
+pub const BEEF_UNREADABLE: &str = "Failed to parse AtomicBEEF: the BEEF cannot be read to its end";
+
+/// What a caller is told when the measure cannot read its transaction to the end.
+pub const TX_UNREADABLE: &str = "Failed to parse the transaction: it cannot be read to its end";
+
 const ATOMIC_BEEF: u32 = 0x0101_0101;
 const BEEF_V1: u32 = 0xEFBE_0001;
 const BEEF_V2: u32 = 0xEFBE_0002;
@@ -193,7 +200,9 @@ impl Cursor<'_> {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// A varint as bsv-rs reads one: canonical, and within a `usize`.
+    /// A varint as bsv-rs's decoder reads one: canonical, at its full 64
+    /// bits on every target. A value is narrowed only where it is a length
+    /// into the bytes ([`Cursor::take`]).
     fn varint(&mut self) -> Option<u64> {
         let (value, width) = match self.u8()? {
             n @ 0..=0xFC => (u64::from(n), 1),
@@ -215,7 +224,7 @@ impl Cursor<'_> {
             0x1_0000..=0xFFFF_FFFF => 5,
             _ => 9,
         };
-        if width != canonical || usize::try_from(value).is_err() {
+        if width != canonical {
             return None;
         }
         Some(value)
@@ -354,24 +363,33 @@ fn refused(message: &str) -> Error {
     Error::ValidationError(message.to_string())
 }
 
-/// Admit a caller's BEEF to the parse, or refuse it as too large. A BEEF the
-/// walk cannot read is left to the parser's own refusal unless what was read
-/// of it is already over the budget.
+/// Admit a caller's BEEF to the parse, or refuse it: as too large when what
+/// was read is over the budget, else, when the walk could not read it to the
+/// end, as a BEEF that cannot be parsed. Only bytes the walk read whole, and
+/// so counted whole, reach the parser.
 pub fn admit_beef(bytes: &[u8]) -> Result<BeefCounts, Error> {
     let m = measure(bytes);
     if estimate(&m.counts) > PARSE_BUDGET {
         return Err(refused(BEEF_TOO_LARGE));
     }
+    if !m.readable {
+        return Err(refused(BEEF_UNREADABLE));
+    }
     Ok(m.counts)
 }
 
 /// Admit a caller's raw transaction, merged into `stored` (the counts of the
-/// BEEF it joins, when there is one), or refuse it as too large.
+/// BEEF it joins, when there is one), or refuse it: as too large when the
+/// pair is over the budget, else, when the walk could not read the
+/// transaction to the end, as a transaction that cannot be parsed.
 pub fn admit_tx(raw: &[u8], stored: Option<&BeefCounts>) -> Result<(), Error> {
-    let (tx, _) = measure_tx(raw);
+    let (tx, readable) = measure_tx(raw);
     let merged = stored.copied().unwrap_or_default().with_tx(tx);
     if estimate(&merged) > PARSE_BUDGET {
         return Err(refused(TX_TOO_LARGE));
+    }
+    if !readable {
+        return Err(refused(TX_UNREADABLE));
     }
     Ok(())
 }
@@ -634,9 +652,20 @@ mod tests {
             Err(Error::ValidationError(m)) => assert_eq!(m, BEEF_TOO_LARGE),
             other => panic!("{other:?}"),
         }
-        // A measure that cannot read stays with the parser, unless what it read is over.
-        assert!(admit_beef(&[0xEF, 0xBE]).is_ok());
-        assert!(admit_beef(&many[..many.len() - 1]).is_err());
+        // A measure that cannot read to the end refuses: as unparsable, or
+        // as too large where what it read is over.
+        match admit_beef(&[0xEF, 0xBE]) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, BEEF_UNREADABLE),
+            other => panic!("{other:?}"),
+        }
+        match admit_beef(&many[..many.len() - 1]) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, BEEF_TOO_LARGE),
+            other => panic!("{other:?}"),
+        }
+        match admit_tx(&tx(1, 2, 25, 0)[..40], None) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, TX_UNREADABLE),
+            other => panic!("{other:?}"),
+        }
         // processAction's pair: a transaction of 200,000 outputs.
         let wide = tx(1, 200_000, 0, 0);
         match admit_tx(&wide, None) {

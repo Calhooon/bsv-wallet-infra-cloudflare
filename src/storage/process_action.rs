@@ -120,12 +120,16 @@ fn varint_error(pos: usize) -> impl Fn(bsv_sdk::Error) -> Error {
 }
 
 /// Measure a signed transaction with the stored BEEF it is merged into (when
-/// one is stored; of one the measure cannot read, what it read): refused as
-/// too large when the pair's parse would pass the budget
-/// (`crate::door::beef_measure`).
+/// one is stored): refused as too large when the pair's parse would pass the
+/// budget, or when the measure cannot read the stored BEEF to its end (the
+/// pair is then not measured whole), and refused as unparsable when it
+/// cannot read the transaction to its end (`crate::door::beef_measure`).
 pub fn admit_signed_tx(raw_tx: &[u8], input_beef: Option<&[u8]>) -> Result<()> {
-    use crate::door::beef_measure::{admit_tx, measure};
-    let stored = input_beef.map(|b| measure(b).counts);
+    use crate::door::beef_measure::{admit_tx, measure, TX_TOO_LARGE};
+    let stored = match input_beef.map(measure) {
+        Some(m) if !m.readable => return Err(Error::ValidationError(TX_TOO_LARGE.to_string())),
+        m => m.map(|m| m.counts),
+    };
     admit_tx(raw_tx, stored.as_ref())
 }
 

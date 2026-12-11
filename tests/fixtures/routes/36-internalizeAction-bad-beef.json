@@ -29,7 +29,7 @@
       "error": {
         "code": -32602,
         "isError": true,
-        "message": "Failed to parse AtomicBEEF: BEEF error: invalid BEEF at byte 0: Truncated { needed: 4 }",
+        "message": "Failed to parse AtomicBEEF: the BEEF cannot be read to its end",
         "name": "WERR_INVALID_PARAMETER"
       },
       "id": 18,

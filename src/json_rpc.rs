@@ -72,6 +72,13 @@ pub fn wallet_error_name(code: i32) -> Option<&'static str> {
     }
 }
 
+/// The success envelope as a JSON value, `result` moved into it (not
+/// copied): the value `serde_json::to_value` makes of
+/// [`JsonRpcResponse::success`].
+pub fn success_value(id: Value, result: Value) -> Value {
+    serde_json::json!({"jsonrpc": "2.0", "result": result, "id": id})
+}
+
 impl JsonRpcResponse {
     pub fn success(id: Value, result: Value) -> Self {
         Self {

@@ -20,7 +20,11 @@
 //! 3. the refusal's wire shape, the same as a BEEF the parser refuses;
 //! 4. with `BEEF_MEASURE_ROWS` naming a JSONL file of stored requests
 //!    (`txid`, `raw_tx`, `input_beef` in hex), every row admitted as each
-//!    caller builds it, and the estimate over the measured parse.
+//!    caller builds it, and the estimate over the measured parse;
+//! 5. every varint read at the decoder's 64 bits, and every BEEF the library
+//!    reads (generated and mutated) read whole by the measure, its estimate
+//!    over the parse;
+//! 6. `createAction`'s sign-later answer under the ceiling.
 //!
 //! The tests share the allocator's counters, so each holds one lock.
 
@@ -30,18 +34,21 @@ use std::sync::Mutex;
 
 use bsv_sdk::transaction::{Beef, Transaction};
 use rust_wallet_infra::beef_at_rest::{parse_internalize_params, InternalizeParams};
+use rust_wallet_infra::dispatch::{create_action_answer, MAX_FILLED_RESPONSE_BYTES};
 use rust_wallet_infra::door::beef_measure::{
-    admit_beef, estimate, estimate_tx, measure, measure_tx, BEEF_TOO_LARGE, PARSE_BUDGET,
-    TX_TOO_LARGE,
+    admit_beef, estimate, estimate_tx, measure, measure_tx, BEEF_TOO_LARGE, BEEF_UNREADABLE,
+    PARSE_BUDGET, TX_TOO_LARGE,
 };
-use rust_wallet_infra::door::bounds::MAX_JSON_BODY_BYTES;
+use rust_wallet_infra::door::bounds::{bound_response, MAX_JSON_BODY_BYTES, MAX_RESPONSE_BYTES};
 use rust_wallet_infra::door::errors::{public_parts, rpc_error};
 use rust_wallet_infra::door::payment::DEFAULT_MAX_PAYMENT_BYTES;
 use rust_wallet_infra::json_rpc::JsonRpcRequest;
 use rust_wallet_infra::services::arcade::beef_to_ef_batch;
 use rust_wallet_infra::storage::internalize_action::parse_inline_beef;
 use rust_wallet_infra::storage::process_action::admit_signed_tx;
-use rust_wallet_infra::types::StorageProcessActionArgs;
+use rust_wallet_infra::types::{
+    StorageCreateActionResult, StorageCreateTransactionInput, StorageProcessActionArgs,
+};
 use serde_json::json;
 
 #[path = "support/beef_shapes.rs"]
@@ -613,13 +620,17 @@ fn the_refusal_is_the_storages_refusal_of_a_beef() {
         .unwrap()
         .starts_with("Failed to parse AtomicBEEF"));
 
-    // A BEEF the measure cannot read meets the parser's refusal, as before.
+    // A BEEF the measure cannot read to its end is refused as unparsable,
+    // in the parser's refusal's shape, without reaching the parser.
     let small = atomic_of(&family(1, 20_000).1);
     let cut = &small[..small.len() - 3];
     assert!(!measure(cut).readable);
-    let e = parse_inline_beef(cut).unwrap_err().to_string();
-    assert!(e.contains("Failed to parse AtomicBEEF"), "{e}");
-    // ... unless what it read is already over the budget.
+    let unreadable = rpc_error(json!(7), &parse_inline_beef(cut).unwrap_err());
+    assert_eq!(unreadable["error"]["message"], BEEF_UNREADABLE);
+    assert!(BEEF_UNREADABLE.starts_with("Failed to parse AtomicBEEF"));
+    assert_eq!(unreadable["error"]["code"], refused["error"]["code"]);
+    assert_eq!(keys(&unreadable["error"]), keys(&refused["error"]));
+    // ... as too large where what it read is already over the budget.
     let cut = &over[..over.len() - 3];
     assert!(!measure(cut).readable);
     assert!(parse_inline_beef(cut)
@@ -699,5 +710,269 @@ fn stored_requests_pass_the_measure() {
         "{rows} rows, {with_beef} with a BEEF: all admitted; the largest estimate {:.2} MiB ({worst_txid}), {:.1}% of the budget; the estimate at least {least:.2}x the parse",
         mib(worst),
         100.0 * worst as f64 / PARSE_BUDGET as f64
+    );
+}
+
+/// A BEEF whose BUMP is 33 levels tall, its txid at level 0's offset
+/// `2^32 + 2 * at` (a varint of 64 bits), `more` duplicate leaves at level 0
+/// below it, the block height `height`, and the one transaction it proves.
+fn wide_beef(at: u64, more: u64, height: u64) -> Vec<u8> {
+    let t = root(&[25], 7);
+    let offset = (1u64 << 32) + 2 * at;
+    let mut level0 = vec![(offset, 2u8, id(&t)), (offset + 1, 1u8, [0u8; 32])];
+    level0.extend((0..more).map(|k| (k, 1u8, [0u8; 32])));
+    let mut levels = vec![level0];
+    for l in 1..33u32 {
+        levels.push(vec![((offset >> l) ^ 1, 1u8, [0u8; 32])]);
+    }
+    beef(V2, &[bump(height, &levels)], &[Entry::Proven(0, t)])
+}
+
+/// The measure reads every varint at the decoder's width (64 bits, on every
+/// target): a BUMP offset past 32 bits is read and the estimate is at or
+/// over the parse's heap; a block height past 32 bits, which the decoder
+/// reads before the library refuses it, is read to the end too.
+#[test]
+fn the_measure_reads_varints_at_the_decoders_width() {
+    let _one = lock();
+    for (at, more) in [(0, 0), (0, 65_535), (77_777, 20_000)] {
+        let bytes = wide_beef(at, more, 900_000);
+        let (parsed, _) = parse_peak(&bytes);
+        assert!(parsed, "the library reads a BUMP of {more} leaves");
+        bounded("a BUMP with 64-bit varints", &bytes);
+    }
+    for height in [(1u64 << 32) + 5, u64::MAX] {
+        assert!(measure(&wide_beef(0, 3, height)).readable);
+    }
+}
+
+/// Mutate `bytes` at random: a byte changed, bytes cut, inserted or doubled,
+/// a varint written at 64 bits.
+fn mutate(rng: &mut Rng, bytes: &[u8]) -> Vec<u8> {
+    let mut o = bytes.to_vec();
+    let at = rng.below(o.len() as u64) as usize;
+    match rng.below(6) {
+        0 => o[at] = rng.next() as u8,
+        1 => o.truncate(at),
+        2 => {
+            let n = 1 + rng.below(40) as usize;
+            o.splice(at..at, (0..n).map(|_| rng.next() as u8));
+        }
+        3 => {
+            let end = (at + 1 + rng.below(200) as usize).min(o.len());
+            let piece = o[at..end].to_vec();
+            o.splice(end..end, piece);
+        }
+        4 => o[at] ^= 1 << rng.below(8),
+        _ => {
+            let mut wide = vec![0xFF];
+            wide.extend_from_slice(&(rng.next() | (1 << 32)).to_le_bytes());
+            o.splice(at..(at + 1).min(o.len()), wide);
+        }
+    }
+    o
+}
+
+/// Wherever the library's `Beef::from_binary` reads the bytes, the measure
+/// reads them to the end and its estimate is at or over the parse's heap:
+/// on generated BEEFs, on BEEFs with 64-bit varints, and on mutations of each.
+#[test]
+fn the_measure_reads_whatever_the_library_reads() {
+    let _one = lock();
+    let mut rng = Rng(0x0064_b175);
+    let (mut tried, mut read, mut worst) = (0u64, 0u64, f64::MAX);
+    for k in 0..400u64 {
+        let seed = match k % 4 {
+            0 => {
+                let height = match rng.below(3) {
+                    0 => rng.next(),
+                    1 => rng.below(1 << 40),
+                    _ => rng.below(900_000),
+                };
+                wide_beef(rng.below(1 << 20), rng.below(300), height)
+            }
+            _ => random_beef(&mut rng, if k % 7 == 0 { 400 } else { 40 }),
+        };
+        let mut cases = vec![seed.clone()];
+        for _ in 0..8 {
+            let once = mutate(&mut rng, &seed);
+            cases.push(mutate(&mut rng, &once));
+            cases.push(once);
+        }
+        for bytes in cases {
+            tried += 1;
+            let (parsed, peak) = parse_peak(&bytes);
+            if !parsed {
+                continue;
+            }
+            read += 1;
+            let m = measure(&bytes);
+            assert!(
+                m.readable,
+                "case {tried}: the library reads {} bytes the measure does not ({})",
+                bytes.len(),
+                hex::encode(&bytes[..bytes.len().min(96)])
+            );
+            let est = estimate(&m.counts);
+            assert!(
+                est >= peak as u64,
+                "case {tried} ({} bytes): the estimate {est} is under the parse's {peak}",
+                bytes.len()
+            );
+            assert!(admit_beef(&bytes).is_ok() || est > PARSE_BUDGET);
+            worst = worst.min(est as f64 / peak as f64);
+        }
+    }
+    println!("{tried} BEEFs, {read} read by the library, each read whole by the measure; the estimate at least {worst:.2}x the parse");
+    assert!(
+        read > 1_000,
+        "the property was tried on {read} BEEFs the library reads"
+    );
+}
+
+/// A transaction of one output whose script is `n` zero bytes (each written
+/// `0,` in JSON: the most JSON values per byte of response), its lock time `k`.
+fn zeros_tx(n: usize, k: u32) -> Vec<u8> {
+    let mut o = tx(
+        &[In {
+            txid: [0xAB; 32],
+            vout: 0,
+            script: 0,
+        }],
+        &[n],
+        k,
+    );
+    let end = o.len() - 4;
+    o[end - n..end].fill(0);
+    o
+}
+
+/// createAction's result: `inputs` inputs, the k-th spending `sources[k %
+/// sources.len()]`, the input BEEF holding each source once.
+fn create_result(sources: &[Vec<u8>], inputs: usize) -> StorageCreateActionResult {
+    let entries: Vec<Entry> = sources.iter().map(|t| Entry::Raw(t.clone())).collect();
+    StorageCreateActionResult {
+        input_beef: Some(beef(V2, &[], &entries)),
+        inputs: (0..inputs)
+            .map(|k| StorageCreateTransactionInput {
+                vin: k as u32,
+                source_txid: hex::encode(
+                    id(&sources[k % sources.len()])
+                        .iter()
+                        .rev()
+                        .copied()
+                        .collect::<Vec<u8>>(),
+                ),
+                source_vout: 0,
+                source_satoshis: 1,
+                source_locking_script: "00".into(),
+                unlocking_script_length: 107,
+                input_type: "P2PKH".into(),
+                ..Default::default()
+            })
+            .collect(),
+        derivation_prefix: "cHJlZml4".into(),
+        reference: "cmVmZXJlbmNl".into(),
+        ..Default::default()
+    }
+}
+
+/// The peak of createAction's answer path on `result`, its source
+/// transactions asked for: the answer built and filled
+/// (`dispatch::create_action_answer`), the response bound read, and the
+/// response written as the BRC-31 layer writes and signs it (the body, the
+/// body's copy in the signed payload, the payload: three copies of the
+/// text). Whether it was filled, the response's length, and the peak.
+fn answer_peak(result: StorageCreateActionResult) -> (bool, usize, usize) {
+    let ((filled, len), peak) = peak_of(move || {
+        let response = create_action_answer(result, true, json!(7)).expect("the answer");
+        let (status, response) = bound_response(response, &json!(7));
+        assert_eq!(status, 200);
+        let body = serde_json::to_vec(&response).unwrap();
+        let in_payload = body.clone();
+        let mut payload = Vec::with_capacity(body.len() + 64);
+        payload.extend_from_slice(&in_payload);
+        let filled = response["result"]["inputs"]
+            .as_array()
+            .is_some_and(|i| i.iter().all(|i| i["sourceTransaction"].is_array()));
+        drop((response, in_payload, payload));
+        (filled, body.len())
+    });
+    (filled, len, peak)
+}
+
+/// The sign-later answer stays under the request ceiling: many inputs
+/// sharing one large source transaction, filled and past the fill's bound,
+/// and the largest filled response the bound admits, each byte of it a zero.
+#[test]
+fn the_sign_later_answer_stays_under_the_ceiling() {
+    let _one = lock();
+    let mut worst = 0usize;
+    let mut check = |name: &str, result: StorageCreateActionResult, want_filled: bool| {
+        let (filled, len, peak) = answer_peak(result);
+        println!(
+            "createAction, {name}: filled {filled}, response {len} bytes ({:.2} MiB), peak {:.1} MiB",
+            mib(len as u64),
+            mib(peak as u64)
+        );
+        assert_eq!(filled, want_filled, "{name}");
+        assert!(len as u64 <= MAX_RESPONSE_BYTES, "{name}");
+        if filled {
+            assert!(len as u64 <= MAX_FILLED_RESPONSE_BYTES, "{name}");
+        }
+        assert!(
+            peak <= REQUEST_CEILING,
+            "{name}: the answer held {:.1} MiB",
+            mib(peak as u64)
+        );
+        worst = worst.max(peak);
+    };
+    let big = zeros_tx(500_000, 0);
+    check(
+        "20 inputs sharing one 500,000-byte transaction",
+        create_result(std::slice::from_ref(&big), 20),
+        false,
+    );
+    check(
+        "3 inputs sharing one 150,000-byte transaction",
+        create_result(&[zeros_tx(150_000, 0)], 3),
+        true,
+    );
+    // The largest filled response the fill's bound admits: one input, its
+    // transaction as large as fits (each byte written twice, in the input
+    // BEEF and in the input), and as many one-input transactions as fit.
+    let fits = |n: usize| {
+        let (filled, _, _) = answer_peak(create_result(&[zeros_tx(n, 0)], 1));
+        filled
+    };
+    let (mut lo, mut hi) = (1_000usize, 1_000_000usize);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    check(
+        "the largest filled, one input",
+        create_result(&[zeros_tx(lo, 0)], 1),
+        true,
+    );
+    check(
+        "one byte past the fill's bound, one input",
+        create_result(&[zeros_tx(lo + 1, 0)], 1),
+        false,
+    );
+    let many: Vec<Vec<u8>> = (0..1_500).map(|k| zeros_tx(150, k)).collect();
+    check(
+        "1,500 inputs of their own",
+        create_result(&many, 1_500),
+        true,
+    );
+    println!(
+        "createAction, sign-later: the largest answer held {:.1} MiB, the ceiling {:.0} MiB",
+        mib(worst as u64),
+        mib(REQUEST_CEILING as u64)
     );
 }

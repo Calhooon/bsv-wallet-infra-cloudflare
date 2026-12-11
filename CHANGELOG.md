@@ -37,14 +37,22 @@ are named by their program and their date, and the manifest then read 0.1.0.
   length (at rest: "TxidNotInBump"); an entry of 64 bytes carried by a BUMP
   of its own is taken as unproven, as before. The words after "Failed to
   parse AtomicBEEF: " and the names in an at-rest refusal's message are the
-  library's 0.9 words (a BEEF cut short: "BEEF error: invalid BEEF at byte
-  0: Truncated { needed: 4 }"); the code is `-32602` as before.
+  library's 0.9 words; the code is `-32602` as before.
 - **The estimate's BUMP leaf constants are measured against bsv-rs 0.9.8's
   reader** (`door::beef_measure`): the least that hold the estimate a fifth
   over every measured parse of 0.9.8, rounded up (70, 40, 210 and 320 heap
   bytes, from 85, 40, 510 and 355). A BEEF made mostly of BUMP leaves is
   admitted at a larger size than before; the budget (24 MiB), the payment
   figure and the refusals' wire shapes are unchanged.
+- **The measure reads what the library's decoder reads.** Every varint is
+  read at the decoder's full 64 bits, on every target alike.
+- **The measure admits only what it read to the end.** An inline AtomicBEEF
+  it cannot read whole is refused `-32602`, "Failed to parse AtomicBEEF: the
+  BEEF cannot be read to its end" (a BEEF cut short among them), without
+  reaching the parser; `processAction`'s signed transaction, "Failed to parse
+  the transaction: it cannot be read to its end"; a signed transaction whose
+  stored input BEEF it cannot read whole, "the transaction is too large to
+  process".
 - **The authentication door is bsv-middleware-cloudflare 0.8.1's.** A
   sign-in session held across the move is read as before (the stored
   session's form and key are the same in both). An identity key that is not
@@ -68,7 +76,10 @@ are named by their program and their date, and the manifest then read 0.1.0.
   measured parse on every family. On the compiled Worker,
   `tests/worker_beef_at_rest.mjs` holds both answers for a subject of 64
   bytes at rest and inline, and the route fixture of a BEEF cut short
-  carries the library's 0.9 words.
+  carries the measure's words. `tests/beef_measure.rs` holds the measure to
+  64-bit varints and, over generated and mutated BEEFs, to reading whole
+  every BEEF the library reads; `tests/worker_door_policies.mjs` sends a BUMP
+  with a 64-bit leaf offset to the compiled Worker.
 - **The reference's storage client can use this server (#23).** The
   settings are answered by a mapping, with no write: `makeAvailable`, the new
   `getSettings` and `migrate` answer a stored `mainnet` as `main` and a
@@ -111,9 +122,13 @@ are named by their program and their date, and the manifest then read 0.1.0.
   `isSignAction` and `includeAllSourceTransactions` as `true` is answered
   with every input's `sourceTransaction`, the raw transaction it spends, as
   an array of bytes like `inputBeef`, as the reference's storage answers it
-  and as the reference's signer needs it. When the filled answer would pass
-  the response bound of 8 MiB, every one is `null`, as before, and the call
-  still succeeds. Any other `createAction` is answered as before.
+  and as the reference's signer needs it. When the filled response would
+  pass 2 MiB, the fill's own bound within the response bound of 8 MiB,
+  every one is `null`, as before, and the call still succeeds. The filled
+  length is decided by arithmetic before anything is filled, and the answer
+  is filled in place: the whole answer path stays under the request ceiling
+  of `tests/beef_measure.rs` (96 MiB). Any other `createAction` is answered
+  as before.
 - **`tests/worker_reference_client.mjs`**, the CI job `reference-client`:
   the reference's `StorageClient` (`@bsv/wallet-toolbox-client` 2.18.1)
   completes `makeAvailable`, `findOrInsertUser`, `internalizeAction`,
@@ -146,7 +161,8 @@ answered where they were -32601. A new action's `reference` is a base64 text.
 A caller of `createAction` that sends both `isSignAction` and
 `includeAllSourceTransactions` as `true` meets each input's
 `sourceTransaction` as an array of bytes where it met `null`, unless the
-answer would pass 8 MiB. A reader of `findOrInsertUser` meets `activeStorage` as
+filled response would pass 2 MiB. A caller that sends an inline AtomicBEEF cut
+short meets "Failed to parse AtomicBEEF: the BEEF cannot be read to its end". A reader of `findOrInsertUser` meets `activeStorage` as
 this store's key where it met an empty text. A reader of `relinquishOutput`
 or `relinquishCertificate` meets `1` or `0` where it met
 `{"relinquished": bool}`. A caller

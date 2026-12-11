@@ -343,6 +343,38 @@ print(json.dumps(statements))
     assert.deepEqual(Object.keys(malformed).sort(), Object.keys(refused).sort())
     assert.deepEqual(await counts(), before)
 
+    // The measure reads every varint at the decoder's 64 bits on this 32-bit
+    // target: an AtomicBEEF within the payment figure whose one BUMP is 33
+    // levels tall, its txid at a level-0 offset past 32 bits and 153,604
+    // leaves in all, is measured whole and refused by size; the Worker goes
+    // on answering.
+    const varint64 = n => n < 0xfd ? [n] : n <= 0xffff ? [0xfd, n & 0xff, n >> 8]
+      : n <= 0xffffffff ? [0xfe, ...le32(n)]
+      : [0xff, ...[...Array(8)].map((_, k) => Number((BigInt(n) >> BigInt(8 * k)) & 0xffn))]
+    const tall = [...le32(0x01010101), ...new Array(32).fill(0x11), ...le32(0xefbe0002), 1, ...varint64(1), 33]
+    const level = (lead, count) => {
+      tall.push(...varint64(lead.length + count))
+      for (const [offset, flag] of lead) {
+        tall.push(...varint64(offset), flag)
+        if (flag !== 1) tall.push(...new Array(32).fill(0x44))
+      }
+      for (let k = 0; k < count; k++) tall.push(...varint64(k), 1)
+    }
+    level([[2 ** 32, 2], [2 ** 32 + 1, 1]], 65535)
+    level([[0x80000001, 1]], 65536)
+    level([[0x40000001, 1]], 22499)
+    for (let l = 3; l < 32; l++) level([[(2 ** 32 / 2 ** l) ^ 1, 1]], 0)
+    level([[0, 0]], 0)
+    tall.push(0)
+    assert.equal(tall.length, 613077)
+    const tallRefused = await internalize(Buffer.from(tall).toString('hex'))
+    assert.deepEqual(tallRefused.error, refused.error, JSON.stringify(tallRefused).slice(0, 600))
+    assert.deepEqual(await counts(), before)
+    const next = await rpc('findOrInsertUser', [caller])
+    assert.equal(next.result.user.identityKey, caller, JSON.stringify(next).slice(0, 300))
+    assert.equal((await fetch(new URL('/healthz', base))).status, 200)
+    say(`measure: an AtomicBEEF of ${tall.length} bytes, one BUMP 33 levels tall with a 64-bit leaf offset, -32602 "${tallRefused.error.message}"; the next request answered`)
+
     // processAction: a signed transaction merged with its action's stored
     // input BEEF (the 10,000 entries above, as the action keeps one), the pair
     // over the measure's budget. A lone transaction within the payment figure

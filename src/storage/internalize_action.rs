@@ -616,8 +616,8 @@ impl OutputData {
 
 /// The inline door's parse of a caller's AtomicBEEF: measured before it is
 /// parsed (`crate::door::beef_measure`), so a BEEF whose parse would pass the
-/// budget is refused as too large; one the measure cannot read meets the
-/// parser's own refusal.
+/// budget is refused as too large, and one the measure cannot read to its end
+/// is refused as unparsable without reaching the parser.
 pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
     crate::door::beef_measure::admit_beef(tx)?;
     Beef::from_binary(tx)
