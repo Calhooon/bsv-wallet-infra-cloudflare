@@ -134,11 +134,22 @@ pub struct OutputItem {
     pub locking_script: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// An output's outpoint, answered as the reference's `OutpointString`,
+/// the text "txid.vout" (`@bsv/sdk` `WalletOutput.outpoint` at ts-stack
+/// 57c5f13); before 0.8.0 it was answered as an object `{txid, vout}`.
+#[derive(Debug)]
 pub struct OutpointItem {
     pub txid: String,
     pub vout: u32,
+}
+
+impl Serialize for OutpointItem {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}.{}", self.txid, self.vout))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1458,8 +1469,8 @@ mod tests {
         assert_eq!(val["totalOutputs"], 1);
         assert_eq!(val["outputs"][0]["satoshis"], 50000);
         assert_eq!(val["outputs"][0]["spendable"], true);
-        assert_eq!(val["outputs"][0]["outpoint"]["txid"], "abc123");
-        assert_eq!(val["outputs"][0]["outpoint"]["vout"], 0);
+        // The reference's `OutpointString`, "txid.vout" (`@bsv/sdk` `WalletOutput`).
+        assert_eq!(val["outputs"][0]["outpoint"], "abc123.0");
         // Optional fields should be absent (skip_serializing_if)
         assert!(val["outputs"][0].get("customInstructions").is_none());
         assert!(val["outputs"][0].get("tags").is_none());

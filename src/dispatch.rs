@@ -205,6 +205,39 @@ pub fn settings_answer(settings: &crate::entities::TableSettings) -> Result<Valu
     Ok(answer)
 }
 
+/// A user as `findOrInsertUser` answers it. The reference writes a new
+/// user's `activeStorage` as the store's own identity key
+/// (`storage/StorageReaderWriter.ts:198` at ts-stack 57c5f13), and its
+/// `WalletStorageManager` takes a store as active only when the two are
+/// equal (`WalletStorageManager.ts:303-311`). A user is inserted with this
+/// store's key since 0.8.0; one stored before with none (an empty text) is
+/// answered with it, the row not rewritten. A user that names a store is
+/// answered as stored.
+pub fn user_answer(
+    mut user: crate::entities::TableUser,
+    store_identity_key: &str,
+) -> Result<Value, Error> {
+    if user
+        .active_storage
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty()
+    {
+        user.active_storage = Some(store_identity_key.to_string());
+    }
+    Ok(serde_json::to_value(user)?)
+}
+
+/// `relinquishOutput`'s and `relinquishCertificate`'s answer: the number of
+/// rows relinquished, 1 or 0, as the reference's storage answers them
+/// (`StorageClientBase.ts:1584-1598` at ts-stack 57c5f13); the reference's
+/// wallet takes anything but 1 as a failure (`walletResultGuards.ts:14-18`,
+/// `Wallet.ts:938-939`), and this estate's toolbox reads the answer as an
+/// integer. Before 0.8.0 it was `{"relinquished": bool}`.
+pub fn relinquish_answer(relinquished: bool) -> Value {
+    Value::from(u8::from(relinquished))
+}
+
 /// `createAction`'s answer with each input's script type also under `type`,
 /// the reference's name for it (`StorageCreateTransactionSdkInput.type`; the
 /// reference's signer refuses a storage input whose `type` is not `P2PKH`,
@@ -277,8 +310,12 @@ async fn handle_find_or_insert_user<
     };
 
     let (user, inserted) = storage.find_or_insert_user(&identity_key).await?;
+    let user = match user.active_storage.as_deref() {
+        Some(stored) if !stored.is_empty() => serde_json::to_value(&user)?,
+        _ => user_answer(user, &storage.store_identity_key().await?)?,
+    };
     let result = serde_json::json!({
-        "user": serde_json::to_value(&user)?,
+        "user": user,
         "isNew": inserted,
     });
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
@@ -715,7 +752,7 @@ async fn handle_relinquish_certificate<
     let args_val = extract_args(&params, true);
     let args: RelinquishCertificateArgs = serde_json::from_value(args_val)?;
     let relinquished = storage.relinquish_certificate(user_id, args).await?;
-    let result = serde_json::json!({ "relinquished": relinquished });
+    let result = relinquish_answer(relinquished);
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
 }
 
@@ -739,7 +776,7 @@ async fn handle_relinquish_output<
     let args_val = extract_args(&params, true);
     let args: RelinquishOutputArgs = serde_json::from_value(args_val)?;
     let relinquished = storage.relinquish_output(user_id, args).await?;
-    let result = serde_json::json!({ "relinquished": relinquished });
+    let result = relinquish_answer(relinquished);
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
 }
 
@@ -863,6 +900,51 @@ mod settings_tests {
             with_input_type(json!({"inputs": []})),
             json!({"inputs": []})
         );
+    }
+
+    fn user(active_storage: Option<&str>) -> crate::entities::TableUser {
+        serde_json::from_value(json!({
+            "userId": 7, "identityKey": "03bb", "activeStorage": active_storage,
+            "createdAt": "2026-01-02T03:04:05Z", "updatedAt": "2026-01-02T03:04:06Z"
+        }))
+        .unwrap()
+    }
+
+    /// A user stored before 0.8.0 holds an empty `activeStorage`; the
+    /// reference's manager takes a store as active only when the user names
+    /// it, so the user is answered with the store's key (the row is not
+    /// rewritten). A user that names a store is answered as stored.
+    #[test]
+    fn a_user_with_no_active_store_is_answered_with_this_stores_key() {
+        for stored in [Some(""), None] {
+            let answer = user_answer(user(stored), "02aa").unwrap();
+            assert_eq!(answer["activeStorage"], "02aa");
+            assert_eq!(answer["userId"], 7);
+            assert_eq!(answer["identityKey"], "03bb");
+            assert_eq!(answer["createdAt"], "2026-01-02T03:04:05Z");
+        }
+        let answer = user_answer(user(Some("02cc")), "02aa").unwrap();
+        assert_eq!(answer["activeStorage"], "02cc");
+    }
+
+    /// This estate's toolbox reads the user into a `TableUser` of the same
+    /// derive as this crate's own (bsv-wallet-toolbox-rs
+    /// `src/storage/entities/mod.rs`): the answer must read there.
+    #[test]
+    fn the_user_answer_reads_as_this_estates_toolbox_reads_it() {
+        let answer = user_answer(user(Some("")), "02aa").unwrap();
+        let read: crate::entities::TableUser =
+            serde_json::from_value(answer).expect("the toolbox reads it");
+        assert_eq!(read.active_storage.as_deref(), Some("02aa"));
+    }
+
+    #[test]
+    fn relinquish_answers_the_count_as_the_reference_does() {
+        assert_eq!(relinquish_answer(true), json!(1));
+        assert_eq!(relinquish_answer(false), json!(0));
+        // This estate's toolbox reads the answer as an i64.
+        let read: i64 = serde_json::from_value(relinquish_answer(true)).unwrap();
+        assert_eq!(read, 1);
     }
 
     #[test]

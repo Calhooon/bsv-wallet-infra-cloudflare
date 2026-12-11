@@ -31,10 +31,7 @@
         "outputs": [
           {
             "lockingScript": "51",
-            "outpoint": {
-              "txid": "bba637f5b05332d7279c0cb69e9daec3c3a7954dbd3018696274a15331d27db4",
-              "vout": 0
-            },
+            "outpoint": "bba637f5b05332d7279c0cb69e9daec3c3a7954dbd3018696274a15331d27db4.0",
             "satoshis": 1000,
             "spendable": true
           }
