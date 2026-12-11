@@ -8,7 +8,8 @@
 // refusal decodes to, and findOrInsertUser under another identity.
 // Then the reference's own WALLET (`Wallet` over a `WalletStorageManager` holding one
 // `StorageClient`) receives a payment, lists it, spends it (signed and processed by its own
-// signer), lists its actions, takes back an action left unsigned, and relinquishes an output.
+// signer), lists its actions, takes back an action left to sign later, signs another later
+// (`signAction`) and has it processed, and relinquishes an output.
 // Stubbed, as the other Worker suites stub them: the broadcaster (Arcade answers a submission
 // RECEIVED and its events stream SEEN_ON_NETWORK), the header source (the root of the block
 // the funding transaction is alone in), WhatsOnChain. Nothing leaves the host.
@@ -137,9 +138,9 @@ await check('internalizeAction: a wallet payment, proven', async () => {
 await check('listOutputs: the payment in the default basket', async () => {
   const r = await client.listOutputs(state.auth, Validation.validateListOutputsArgs({ basket: 'default' }))
   assert.equal(r.totalOutputs, 1); assert.equal(r.outputs[0].satoshis, 100000)
-  // The reference's OutpointString, "txid.vout".
-  assert.equal(r.outputs[0].outpoint, `${txid(funding)}.0`)
-  return `${r.totalOutputs} output, ${r.outputs[0].satoshis} sats, outpoint ${r.outputs[0].outpoint}`
+  // The object form callers in production read (docs/DIVERGENCES.md row 32).
+  assert.deepEqual(r.outputs[0].outpoint, { txid: txid(funding), vout: 0 })
+  return `${r.totalOutputs} output, ${r.outputs[0].satoshis} sats, outpoint ${JSON.stringify(r.outputs[0].outpoint)}`
 })
 
 await check('listActions: the payment\'s action', async () => {
@@ -250,9 +251,14 @@ const walletDeriver = new KeyDeriver(walletKey)
 const walletClient = new StorageClient(new ProtoWallet(walletKey), new URL('/', base).toString())
 const trace = new Map()
 const rpcCall = walletClient.rpcCall.bind(walletClient)
+const lastCreate = {}
 walletClient.rpcCall = async (method, params, signal) => {
   const t = trace.get(method) ?? { calls: 0, errors: [] }; trace.set(method, t); t.calls++
-  try { return await rpcCall(method, params, signal) } catch (e) { t.errors.push(e?.code ?? e?.name ?? String(e)); throw e }
+  try {
+    const r = await rpcCall(method, params, signal)
+    if (method === 'createAction') Object.assign(lastCreate, { args: params[1], answer: r })
+    return r
+  } catch (e) { t.errors.push(e?.code ?? e?.name ?? String(e)); throw e }
 }
 const serviceCalls = new Map()
 const chainTracker = { isValidRootForHeight: async (root, height) => roots.get(height) === root, currentHeight: async () => HEIGHT + 10 }
@@ -273,7 +279,9 @@ const walletLock = Buffer.from(new ScriptTemplateBRC29({ derivationPrefix, deriv
 const walletFunding = Buffer.concat([u32(1), Buffer.from([1]), Buffer.alloc(32, 8), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([1]), u64(50000), Buffer.from([walletLock.length]), walletLock, u32(0)])
 roots.set(HEIGHT + 1, txid(walletFunding))
 const walletAtomic = Buffer.concat([u32(0x01010101), hash(walletFunding), u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(HEIGHT + 1), Buffer.from([1, 1, 0, 2]), hash(walletFunding), Buffer.from([1, 1, 0]), walletFunding])
-const isOutpoint = (o, t, v) => o === `${t}.${v}`
+// listOutputs answers an outpoint as the object `{txid, vout}` (docs/DIVERGENCES.md row 32);
+// the reference's wallet hands it on as the store answered it.
+const isOutpoint = (o, t, v) => o?.txid === t && o?.vout === v && Object.keys(o).length === 2
 
 await check('Wallet: internalizeAction receives a payment', async () => {
   const r = await wallet.internalizeAction({ tx: Array.from(walletAtomic), outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: { derivationPrefix, derivationSuffix: walletSuffix, senderIdentityKey: payer.toPublicKey().toString() } }], description: 'reference wallet funding' })
@@ -306,32 +314,57 @@ await check('Wallet: listActions shows both actions', async () => {
   return `${r.totalActions} actions`
 })
 
-// docs/DIVERGENCES.md row 31: a createAction left unsigned stops in the reference's signer,
-// which needs each storage input's `sourceTransaction`; this server leaves it out. The
-// storage has written the action by then: the wallet's own abortAction takes it back by
-// the reference the store holds, and its input is free again.
-await check('Wallet: createAction left unsigned (refused by the signer, row 31), then abortAction frees its input', async () => {
-  await assert.rejects(wallet.createAction({ ...pay(11), options: { signAndProcess: false } }), e => {
-    assert.equal(e.name, 'WERR_INTERNAL'); assert.match(e.message, /must have a sourceTransaction/); return true
-  })
-  const unsigned = await db.prepare("SELECT t.reference FROM transactions t JOIN users u ON u.user_id = t.user_id WHERE u.identity_key = ? AND t.status = 'unsigned'").bind(walletDeriver.identityKey).first()
-  assert.ok(unsigned, 'the store wrote the action before the signer refused')
-  const a = await wallet.abortAction({ reference: unsigned.reference })
+// A createAction the wallet signs later (`signAndProcess: false`): the wallet sends
+// `isSignAction` and `includeAllSourceTransactions`, and every storage input of the answer
+// carries its `sourceTransaction`, which the reference's signer needs
+// (`signer/methods/createAction.ts:270-277`). The first is taken back with abortAction, the
+// second signed with signAction and processed.
+const signedLater = (label) => {
+  assert.equal(lastCreate.args.isSignAction, true, `${label}: isSignAction`)
+  assert.equal(lastCreate.args.includeAllSourceTransactions, true, `${label}: includeAllSourceTransactions`)
+  assert.ok(lastCreate.answer.inputs.length >= 1)
+  for (const input of lastCreate.answer.inputs) {
+    assert.ok(Array.isArray(input.sourceTransaction), `${label}: input ${input.vin} has no sourceTransaction`)
+    assert.equal(Buffer.from(hash(Buffer.from(input.sourceTransaction))).reverse().toString('hex'), input.sourceTxid, `${label}: input ${input.vin}'s transaction`)
+  }
+  return lastCreate.answer.inputs.length
+}
+
+await check('Wallet: createAction left to sign later, then abortAction frees its input', async () => {
+  const r = await wallet.createAction({ ...pay(11), options: { signAndProcess: false } })
+  assert.ok(r.signableTransaction?.reference, JSON.stringify(r))
+  const n = signedLater('createAction')
+  const a = await wallet.abortAction({ reference: r.signableTransaction.reference })
   assert.equal(a.aborted, true)
   const held = await db.prepare('SELECT COUNT(*) AS n FROM outputs o JOIN users u ON u.user_id = o.user_id WHERE u.identity_key = ? AND o.spent_by IS NOT NULL AND o.txid = ?').bind(walletDeriver.identityKey, walletState.spend).first()
   assert.equal(held.n, 0, 'the change is free again')
-  return `the signer refused; reference ${unsigned.reference} aborted`
+  return `${n} input with its sourceTransaction; reference ${r.signableTransaction.reference} aborted`
+})
+
+await check('Wallet: createAction left to sign later, then signAction: signed and processed', async () => {
+  const r = await wallet.createAction({ ...pay(12), options: { signAndProcess: false } })
+  assert.ok(r.signableTransaction?.reference, JSON.stringify(r))
+  const n = signedLater('createAction')
+  const s = await wallet.signAction({ reference: r.signableTransaction.reference, spends: {} })
+  assert.ok(s.txid, JSON.stringify(s))
+  const row = await db.prepare('SELECT status FROM transactions WHERE txid = ?').bind(s.txid).first()
+  assert.ok(row, 'the action is stored under its txid')
+  assert.ok(['unprocessed', 'sending', 'unproven', 'completed'].includes(row.status), row.status)
+  walletState.signed = s.txid
+  return `${n} input with its sourceTransaction; txid ${s.txid}, status ${row.status}`
 })
 
 await check('Wallet: relinquishOutput takes the change out of its basket', async () => {
   const before = await wallet.listOutputs({ basket: 'default' })
-  const change = before.outputs.find(o => isOutpoint(o.outpoint, walletState.spend, 1) || isOutpoint(o.outpoint, walletState.spend, 0))
+  const change = before.outputs.find(o => isOutpoint(o.outpoint, walletState.signed, 1) || isOutpoint(o.outpoint, walletState.signed, 0))
   assert.ok(change, JSON.stringify(before.outputs.map(o => o.outpoint)))
-  const r = await wallet.relinquishOutput({ basket: 'default', output: change.outpoint })
+  // The wallet's own argument is the reference's OutpointString.
+  const output = `${change.outpoint.txid}.${change.outpoint.vout}`
+  const r = await wallet.relinquishOutput({ basket: 'default', output })
   assert.equal(r.relinquished, true)
   const after = await wallet.listOutputs({ basket: 'default' })
   assert.equal(after.totalOutputs, before.totalOutputs - 1)
-  return `${change.outpoint} relinquished`
+  return `${output} relinquished`
 })
 
 console.log(`TRACE storage methods the reference wallet called: ${JSON.stringify(Object.fromEntries(trace))}`)

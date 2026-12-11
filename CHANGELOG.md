@@ -103,11 +103,17 @@ are named by their program and their date, and the manifest then read 0.1.0.
   the reference writes it; a user stored before with an empty one is
   answered with the key by `findOrInsertUser`, the row not rewritten (the
   reference's `WalletStorageManager` takes a store as active only when the
-  two are equal). `listOutputs` answers each `outpoint` as the reference's
-  text `"txid.vout"` (it was an object `{txid, vout}`); it is the one method
-  that answers an outpoint. `relinquishOutput` and `relinquishCertificate`
-  answer the number of rows relinquished, `1` or `0`, as the reference
-  does (they answered `{"relinquished": bool}`).
+  two are equal). `relinquishOutput` and `relinquishCertificate` answer the
+  number of rows relinquished, `1` or `0`, as the reference does (they
+  answered `{"relinquished": bool}`). `listOutputs` still answers each
+  `outpoint` as the object `{txid, vout}`.
+- **A wallet can sign later.** A `createAction` that sends both
+  `isSignAction` and `includeAllSourceTransactions` as `true` is answered
+  with every input's `sourceTransaction`, the raw transaction it spends, as
+  an array of bytes like `inputBeef`, as the reference's storage answers it
+  and as the reference's signer needs it. When the filled answer would pass
+  the response bound of 8 MiB, every one is `null`, as before, and the call
+  still succeeds. Any other `createAction` is answered as before.
 - **`tests/worker_reference_client.mjs`**, the CI job `reference-client`:
   the reference's `StorageClient` (`@bsv/wallet-toolbox-client` 2.18.1)
   completes `makeAvailable`, `findOrInsertUser`, `internalizeAction`,
@@ -116,12 +122,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
   compiled Worker; and the reference's `Wallet` over a
   `WalletStorageManager` holding that one store receives a payment
   (`internalizeAction`), lists it, spends it signed and processed by its
-  own signer, lists its actions, takes back an action left unsigned with
-  `abortAction`, and relinquishes an output.
+  own signer, lists its actions, takes back an action left to sign later
+  with `abortAction`, signs another later with `signAction` and has it
+  processed, and relinquishes an output.
   `tests/stored_beef_readers.rs` reads an export of stored transactions
   (`STORED_TX_ROWS`, skipped without it) through the readers `createAction`
-  and `listOutputs` use. `docs/DIVERGENCES.md` gains rows 20 to 22 and 25
-  to 31; rows 23 and 24 are mended and gone.
+  and `listOutputs` use. `docs/DIVERGENCES.md` gains rows 20 to 22, 25
+  to 30, 32 and 33; row 24 is mended and gone, and the numbers 23 and 31
+  are not used.
 - No migration, no `wrangler.toml` change.
 
 ### Migration
@@ -135,9 +143,10 @@ added `isError`, `name` and `parameter`. A caller that calls
 `findOrInsertUser` with another identity meets HTTP 200 where it met 401.
 `getSettings`, `getCapabilities`, `destroy` and `insertCertificateAuth` are
 answered where they were -32601. A new action's `reference` is a base64 text.
-A reader of `listOutputs` that takes `outpoint` as an object reads the text
-`"txid.vout"` (bsv-rs's `Outpoint` from 0.8.0 and this estate's toolbox from
-0.13.0 read both). A reader of `findOrInsertUser` meets `activeStorage` as
+A caller of `createAction` that sends both `isSignAction` and
+`includeAllSourceTransactions` as `true` meets each input's
+`sourceTransaction` as an array of bytes where it met `null`, unless the
+answer would pass 8 MiB. A reader of `findOrInsertUser` meets `activeStorage` as
 this store's key where it met an empty text. A reader of `relinquishOutput`
 or `relinquishCertificate` meets `1` or `0` where it met
 `{"relinquished": bool}`. A caller

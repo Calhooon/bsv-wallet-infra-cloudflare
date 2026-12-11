@@ -254,6 +254,55 @@ pub fn with_input_type(mut answer: Value) -> Value {
     answer
 }
 
+/// Whether a `createAction` request asks for each input's source
+/// transaction: `isSignAction` and `includeAllSourceTransactions` both
+/// `true`, as the reference's storage reads them
+/// (`storage/methods/createAction.ts:526-528` at ts-stack 57c5f13). Any other
+/// value of either, or its absence, asks for nothing, and the answer is as
+/// before 0.8.0. The members are read from the named arguments; a positional
+/// request has no place for them.
+pub fn wants_source_transactions(args: &Value) -> bool {
+    let yes = |member: &str| args.get(member) == Some(&Value::Bool(true));
+    yes("isSignAction") && yes("includeAllSourceTransactions")
+}
+
+/// `createAction`'s answer with every input's `sourceTransaction` filled,
+/// the raw transaction it spends, as the reference's storage fills it for a
+/// wallet that signs later (`storage/methods/createAction.ts:526-537`); the
+/// reference's signer needs it on every input
+/// (`signer/methods/createAction.ts:270-277`). The bytes are taken from the
+/// answer's own `inputBeef` and written as every byte member of this
+/// server's answers is, an array of numbers.
+///
+/// All or none: when an input's transaction is not held whole in the input
+/// BEEF, or when the filled answer, as the response `id` carries it, would
+/// pass the response bound (`MAX_RESPONSE_BYTES`), the answer is returned
+/// unchanged, every `sourceTransaction` `null`. The call is never refused
+/// for it.
+pub fn with_source_transactions(answer: Value, id: &Value) -> Value {
+    use crate::door::bounds::{json_len, MAX_RESPONSE_BYTES};
+    let filled = (|| {
+        let beef_bytes: Vec<u8> = serde_json::from_value(answer.get("inputBeef")?.clone()).ok()?;
+        let beef = bsv_sdk::transaction::Beef::from_binary(&beef_bytes).ok()?;
+        let mut filled = answer.clone();
+        for input in filled.get_mut("inputs")?.as_array_mut()? {
+            let txid = input.get("sourceTxid")?.as_str()?;
+            let txid = bsv_sdk::transaction::Txid::from_hex(txid).ok()?;
+            let raw = beef.find_txid(txid)?.raw_tx_or_compute()?;
+            input["sourceTransaction"] = Value::from(raw);
+        }
+        Some(filled)
+    })();
+    let Some(filled) = filled else { return answer };
+    let envelope = serde_json::to_value(JsonRpcResponse::success(id.clone(), Value::Null))
+        .unwrap_or(Value::Null);
+    // The envelope's `null` result (4 bytes) is replaced by the answer.
+    if json_len(&envelope) - 4 + json_len(&filled) > MAX_RESPONSE_BYTES {
+        return answer;
+    }
+    filled
+}
+
 /// `getCapabilities` per the reference's `StorageCapabilities` at ts-stack
 /// 57c5f13 (`sdk/ActionBatch.interfaces.ts:13-55`): every member is optional
 /// and its absence says the store does not offer it. This server offers none
@@ -506,11 +555,15 @@ async fn handle_create_action<
     let args_val = extract_args(&params, true);
     // `options.namedInputsOnly`, read from the request itself.
     let named_inputs_only = named_inputs_only(&args_val)?;
+    let source_transactions = wants_source_transactions(&args_val);
     let args = create_action_args(args_val)?;
     let result = storage
         .create_action(user_id, args, named_inputs_only)
         .await?;
-    let result_val = with_input_type(serde_json::to_value(&result)?);
+    let mut result_val = with_input_type(serde_json::to_value(&result)?);
+    if source_transactions {
+        result_val = with_source_transactions(result_val, &id);
+    }
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
 }
 
@@ -1233,5 +1286,172 @@ mod tests {
             result,
             json!({"basket": "default", "tags": ["tag1", "tag2"], "nested": {"deep": true}})
         );
+    }
+}
+
+#[cfg(test)]
+mod source_transaction_tests {
+    use super::{wants_source_transactions, with_source_transactions};
+    use crate::door::bounds::{json_len, MAX_RESPONSE_BYTES};
+    use crate::json_rpc::JsonRpcResponse;
+    use bsv_sdk::transaction::Beef;
+    use serde_json::{json, Value};
+
+    /// A raw transaction: one input spending `prev`, one output whose
+    /// locking script is `script_len` bytes of `fill`.
+    fn raw_tx(prev: u8, script_len: usize, fill: u8) -> Vec<u8> {
+        let mut tx = vec![1, 0, 0, 0, 1];
+        tx.extend([prev; 32]);
+        tx.extend([0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1]);
+        tx.extend(1000u64.to_le_bytes());
+        match script_len {
+            n if n < 0xfd => tx.push(n as u8),
+            n if n <= 0xffff => {
+                tx.push(0xfd);
+                tx.extend((n as u16).to_le_bytes());
+            }
+            n => {
+                tx.push(0xfe);
+                tx.extend((n as u32).to_le_bytes());
+            }
+        }
+        tx.extend(std::iter::repeat_n(fill, script_len));
+        tx.extend([0, 0, 0, 0]);
+        tx
+    }
+
+    fn txid_of(raw: &[u8]) -> String {
+        bsv_sdk::transaction::BeefTx::from_raw_tx(raw.to_vec(), None)
+            .unwrap()
+            .id()
+    }
+
+    /// An answer as `createAction` gives it: one input per transaction in
+    /// `spent`, each `sourceTransaction` null, the input BEEF holding
+    /// `held`.
+    fn answer(spent: &[&[u8]], held: &[&[u8]]) -> Value {
+        let mut beef = Beef::new();
+        for raw in held {
+            beef.merge_raw_tx(raw.to_vec(), None).unwrap();
+        }
+        let inputs: Vec<Value> = spent
+            .iter()
+            .enumerate()
+            .map(|(vin, raw)| {
+                json!({ "vin": vin, "sourceTxid": txid_of(raw), "sourceVout": 0,
+                    "sourceSatoshis": 1000, "sourceLockingScript": "51",
+                    "sourceTransaction": null, "unlockingScriptLength": 106,
+                    "providedBy": "storage", "inputType": "P2PKH", "type": "P2PKH" })
+            })
+            .collect();
+        json!({ "inputBeef": beef.to_binary().unwrap(), "inputs": inputs,
+            "outputs": [], "derivationPrefix": "cHJlZml4", "version": 1,
+            "lockTime": 0, "reference": "cmVmZXJlbmNl" })
+    }
+
+    fn response_len(answer: &Value, id: &Value) -> u64 {
+        json_len(
+            &serde_json::to_value(JsonRpcResponse::success(id.clone(), answer.clone())).unwrap(),
+        )
+    }
+
+    #[test]
+    fn only_both_flags_true_ask_for_the_source_transactions() {
+        assert!(wants_source_transactions(
+            &json!({"isSignAction": true, "includeAllSourceTransactions": true})
+        ));
+        for args in [
+            json!({}),
+            json!({"isSignAction": true}),
+            json!({"includeAllSourceTransactions": true}),
+            json!({"isSignAction": false, "includeAllSourceTransactions": true}),
+            json!({"isSignAction": true, "includeAllSourceTransactions": false}),
+            json!({"isSignAction": "true", "includeAllSourceTransactions": 1}),
+            json!({"isSignAction": true, "includeAllSourceTransactions": null}),
+            json!([{"identityKey": ""}, {"isSignAction": true}]),
+        ] {
+            assert!(!wants_source_transactions(&args), "{args}");
+        }
+    }
+
+    /// Every input carries the raw transaction it spends, as an array of
+    /// numbers like `inputBeef`; nothing else in the answer moves.
+    #[test]
+    fn every_input_carries_its_source_transaction() {
+        let (a, b) = (raw_tx(1, 30, 0x51), raw_tx(2, 40, 0x52));
+        let before = answer(&[&a, &b], &[&a, &b]);
+        let after = with_source_transactions(before.clone(), &json!(7));
+        assert_eq!(
+            after["inputs"][0]["sourceTransaction"],
+            Value::from(a.clone())
+        );
+        assert_eq!(
+            after["inputs"][1]["sourceTransaction"],
+            Value::from(b.clone())
+        );
+        let mut back = after.clone();
+        for input in back["inputs"].as_array_mut().unwrap() {
+            input["sourceTransaction"] = Value::Null;
+        }
+        assert_eq!(back, before, "only sourceTransaction moves");
+        // This estate's toolbox reads the member as an optional byte array.
+        let read: crate::types::StorageCreateActionResult = serde_json::from_value(after).unwrap();
+        assert_eq!(read.inputs[0].source_transaction.as_deref(), Some(&a[..]));
+    }
+
+    /// All or none: an input whose transaction the BEEF does not hold whole
+    /// leaves every input's member null.
+    #[test]
+    fn an_input_not_held_leaves_every_member_null() {
+        let (a, b) = (raw_tx(1, 30, 0x51), raw_tx(2, 40, 0x52));
+        let before = answer(&[&a, &b], &[&a]);
+        assert_eq!(with_source_transactions(before.clone(), &json!(7)), before);
+        let no_beef = json!({ "inputBeef": null, "inputs": before["inputs"].clone() });
+        assert_eq!(
+            with_source_transactions(no_beef.clone(), &json!(7)),
+            no_beef
+        );
+    }
+
+    /// The bound's two sides: a filled answer exactly at the response bound
+    /// is answered filled; one byte past it, every member stays null and the
+    /// answer is the one given before (the call is not refused).
+    #[test]
+    fn filled_up_to_the_response_bound_and_none_past_it() {
+        // About 1 MB written as "255," per byte: some 4 MB in `inputBeef`
+        // and as much again once filled, near the 8 MiB bound.
+        let a = raw_tx(1, 1_000_000, 0xff);
+        let id = json!(7);
+        let pad = |mut v: Value, n: usize| {
+            v["derivationPrefix"] = Value::from("x".repeat(n));
+            v
+        };
+        let base = answer(&[&a], &[&a]);
+        let first = with_source_transactions(pad(base.clone(), 0), &id);
+        assert!(first["inputs"][0]["sourceTransaction"].is_array(), "filled");
+        let filled_len = response_len(&first, &id);
+        assert!(
+            filled_len < MAX_RESPONSE_BYTES,
+            "the transaction alone fits"
+        );
+        let at = (MAX_RESPONSE_BYTES - filled_len) as usize;
+
+        // (Compared with `assert!`: a failure would print megabytes.)
+        let fits = with_source_transactions(pad(base.clone(), at), &id);
+        assert_eq!(response_len(&fits, &id), MAX_RESPONSE_BYTES);
+        let got: Vec<u8> =
+            serde_json::from_value(fits["inputs"][0]["sourceTransaction"].clone()).unwrap();
+        assert_eq!(
+            (got.len(), got == a),
+            (a.len(), true),
+            "filled at the bound"
+        );
+
+        let over = pad(base.clone(), at + 1);
+        assert!(
+            with_source_transactions(over.clone(), &id) == over,
+            "unchanged past the bound"
+        );
+        assert!(over["inputs"][0]["sourceTransaction"].is_null());
     }
 }

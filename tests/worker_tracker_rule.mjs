@@ -1254,7 +1254,7 @@ try {
   const listedOf = async (t, basket) => {
     const r = await rpcB('listOutputs', [{ identityKey: '' }, { basket, limit: 1000 }])
     assert.ok(r.result, JSON.stringify(r))
-    return r.result.outputs.map(o => o.outpoint).filter(o => o.startsWith(`${t}.`)).sort()
+    return r.result.outputs.filter(o => o.outpoint.txid === t).map(o => `${t}.${o.outpoint.vout}`).sort()
   }
   const listedAll = async t => [...await listedOf(t, 'default'), ...await listedOf(t, 'kept'), ...await listedOf(t, 'plain')]
   const monitorRunHeld = async () => {

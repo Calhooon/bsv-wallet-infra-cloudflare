@@ -234,7 +234,8 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
       const own = wantIds[k]
       const i = ownerOf[own]
       assert.equal(o.satoshis, 1000 + own, `row ${k}`)
-      assert.equal(o.outpoint, `${txidOf(i)}.${outputsOf[i].indexOf(own)}`)
+      assert.equal(o.outpoint.txid, txidOf(i))
+      assert.equal(o.outpoint.vout, outputsOf[i].indexOf(own))
       if (flags.includeTags) assert.deepEqual(o.tags, tagsOf(own), `output ${own}'s tags`)
       else assert.equal(o.tags, undefined)
       if (flags.includeLabels) assert.deepEqual(o.labels, labelsOf(i), `output ${own}'s labels`)
