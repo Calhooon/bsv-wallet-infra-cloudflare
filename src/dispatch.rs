@@ -9,10 +9,11 @@
 //! Params format: The toolbox StorageClient sends positional params (JSON arrays)
 //! while the x402 skill sends named params (JSON objects). Handlers accept both.
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::json_rpc::{JsonRpcError, JsonRpcResponse};
+use crate::json_rpc::JsonRpcError;
 use crate::storage::certificates::{InsertCertificateArgs, RelinquishCertificateArgs};
 use crate::storage::readers::{
     GetAnalyticsSummaryArgs, GetBalanceArgs, ListActionsArgs, ListOutputsArgs,
@@ -26,7 +27,10 @@ use bsv_sdk::wallet::{AbortActionArgs, CreateActionArgs};
 
 use crate::beef_at_rest::InternalizeParams;
 
-use crate::types::StorageProcessActionArgs;
+use crate::types::{
+    StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
+    StorageProcessActionArgs,
+};
 
 /// Extract the actual args from params, handling both positional and named formats.
 ///
@@ -56,29 +60,28 @@ pub(crate) fn extract_args(params: &Value, auth_method: bool) -> Value {
     }
 }
 
-/// Dispatch a JSON-RPC method call.
+/// Dispatch a JSON-RPC method call: the response's text.
 ///
 /// The `auth` parameter is the authenticated identity from BRC-31.
 /// Some methods require auth (most do), some don't (makeAvailable, migrate).
+///
+/// Every answer, success or refusal, is written by [`answer`] or
+/// [`error_text`], from the method's typed result straight to the text.
 pub async fn dispatch<B: crate::services::BroadcastService + crate::services::ProofService>(
     storage: &mut StorageD1<'_, B>,
     method: &str,
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Value {
+) -> String {
     let result = match method {
         // Phase 1: Core methods
         "makeAvailable" | "getSettings" => handle_make_available(storage, id.clone()).await,
         "migrate" => handle_migrate(storage, id.clone()).await,
-        "getCapabilities" => {
-            Ok(serde_json::to_value(JsonRpcResponse::success(id.clone(), capabilities())).unwrap())
-        }
+        "getCapabilities" => answer(&id, &capabilities()),
         // Answered null, destroying nothing, as the reference ignores it
         // (`StorageServer.ts:1329-1331` at ts-stack 57c5f13).
-        "destroy" => {
-            Ok(serde_json::to_value(JsonRpcResponse::success(id.clone(), Value::Null)).unwrap())
-        }
+        "destroy" => answer(&id, &()),
         "findOrInsertUser" => handle_find_or_insert_user(storage, params, id.clone()).await,
         "internalizeAction" => handle_internalize_action(storage, params, id.clone(), auth).await,
 
@@ -121,35 +124,39 @@ pub async fn dispatch<B: crate::services::BroadcastService + crate::services::Pr
         "reviewStatus" => handle_review_status(storage, id.clone(), auth).await,
 
         // Transaction token stubs (D1 doesn't use real transactions)
-        "beginStorageTransaction" => Ok(serde_json::to_value(JsonRpcResponse::success(
-            id.clone(),
-            serde_json::json!({ "token": 0 }),
-        ))
-        .unwrap()),
-        "commitStorageTransaction" => {
-            Ok(serde_json::to_value(JsonRpcResponse::success(id.clone(), Value::Null)).unwrap())
-        }
-        "rollbackStorageTransaction" => {
-            Ok(serde_json::to_value(JsonRpcResponse::success(id.clone(), Value::Null)).unwrap())
-        }
+        "beginStorageTransaction" => answer(&id, &serde_json::json!({ "token": 0 })),
+        "commitStorageTransaction" | "rollbackStorageTransaction" => answer(&id, &()),
 
         // Not yet implemented
-        _ => {
-            return serde_json::to_value(JsonRpcError::method_not_found(id, method)).unwrap();
-        }
+        _ => return error_text(&JsonRpcError::method_not_found(id, method)),
     };
 
     // A fault's own text goes to the log, never to the wire (#22, door::errors).
     match result {
-        Ok(val) => val,
+        Ok(text) => text,
         Err(e) => {
             if let Error::PaymentSize { size, budget } = &e {
                 let identity_key = auth.map_or("none", |a| a.identity_key.as_str());
                 crate::door::payment::log(*size, *budget, identity_key);
             }
-            crate::door::errors::rpc_error(id, &e)
+            error_text(&crate::door::errors::rpc_error(id, &e))
         }
     }
+}
+
+/// The success response to `id` carrying `result`: the one way every method
+/// answers. `result` is written from its own type straight into the text,
+/// its members in key order as every answer has written them
+/// (`crate::json_rpc::success_text`); a byte field's numbers go into the
+/// text as they are written.
+pub fn answer<T: Serialize + ?Sized>(id: &Value, result: &T) -> Result<String, Error> {
+    Ok(crate::json_rpc::success_text(id, result)?)
+}
+
+/// A refusal's text, written as every answer is. A refusal is a value or a
+/// struct of texts and numbers, which always writes.
+pub fn error_text<T: Serialize + ?Sized>(refusal: &T) -> String {
+    crate::json_text::to_string(refusal).expect("a refusal's text")
 }
 
 // =============================================================================
@@ -163,16 +170,13 @@ async fn handle_find_proven_tx_reqs<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth
         .ok_or_else(|| Error::ValidationError("findProvenTxReqs requires authentication".into()))?;
     let (user_id, _) = storage.resolve_auth(auth).await?;
     let args = serde_json::from_value(extract_args(&params, true))?;
     let rows = storage.find_proven_tx_reqs(user_id, args).await?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(
-        id,
-        serde_json::to_value(rows)?,
-    ))?)
+    answer(&id, &rows)
 }
 
 /// The chain a stored `chain` is answered as: a stored `mainnet` is the
@@ -238,20 +242,66 @@ pub fn relinquish_answer(relinquished: bool) -> Value {
     Value::from(u8::from(relinquished))
 }
 
-/// `createAction`'s answer with each input's script type also under `type`,
-/// the reference's name for it (`StorageCreateTransactionSdkInput.type`; the
-/// reference's signer refuses a storage input whose `type` is not `P2PKH`,
+/// `createAction`'s answer: the storage's result with each input's script
+/// type also under `type`, the reference's name for it
+/// (`StorageCreateTransactionSdkInput.type`; the reference's signer refuses
+/// a storage input whose `type` is not `P2PKH`,
 /// `buildSignableTransaction.ts:145-150` at ts-stack 57c5f13). `inputType`,
-/// the name this estate's toolbox reads, stays.
-pub fn with_input_type(mut answer: Value) -> Value {
-    if let Some(inputs) = answer.get_mut("inputs").and_then(Value::as_array_mut) {
-        for input in inputs {
-            if let Some(kind) = input.get("inputType").cloned() {
-                input["type"] = kind;
-            }
+/// the name this estate's toolbox reads, stays. It borrows the result and is
+/// written as it stands ([`answer`]).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateActionAnswer<'a> {
+    input_beef: &'a Option<Vec<u8>>,
+    inputs: Vec<InputAnswer<'a>>,
+    outputs: &'a [StorageCreateTransactionOutput],
+    no_send_change_output_vouts: &'a Option<Vec<u32>>,
+    derivation_prefix: &'a str,
+    version: u32,
+    lock_time: u32,
+    reference: &'a str,
+}
+
+/// An input of `createAction`'s answer: its members, and `type` beside them.
+#[derive(Serialize)]
+struct InputAnswer<'a> {
+    #[serde(flatten)]
+    input: &'a StorageCreateTransactionInput,
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+impl<'a> From<&'a StorageCreateActionResult> for CreateActionAnswer<'a> {
+    fn from(result: &'a StorageCreateActionResult) -> Self {
+        // Every member named: a member added to the result does not build
+        // until it is answered here too.
+        let StorageCreateActionResult {
+            input_beef,
+            inputs,
+            outputs,
+            no_send_change_output_vouts,
+            derivation_prefix,
+            version,
+            lock_time,
+            reference,
+        } = result;
+        Self {
+            input_beef,
+            inputs: inputs
+                .iter()
+                .map(|input| InputAnswer {
+                    input,
+                    kind: &input.input_type,
+                })
+                .collect(),
+            outputs,
+            no_send_change_output_vouts,
+            derivation_prefix,
+            version: *version,
+            lock_time: *lock_time,
+            reference,
         }
     }
-    answer
 }
 
 /// Whether a `createAction` request asks for each input's source
@@ -266,88 +316,78 @@ pub fn wants_source_transactions(args: &Value) -> bool {
     yes("isSignAction") && yes("includeAllSourceTransactions")
 }
 
-/// The largest response a filled `createAction` answer may make, 2 MiB, under
-/// the response bound (`MAX_RESPONSE_BYTES`): every byte of a filled answer is
-/// held as a JSON value until the response is written, and at this figure the
-/// whole answer path stays under the request ceiling of the memory model
+/// The largest response a filled `createAction` answer may make: the
+/// response bound itself (`MAX_RESPONSE_BYTES`). Past it the answer is given
+/// unfilled rather than refused. The whole answer path stays under the
+/// request ceiling of the memory model at this figure
 /// (`tests/beef_measure.rs`, `the_sign_later_answer_stays_under_the_ceiling`).
-pub const MAX_FILLED_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_FILLED_RESPONSE_BYTES: u64 = crate::door::bounds::MAX_RESPONSE_BYTES;
 
-/// `createAction`'s answer with every input's `sourceTransaction` filled,
-/// the raw transaction it spends, as the reference's storage fills it for a
-/// wallet that signs later (`storage/methods/createAction.ts:526-537`); the
-/// reference's signer needs it on every input
-/// (`signer/methods/createAction.ts:270-277`). The bytes are taken from the
-/// answer's own `inputBeef` and written as every byte member of this
-/// server's answers is, an array of numbers.
+/// `createAction`'s response: the storage's result (each input's script
+/// type also under `type`), its source transactions filled when the request
+/// asks for them, in the success envelope.
+///
+/// The fill gives every input its `sourceTransaction`, the raw transaction
+/// it spends, as the reference's storage fills it for a wallet that signs
+/// later (`storage/methods/createAction.ts:526-537`); the reference's signer
+/// needs it on every input (`signer/methods/createAction.ts:270-277`). The
+/// bytes are taken from the answer's own input BEEF and written as every
+/// byte member of this server's answers is, an array of numbers.
 ///
 /// All or none: when an input's transaction is not held whole in the input
-/// BEEF, or when the filled answer, as the response `id` carries it, would
-/// pass `MAX_FILLED_RESPONSE_BYTES`, the answer is returned unchanged, every
-/// `sourceTransaction` `null`. The call is never refused for it.
-///
-/// The filled response's length is decided first, by arithmetic on the
-/// answer's own length and each transaction's bytes; only then is anything
-/// written, into the answer itself.
-pub fn with_source_transactions(mut answer: Value, id: &Value) -> Value {
-    use crate::door::bounds::json_len;
-    let envelope = json_len(&crate::json_rpc::success_value(id.clone(), Value::Null)) - 4;
-    let unfilled = envelope + json_len(&answer);
-    if unfilled > MAX_FILLED_RESPONSE_BYTES {
-        return answer;
+/// BEEF, or when the filled response would pass `MAX_FILLED_RESPONSE_BYTES`,
+/// the answer is the unfilled one, every `sourceTransaction` `null`. The
+/// call is never refused for it. The filled response's length is decided
+/// first, by arithmetic on the unfilled response's length and each
+/// transaction's bytes; only then is the answer filled and written.
+pub fn create_action_answer(
+    mut result: StorageCreateActionResult,
+    source_transactions: bool,
+    id: &Value,
+) -> Result<String, Error> {
+    let unfilled = answer(id, &CreateActionAnswer::from(&result))?;
+    if !source_transactions {
+        return Ok(unfilled);
     }
-    let Some(beef) = input_beef(&answer) else {
-        return answer;
+    let Some(raws) = filled_sources(&result, unfilled.len() as u64) else {
+        return Ok(unfilled);
     };
-    let Some(raws) = source_transactions(&answer, &beef, unfilled) else {
-        return answer;
-    };
-    if let Some(inputs) = answer.get_mut("inputs").and_then(Value::as_array_mut) {
-        for (input, raw) in inputs.iter_mut().zip(raws) {
-            input["sourceTransaction"] = Value::from(raw);
-        }
+    drop(unfilled);
+    for (input, raw) in result.inputs.iter_mut().zip(raws) {
+        input.source_transaction = Some(raw);
     }
-    answer
-}
-
-/// The answer's `inputBeef`, parsed when the measure admits it
-/// (`crate::door::beef_measure`).
-fn input_beef(answer: &Value) -> Option<bsv_sdk::transaction::Beef> {
-    let bytes = answer
-        .get("inputBeef")?
-        .as_array()?
-        .iter()
-        .map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok()))
-        .collect::<Option<Vec<u8>>>()?;
-    crate::door::beef_measure::admit_beef(&bytes).ok()?;
-    bsv_sdk::transaction::Beef::from_binary(&bytes).ok()
+    answer(id, &CreateActionAnswer::from(&result))
 }
 
 /// Each input's source transaction, in the order of the inputs, when every
-/// one is held whole in `beef` and the response filled with them (its length
-/// unfilled `unfilled`) is within `MAX_FILLED_RESPONSE_BYTES`.
-fn source_transactions<'b>(
-    answer: &Value,
-    beef: &'b bsv_sdk::transaction::Beef,
-    unfilled: u64,
-) -> Option<Vec<&'b [u8]>> {
-    use crate::door::bounds::json_len;
-    // `"sourceTransaction":`, and its comma, where an input has no such member.
-    const MEMBER: u64 = 21;
-    let inputs = answer.get("inputs")?.as_array()?;
+/// one is held whole in the result's input BEEF (parsed when the measure
+/// admits it, `crate::door::beef_measure`) and the response filled with
+/// them (its length unfilled `unfilled`) is within
+/// `MAX_FILLED_RESPONSE_BYTES`.
+fn filled_sources(result: &StorageCreateActionResult, unfilled: u64) -> Option<Vec<Vec<u8>>> {
+    // `null`, an input's member unfilled.
+    const NULL: u64 = 4;
+    if unfilled > MAX_FILLED_RESPONSE_BYTES {
+        return None;
+    }
+    let bytes = result.input_beef.as_deref()?;
+    crate::door::beef_measure::admit_beef(bytes).ok()?;
+    let beef = bsv_sdk::transaction::Beef::from_binary(bytes).ok()?;
     let mut filled = unfilled;
-    let mut raws = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let txid = bsv_sdk::transaction::Txid::from_hex(input.get("sourceTxid")?.as_str()?).ok()?;
+    let mut raws = Vec::with_capacity(result.inputs.len());
+    for input in &result.inputs {
+        let txid = bsv_sdk::transaction::Txid::from_hex(&input.source_txid).ok()?;
         let raw = beef.find_txid(txid)?.raw_tx()?;
-        filled = match input.get("sourceTransaction") {
-            Some(member) => filled.saturating_sub(json_len(member)),
-            None => filled + MEMBER,
-        }
-        .saturating_add(bytes_json_len(raw));
+        let member = input
+            .source_transaction
+            .as_deref()
+            .map_or(NULL, bytes_json_len);
+        filled = filled
+            .saturating_sub(member)
+            .saturating_add(bytes_json_len(raw));
         raws.push(raw);
     }
-    (filled <= MAX_FILLED_RESPONSE_BYTES).then_some(raws)
+    (filled <= MAX_FILLED_RESPONSE_BYTES).then(|| raws.into_iter().map(<[u8]>::to_vec).collect())
 }
 
 /// The length of `bytes` written as a JSON array of numbers.
@@ -361,23 +401,6 @@ pub fn bytes_json_len(bytes: &[u8]) -> u64 {
         })
         .sum();
     2 + digits + (bytes.len() as u64).saturating_sub(1)
-}
-
-/// `createAction`'s response: the storage's result as JSON (each input's
-/// script type also under `type`), its source transactions filled when the
-/// request asks for them, in the success envelope. The result is moved
-/// into the envelope, not copied.
-pub fn create_action_answer(
-    result: crate::types::StorageCreateActionResult,
-    source_transactions: bool,
-    id: Value,
-) -> Result<Value, Error> {
-    let mut answer = with_input_type(serde_json::to_value(&result)?);
-    drop(result);
-    if source_transactions {
-        answer = with_source_transactions(answer, &id);
-    }
-    Ok(crate::json_rpc::success_value(id, answer))
 }
 
 /// `getCapabilities` per the reference's `StorageCapabilities` at ts-stack
@@ -394,10 +417,10 @@ async fn handle_make_available<
 >(
     storage: &mut StorageD1<'_, B>,
     id: Value,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let settings = storage.make_available().await?;
     let result = settings_answer(&settings)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 /// `migrate` is answered without a write, as the reference ignores it
@@ -407,12 +430,9 @@ async fn handle_make_available<
 async fn handle_migrate<B: crate::services::BroadcastService + crate::services::ProofService>(
     storage: &mut StorageD1<'_, B>,
     id: Value,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let settings = storage.make_available().await?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(
-        id,
-        serde_json::json!(answered_chain(&settings.chain)),
-    ))?)
+    answer(&id, answered_chain(&settings.chain))
 }
 
 async fn handle_find_or_insert_user<
@@ -421,7 +441,7 @@ async fn handle_find_or_insert_user<
     storage: &StorageD1<'_, B>,
     params: Value,
     id: Value,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let args = extract_args(&params, false);
 
     // Positional: ["identity_key"] → just a string
@@ -444,7 +464,7 @@ async fn handle_find_or_insert_user<
         "user": user,
         "isNew": inserted,
     });
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_internalize_action<
@@ -454,7 +474,7 @@ async fn handle_internalize_action<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("internalizeAction requires authentication".to_string())
     })?;
@@ -477,8 +497,7 @@ async fn handle_internalize_action<
                 .await?
         }
     };
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_list_outputs<
@@ -488,7 +507,7 @@ async fn handle_list_outputs<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth
         .ok_or_else(|| Error::ValidationError("listOutputs requires authentication".to_string()))?;
 
@@ -496,8 +515,7 @@ async fn handle_list_outputs<
     let args_val = extract_args(&params, true);
     let args: ListOutputsArgs = serde_json::from_value(args_val)?;
     let result = storage.list_outputs(user_id, args).await?;
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_list_actions<
@@ -507,7 +525,7 @@ async fn handle_list_actions<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth
         .ok_or_else(|| Error::ValidationError("listActions requires authentication".to_string()))?;
 
@@ -515,8 +533,7 @@ async fn handle_list_actions<
     let args_val = extract_args(&params, true);
     let args: ListActionsArgs = serde_json::from_value(args_val)?;
     let result = storage.list_actions(user_id, args).await?;
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_get_balance<
@@ -526,7 +543,7 @@ async fn handle_get_balance<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth
         .ok_or_else(|| Error::ValidationError("getBalance requires authentication".to_string()))?;
 
@@ -534,8 +551,7 @@ async fn handle_get_balance<
     let args_val = extract_args(&params, true);
     let args: GetBalanceArgs = serde_json::from_value(args_val)?;
     let result = storage.get_balance(user_id, args).await?;
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_get_analytics_summary<
@@ -545,7 +561,7 @@ async fn handle_get_analytics_summary<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("getAnalyticsSummary requires authentication".to_string())
     })?;
@@ -554,8 +570,7 @@ async fn handle_get_analytics_summary<
     let args_val = extract_args(&params, true);
     let args: GetAnalyticsSummaryArgs = serde_json::from_value(args_val)?;
     let result = storage.get_analytics_summary(user_id, args).await?;
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_get_beef_for_txid<
@@ -565,7 +580,7 @@ async fn handle_get_beef_for_txid<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     // Auth gates the RPC; the lookup itself is not user-scoped (proofs are
     // public chain data — same posture as the monitor's proof plane).
     let auth = auth.ok_or_else(|| {
@@ -589,8 +604,7 @@ async fn handle_get_beef_for_txid<
     let result = storage.get_beef_for_txid(&txid).await?;
     // Absence is an honest null, never an error — the caller decides what a
     // wallet-unknown txid means for it.
-    let result_val = result.unwrap_or(Value::Null);
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 // =============================================================================
@@ -604,7 +618,7 @@ async fn handle_abort_action<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth
         .ok_or_else(|| Error::ValidationError("abortAction requires authentication".to_string()))?;
 
@@ -613,7 +627,7 @@ async fn handle_abort_action<
     let args: AbortActionArgs = serde_json::from_value(args_val)?;
     let aborted = storage.abort_action(user_id, &args.reference).await?;
     let result = serde_json::json!({ "aborted": aborted });
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_create_action<
@@ -623,7 +637,7 @@ async fn handle_create_action<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("createAction requires authentication".to_string())
     })?;
@@ -637,7 +651,7 @@ async fn handle_create_action<
     let result = storage
         .create_action(user_id, args, named_inputs_only)
         .await?;
-    create_action_answer(result, source_transactions, id)
+    create_action_answer(result, source_transactions, &id)
 }
 
 /// The typed arguments of a `createAction` request, its members whose wire
@@ -704,7 +718,7 @@ async fn handle_process_action<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("processAction requires authentication".to_string())
     })?;
@@ -713,8 +727,7 @@ async fn handle_process_action<
     let args_val = extract_args(&params, true);
     let args: StorageProcessActionArgs = serde_json::from_value(args_val)?;
     let result = storage.process_action(user_id, args).await?;
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_update_tx_status<
@@ -724,7 +737,7 @@ async fn handle_update_tx_status<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError(
             "updateTransactionStatusAfterBroadcast requires authentication".to_string(),
@@ -767,7 +780,7 @@ async fn handle_update_tx_status<
     storage
         .update_transaction_status_after_broadcast(user_id, &txid, success, &notes)
         .await?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, Value::Null)).unwrap())
+    answer(&id, &())
 }
 
 // =============================================================================
@@ -780,7 +793,7 @@ async fn handle_review_status<
     storage: &StorageD1<'_, B>,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let _auth = auth.ok_or_else(|| {
         Error::ValidationError("reviewStatus requires authentication".to_string())
     })?;
@@ -791,7 +804,7 @@ async fn handle_review_status<
         .map_err(|e| Error::InternalError(e.to_string()))?;
 
     let result = serde_json::json!({ "status_synced": count });
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 // =============================================================================
@@ -805,7 +818,7 @@ async fn handle_list_certificates<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("listCertificates requires authentication".to_string())
     })?;
@@ -814,8 +827,7 @@ async fn handle_list_certificates<
     let args_val = extract_args(&params, true);
     let args: FindCertificatesArgs = serde_json::from_value(args_val)?;
     let result = storage.list_certificates(user_id, args).await?;
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 async fn handle_insert_certificate<
@@ -825,7 +837,7 @@ async fn handle_insert_certificate<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("insertCertificate requires authentication".to_string())
     })?;
@@ -834,8 +846,7 @@ async fn handle_insert_certificate<
     let args_val = extract_args(&params, true);
     let args: InsertCertificateArgs = serde_json::from_value(args_val)?;
     let result = storage.insert_certificate(user_id, args).await?;
-    let result_val = serde_json::to_value(&result)?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+    answer(&id, &result)
 }
 
 /// `insertCertificateAuth(auth, certificate)`, the reference's name for
@@ -849,17 +860,14 @@ async fn handle_insert_certificate_auth<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("insertCertificateAuth requires authentication".to_string())
     })?;
     let (user_id, _auth) = storage.resolve_auth(auth).await?;
     let args: InsertCertificateArgs = serde_json::from_value(extract_args(&params, true))?;
     let result = storage.insert_certificate(user_id, args).await?;
-    Ok(serde_json::to_value(JsonRpcResponse::success(
-        id,
-        serde_json::json!(result.certificate.certificate_id),
-    ))?)
+    answer(&id, &result.certificate.certificate_id)
 }
 
 async fn handle_relinquish_certificate<
@@ -869,7 +877,7 @@ async fn handle_relinquish_certificate<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("relinquishCertificate requires authentication".to_string())
     })?;
@@ -879,7 +887,7 @@ async fn handle_relinquish_certificate<
     let args: RelinquishCertificateArgs = serde_json::from_value(args_val)?;
     let relinquished = storage.relinquish_certificate(user_id, args).await?;
     let result = relinquish_answer(relinquished);
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 // =============================================================================
@@ -893,7 +901,7 @@ async fn handle_relinquish_output<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("relinquishOutput requires authentication".to_string())
     })?;
@@ -903,7 +911,7 @@ async fn handle_relinquish_output<
     let args: RelinquishOutputArgs = serde_json::from_value(args_val)?;
     let relinquished = storage.relinquish_output(user_id, args).await?;
     let result = relinquish_answer(relinquished);
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 /// G1 — atomic UTXO reservation. Params: `[auth, {basket, outputs, ttlSeconds?}]`.
@@ -917,7 +925,7 @@ async fn handle_reserve_outputs<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("reserveOutputs requires authentication".to_string())
     })?;
@@ -927,7 +935,7 @@ async fn handle_reserve_outputs<
     let args: ReserveOutputsArgs = serde_json::from_value(args_val)?;
     let reserved = storage.reserve_outputs(user_id, args).await?;
     let result = serde_json::json!({ "reserved": reserved });
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 /// G1 — release reservations. Params: `[auth, {basket, outputs}]`.
@@ -939,7 +947,7 @@ async fn handle_unreserve_outputs<
     params: Value,
     id: Value,
     auth: Option<&AuthId>,
-) -> Result<Value, Error> {
+) -> Result<String, Error> {
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("unreserveOutputs requires authentication".to_string())
     })?;
@@ -949,7 +957,7 @@ async fn handle_unreserve_outputs<
     let args: UnreserveOutputsArgs = serde_json::from_value(args_val)?;
     let unreserved = storage.unreserve_outputs(user_id, args).await?;
     let result = serde_json::json!({ "unreserved": unreserved });
-    Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
+    answer(&id, &result)
 }
 
 #[cfg(test)]
@@ -1014,17 +1022,24 @@ mod settings_tests {
         assert_eq!(read.dbtype.as_deref(), Some("SQLite"));
     }
 
+    /// `createAction`'s answer as the response carries it.
+    fn create_action_result(result: Value) -> Value {
+        let result = serde_json::from_value(result).unwrap();
+        let text = create_action_answer(result, false, &json!(7)).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["result"].take()
+    }
+
     #[test]
     fn create_action_inputs_carry_type_beside_input_type() {
-        let answer = with_input_type(json!({"reference": "r", "inputs": [
+        let answer = create_action_result(json!({"reference": "r", "inputs": [
             {"vin": 0, "inputType": "P2PKH"}, {"vin": 1, "inputType": ""}
         ]}));
         assert_eq!(answer["inputs"][0]["type"], "P2PKH");
         assert_eq!(answer["inputs"][0]["inputType"], "P2PKH");
         assert_eq!(answer["inputs"][1]["type"], "");
         assert_eq!(
-            with_input_type(json!({"inputs": []})),
-            json!({"inputs": []})
+            create_action_result(json!({"inputs": []}))["inputs"],
+            json!([])
         );
     }
 
@@ -1365,11 +1380,12 @@ mod tests {
 #[cfg(test)]
 mod source_transaction_tests {
     use super::{
-        bytes_json_len, wants_source_transactions, with_source_transactions,
-        MAX_FILLED_RESPONSE_BYTES,
+        bytes_json_len, create_action_answer, wants_source_transactions, MAX_FILLED_RESPONSE_BYTES,
     };
     use crate::door::bounds::{json_len, MAX_RESPONSE_BYTES};
-    use crate::json_rpc::JsonRpcResponse;
+    use crate::types::{
+        StorageCreateActionResult, StorageCreateTransactionInput, StorageProvidedBy,
+    };
     use bsv_sdk::transaction::Beef;
     use serde_json::{json, Value};
 
@@ -1402,33 +1418,43 @@ mod source_transaction_tests {
             .id()
     }
 
-    /// An answer as `createAction` gives it: one input per transaction in
-    /// `spent`, each `sourceTransaction` null, the input BEEF holding
+    /// A result as `createAction` gives it: one input per transaction in
+    /// `spent`, each `sourceTransaction` none, the input BEEF holding
     /// `held`.
-    fn answer(spent: &[&[u8]], held: &[&[u8]]) -> Value {
+    fn result(spent: &[&[u8]], held: &[&[u8]]) -> StorageCreateActionResult {
         let mut beef = Beef::new();
         for raw in held {
             beef.merge_raw_tx(raw.to_vec(), None).unwrap();
         }
-        let inputs: Vec<Value> = spent
-            .iter()
-            .enumerate()
-            .map(|(vin, raw)| {
-                json!({ "vin": vin, "sourceTxid": txid_of(raw), "sourceVout": 0,
-                    "sourceSatoshis": 1000, "sourceLockingScript": "51",
-                    "sourceTransaction": null, "unlockingScriptLength": 106,
-                    "providedBy": "storage", "inputType": "P2PKH", "type": "P2PKH" })
-            })
-            .collect();
-        json!({ "inputBeef": beef.to_binary().unwrap(), "inputs": inputs,
-            "outputs": [], "derivationPrefix": "cHJlZml4", "version": 1,
-            "lockTime": 0, "reference": "cmVmZXJlbmNl" })
+        StorageCreateActionResult {
+            input_beef: Some(beef.to_binary().unwrap()),
+            inputs: spent
+                .iter()
+                .enumerate()
+                .map(|(vin, raw)| StorageCreateTransactionInput {
+                    vin: vin as u32,
+                    source_txid: txid_of(raw),
+                    source_satoshis: 1000,
+                    source_locking_script: "51".into(),
+                    unlocking_script_length: 106,
+                    provided_by: StorageProvidedBy::Storage,
+                    input_type: "P2PKH".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            derivation_prefix: "cHJlZml4".into(),
+            reference: "cmVmZXJlbmNl".into(),
+            ..Default::default()
+        }
     }
 
-    fn response_len(answer: &Value, id: &Value) -> u64 {
-        json_len(
-            &serde_json::to_value(JsonRpcResponse::success(id.clone(), answer.clone())).unwrap(),
-        )
+    /// The response's text, its source transactions asked for or not.
+    fn respond(result: StorageCreateActionResult, fill: bool, id: &Value) -> String {
+        create_action_answer(result, fill, id).unwrap()
+    }
+
+    fn parsed(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
     }
 
     #[test]
@@ -1455,23 +1481,20 @@ mod source_transaction_tests {
     #[test]
     fn every_input_carries_its_source_transaction() {
         let (a, b) = (raw_tx(1, 30, 0x51), raw_tx(2, 40, 0x52));
-        let before = answer(&[&a, &b], &[&a, &b]);
-        let after = with_source_transactions(before.clone(), &json!(7));
-        assert_eq!(
-            after["inputs"][0]["sourceTransaction"],
-            Value::from(a.clone())
-        );
-        assert_eq!(
-            after["inputs"][1]["sourceTransaction"],
-            Value::from(b.clone())
-        );
+        let id = json!(7);
+        let before = parsed(&respond(result(&[&a, &b], &[&a, &b]), false, &id));
+        let after = parsed(&respond(result(&[&a, &b], &[&a, &b]), true, &id));
+        let inputs = &after["result"]["inputs"];
+        assert_eq!(inputs[0]["sourceTransaction"], Value::from(a.clone()));
+        assert_eq!(inputs[1]["sourceTransaction"], Value::from(b.clone()));
         let mut back = after.clone();
-        for input in back["inputs"].as_array_mut().unwrap() {
+        for input in back["result"]["inputs"].as_array_mut().unwrap() {
             input["sourceTransaction"] = Value::Null;
         }
         assert_eq!(back, before, "only sourceTransaction moves");
         // This estate's toolbox reads the member as an optional byte array.
-        let read: crate::types::StorageCreateActionResult = serde_json::from_value(after).unwrap();
+        let read: StorageCreateActionResult =
+            serde_json::from_value(after["result"].clone()).unwrap();
         assert_eq!(read.inputs[0].source_transaction.as_deref(), Some(&a[..]));
     }
 
@@ -1480,12 +1503,17 @@ mod source_transaction_tests {
     #[test]
     fn an_input_not_held_leaves_every_member_null() {
         let (a, b) = (raw_tx(1, 30, 0x51), raw_tx(2, 40, 0x52));
-        let before = answer(&[&a, &b], &[&a]);
-        assert_eq!(with_source_transactions(before.clone(), &json!(7)), before);
-        let no_beef = json!({ "inputBeef": null, "inputs": before["inputs"].clone() });
+        let id = json!(7);
+        let unfilled = respond(result(&[&a, &b], &[&a]), false, &id);
+        assert_eq!(respond(result(&[&a, &b], &[&a]), true, &id), unfilled);
+        assert!(parsed(&unfilled)["result"]["inputs"][0]["sourceTransaction"].is_null());
+        let no_beef = || StorageCreateActionResult {
+            input_beef: None,
+            ..result(&[&a, &b], &[&a, &b])
+        };
         assert_eq!(
-            with_source_transactions(no_beef.clone(), &json!(7)),
-            no_beef
+            respond(no_beef(), true, &id),
+            respond(no_beef(), false, &id)
         );
     }
 
@@ -1517,17 +1545,19 @@ mod source_transaction_tests {
     #[test]
     fn filled_up_to_the_fills_bound_and_none_past_it() {
         // About 200 KB written as "255," per byte: some 800 KB in
-        // `inputBeef` and as much again once filled, near the 2 MiB bound.
+        // `inputBeef` and as much again once filled, under the bound.
         let a = raw_tx(1, 200_000, 0xff);
         let id = json!(7);
-        let pad = |mut v: Value, n: usize| {
-            v["derivationPrefix"] = Value::from("x".repeat(n));
-            v
+        let padded = |n: usize| StorageCreateActionResult {
+            derivation_prefix: "x".repeat(n),
+            ..result(&[&a], &[&a])
         };
-        let base = answer(&[&a], &[&a]);
-        let first = with_source_transactions(pad(base.clone(), 0), &id);
-        assert!(first["inputs"][0]["sourceTransaction"].is_array(), "filled");
-        let filled_len = response_len(&first, &id);
+        let first = respond(padded(0), true, &id);
+        assert!(
+            parsed(&first)["result"]["inputs"][0]["sourceTransaction"].is_array(),
+            "filled"
+        );
+        let filled_len = first.len() as u64;
         assert!(
             filled_len < MAX_FILLED_RESPONSE_BYTES,
             "the transaction alone fits"
@@ -1535,21 +1565,59 @@ mod source_transaction_tests {
         let at = (MAX_FILLED_RESPONSE_BYTES - filled_len) as usize;
 
         // (Compared with `assert!`: a failure would print megabytes.)
-        let fits = with_source_transactions(pad(base.clone(), at), &id);
-        assert_eq!(response_len(&fits, &id), MAX_FILLED_RESPONSE_BYTES);
-        let got: Vec<u8> =
-            serde_json::from_value(fits["inputs"][0]["sourceTransaction"].clone()).unwrap();
+        let fits = respond(padded(at), true, &id);
+        assert_eq!(fits.len() as u64, MAX_FILLED_RESPONSE_BYTES);
+        let got: Vec<u8> = serde_json::from_value(
+            parsed(&fits)["result"]["inputs"][0]["sourceTransaction"].take(),
+        )
+        .unwrap();
         assert_eq!(
             (got.len(), got == a),
             (a.len(), true),
             "filled at the bound"
         );
 
-        let over = pad(base.clone(), at + 1);
+        let over = respond(padded(at + 1), true, &id);
         assert!(
-            with_source_transactions(over.clone(), &id) == over,
+            over == respond(padded(at + 1), false, &id),
             "unchanged past the bound"
         );
-        assert!(over["inputs"][0]["sourceTransaction"].is_null());
+        assert!(parsed(&over)["result"]["inputs"][0]["sourceTransaction"].is_null());
+    }
+
+    /// The answer's text is the one written before 0.8.1, when the result
+    /// was a JSON value first: each input's `type` set beside `inputType`,
+    /// filled or not, every member in key order.
+    #[test]
+    fn the_answer_is_the_text_written_before() {
+        let (a, b) = (raw_tx(1, 30, 0x51), raw_tx(2, 40, 0x52));
+        let id = json!("an id");
+        for fill in [false, true] {
+            let mut typed = result(&[&a, &b], &[&a, &b]);
+            typed.outputs = vec![serde_json::from_value(json!({
+                "vout": 0, "satoshis": 5, "lockingScript": "76a9", "providedBy": "you-and-storage",
+                "purpose": null, "derivationSuffix": "s", "basket": null, "tags": ["t"],
+                "outputDescription": "o", "customInstructions": null
+            }))
+            .unwrap()];
+            typed.no_send_change_output_vouts = Some(vec![0]);
+            let mut before = serde_json::to_value(&typed).unwrap();
+            for (input, raw) in before["inputs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip([&a, &b])
+            {
+                input["type"] = input["inputType"].clone();
+                if fill {
+                    input["sourceTransaction"] = Value::from(raw.clone());
+                }
+            }
+            let before = serde_json::to_string(
+                &json!({"jsonrpc": "2.0", "result": before, "id": id.clone()}),
+            )
+            .unwrap();
+            assert_eq!(respond(typed, fill, &id), before, "filled {fill}");
+        }
     }
 }

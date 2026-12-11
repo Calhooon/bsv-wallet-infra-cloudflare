@@ -72,23 +72,25 @@ pub fn json_len(value: &Value) -> u64 {
     count.0
 }
 
-/// The answer as it goes out: `result` within the bound, or the reference's
-/// `413 -32005` naming the request's `id` (`StorageServer.ts:666-668, 737-746`).
-pub fn bound_response(result: Value, id: &Value) -> (u16, Value) {
-    if json_len(&result) > MAX_RESPONSE_BYTES {
-        return (
-            413,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": -32005,
-                    "message": "The requested response exceeds the configured service limit."
-                },
-                "id": id,
-            }),
-        );
+/// The response as it goes out: its text within the bound, or the
+/// reference's `413 -32005` naming the request's `id`
+/// (`StorageServer.ts:666-668, 737-746`).
+pub fn bound_response(text: String, id: &Value) -> (u16, String) {
+    if text.len() as u64 > MAX_RESPONSE_BYTES {
+        drop(text);
+        let refusal = serde_json::json!({
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32005,
+                "message": "The requested response exceeds the configured service limit."
+            },
+            "id": id,
+        });
+        // A value of texts and numbers, which always writes.
+        let text = crate::json_text::to_string(&refusal).expect("a refusal's text");
+        return (413, text);
     }
-    (200, result)
+    (200, text)
 }
 
 /// The array and nesting budget over the whole parameters
@@ -171,13 +173,19 @@ mod tests {
 
     #[test]
     fn a_response_over_the_bound_is_413_minus_32005() {
-        let small = json!({"jsonrpc": "2.0", "result": 1, "id": 7});
+        let text = |v: &Value| serde_json::to_string(v).unwrap();
+        let small = text(&json!({"jsonrpc": "2.0", "result": 1, "id": 7}));
         assert_eq!(bound_response(small.clone(), &json!(7)), (200, small));
-        let big = json!({"result": "x".repeat(MAX_RESPONSE_BYTES as usize)});
+        let big = text(&json!({"result": "x".repeat(MAX_RESPONSE_BYTES as usize)}));
         let (status, body) = bound_response(big, &json!(7));
         assert_eq!(status, 413);
+        let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["error"]["code"], -32005);
         assert_eq!(body["id"], 7);
+        // At the bound, the response goes out; one byte past it, it does not.
+        let at = "x".repeat(MAX_RESPONSE_BYTES as usize);
+        assert_eq!(bound_response(at.clone(), &json!(7)).0, 200);
+        assert_eq!(bound_response(at + "x", &json!(7)).0, 413);
     }
 
     #[test]

@@ -4,6 +4,27 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.1, unreleased: answers written from their types
+
+### Changed
+
+- **Every answer is written from its result's type straight to the
+  response's text**, through one path for every method (`dispatch::answer`,
+  `json_text`): a byte field's numbers (`inputBeef`, `sourceTransaction`,
+  `BEEF`, `competingBeef`, `rawTx`) go into the text as they are written,
+  and an answer's peak memory is bounded by a small multiple of its length
+  (at the 8 MiB response bound, at most 30 MiB from the method's result to
+  the signed response in the counted model: `tests/beef_measure.rs`,
+  `every_answer_that_carries_bytes_stays_under_the_ceiling`). The text is
+  the one written before, byte for byte, every object's members in key
+  order; a caller meets nothing new.
+- **A sign-later `createAction` is filled up to the response bound.** The
+  fill's own bound, `MAX_FILLED_RESPONSE_BYTES`, is the 8 MiB response
+  bound (it was 2 MiB): a `createAction` with `isSignAction` and
+  `includeAllSourceTransactions` whose filled response is within 8 MiB
+  carries every input's `sourceTransaction`; past it, every one is `null`,
+  as before. The decision is still arithmetic first, all or none.
+
 ## 0.8.0, 2026-12-12: bsv-rs 0.9.8 and bsv-middleware-cloudflare 0.8.1
 
 ### Changed

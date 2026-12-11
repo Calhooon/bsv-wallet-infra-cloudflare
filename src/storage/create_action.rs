@@ -21,10 +21,21 @@ use crate::types::{
 use bsv_sdk::transaction::{Beef, MerklePath, Txid};
 use bsv_sdk::wallet::CreateActionArgs;
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 use super::StorageD1;
+
+/// `getBeefForTxid`'s answer: the transaction and its BRC-74 merkle path as
+/// stored, each a hex text, and whether it is proven.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeefForTxid {
+    pub txid: String,
+    pub raw_tx: String,
+    pub merkle_path: Option<String>,
+    pub proven: bool,
+}
 
 // =============================================================================
 // Constants
@@ -902,16 +913,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// data — the lookup is deliberately NOT user-scoped (auth still gates
     /// the RPC itself). No network fallback: this reports what the wallet
     /// KNOWS; absence is an honest answer, not a trigger for side effects.
-    pub(crate) async fn get_beef_for_txid(&self, txid: &str) -> Result<Option<serde_json::Value>> {
+    pub(crate) async fn get_beef_for_txid(&self, txid: &str) -> Result<Option<BeefForTxid>> {
         let Some(data) = self.get_tx_with_proof(txid).await? else {
             return Ok(None);
         };
-        Ok(Some(serde_json::json!({
-            "txid": txid,
-            "rawTx": hex::encode(&data.raw_tx),
-            "merklePath": data.merkle_path.as_ref().map(hex::encode),
-            "proven": data.merkle_path.is_some(),
-        })))
+        Ok(Some(BeefForTxid {
+            txid: txid.to_string(),
+            raw_tx: hex::encode(&data.raw_tx),
+            merkle_path: data.merkle_path.as_ref().map(hex::encode),
+            proven: data.merkle_path.is_some(),
+        }))
     }
 
     pub(crate) async fn build_input_beef(&self, input_txids: &[String]) -> Result<Option<Vec<u8>>> {
