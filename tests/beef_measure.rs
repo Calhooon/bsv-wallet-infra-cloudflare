@@ -7,8 +7,9 @@
 //! 1. the estimate at or over the measured heap of `Beef::from_binary` and
 //!    `Beef::sort_txs` on every family of `support/beef_shapes.rs` at sizes
 //!    from 10 KB to 1.5 MB and at the payment figure, the BUMP families at
-//!    the sizes between, on random valid BEEFs (V1, V2, AtomicBEEF), and on a
-//!    pair merged as processAction merges it;
+//!    the sizes between, on random valid BEEFs (V1, V2, AtomicBEEF), on a
+//!    pair merged as processAction merges it, and on BEEFs of distinct hashed
+//!    leaves just past each growth of the reader's index of them;
 //! 2. each door's request under the ceiling, through the steps the Worker takes
 //!    for it: the body, the JSON-RPC parse, the argument's clone and decode,
 //!    then, for `internalizeAction`, the measure, the parse, its clone and
@@ -1023,4 +1024,94 @@ fn an_output_count_reserves_no_more_than_the_bytes_hold() {
             raw.len()
         );
     }
+}
+
+/// One BUMP at `height` whose level 0 is `n` hashed leaves in a row from
+/// offset 0, each a hash of its own (`first` the first, where given), as tall
+/// as they need; where a level's row is odd, the duplicate that pairs its
+/// last node.
+fn hashed_row(height: u64, n: u64, first: Option<[u8; 32]>) -> Vec<u8> {
+    let mut level0: Vec<(u64, u8, [u8; 32])> = (0..n)
+        .map(|k| {
+            let mut h = [0x5Au8; 32];
+            h[..8].copy_from_slice(&height.to_le_bytes());
+            h[8..16].copy_from_slice(&k.to_le_bytes());
+            (k, 2u8, if k == 0 { first.unwrap_or(h) } else { h })
+        })
+        .collect();
+    if n > 1 && n % 2 == 1 {
+        level0.push((n, 1, [0u8; 32]));
+    }
+    let tall = 64 - n.saturating_sub(1).leading_zeros();
+    let mut levels = vec![level0];
+    let mut row = n;
+    for _ in 1..tall {
+        row = row.div_ceil(2);
+        levels.push(if row % 2 == 1 && row > 1 {
+            vec![(row, 1u8, [0u8; 32])]
+        } else {
+            Vec::new()
+        });
+    }
+    bump(height, &levels)
+}
+
+/// A BEEF of `leaves` distinct hashed leaves at level 0, `per_bump` to a
+/// BUMP (the last BUMP the rest), each BUMP at a height of its own, over one
+/// proven transaction whose txid is the first leaf; the BEEF and its BUMPs.
+fn hashed_leaves_beef(leaves: u64, per_bump: u64) -> (Vec<u8>, u64) {
+    let r = root(&[0], 0);
+    let bumps: Vec<Vec<u8>> = (0..leaves.div_ceil(per_bump))
+        .map(|b| {
+            let n = per_bump.min(leaves - b * per_bump);
+            hashed_row(1 + b, n, (b == 0).then(|| id(&r)))
+        })
+        .collect();
+    let count = bumps.len() as u64;
+    (beef(V2, &bumps, &[Entry::Proven(0, r)]), count)
+}
+
+/// The reader indexes each distinct hashed leaf once, in a table that grows
+/// when its entries pass seven eighths of its 2^k buckets. Just past each
+/// growth for k from 12 to 17, and at 449 BUMPs of 256 leaves, in many BUMPs
+/// of 256 leaves and in one BUMP of them all, the estimate is at or over the
+/// parse's heap, and where the estimate is within the budget, so is the parse.
+#[test]
+fn the_estimate_bounds_the_parse_just_past_each_table_growth() {
+    let _one = lock();
+    let mut totals: Vec<u64> = (12..=17u32).map(|k| (7u64 << (k - 3)) + 1).collect();
+    totals.push(449 * 256);
+    let mut worst = f64::MAX;
+    for leaves in totals {
+        for per_bump in [256, leaves] {
+            let (bytes, bumps) = hashed_leaves_beef(leaves, per_bump);
+            let name = format!("{leaves} hashed leaves in {bumps} BUMPs");
+            let m = measure(&bytes);
+            assert!(m.readable, "{name}: the measure reads the whole BEEF");
+            let (parsed, peak) = parse_peak(&bytes);
+            assert!(parsed, "{name}: the BEEF parses");
+            let est = estimate(&m.counts);
+            let ratio = est as f64 / peak as f64;
+            println!(
+                "growth case: leaves {leaves}, BUMPs {bumps}, {} bytes, estimate {est} ({:.2} MiB), parse {peak} ({:.2} MiB), {ratio:.3}x",
+                bytes.len(),
+                mib(est),
+                mib(peak as u64)
+            );
+            assert!(
+                est >= peak as u64,
+                "{name} at {} bytes: the estimate {est} and the parse's {peak}",
+                bytes.len()
+            );
+            if est <= PARSE_BUDGET {
+                assert!(
+                    peak as u64 <= PARSE_BUDGET,
+                    "{name} at {} bytes: the estimate {est} within the budget, the parse's {peak} over it",
+                    bytes.len()
+                );
+            }
+            worst = worst.min(ratio);
+        }
+    }
+    println!("growth cases: the estimate over the parse at least {worst:.3}x");
 }
