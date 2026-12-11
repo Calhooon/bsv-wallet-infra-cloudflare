@@ -323,11 +323,12 @@ print(json.dumps(statements))
     }
   }
 
-  // 1d. A subject of exactly 64 bytes is taken as unproven, whatever BUMP its
-  // entry names (the library's rule, GHSA-jjhc-7hvh-c3hm): at rest with its
-  // entry naming the parent's BUMP, and inline carried by a BUMP of its own,
-  // its parent along. Each is recorded unproven, posted, and left to the
-  // monitor with a request; no proof is stored.
+  // 1d. A subject of exactly 64 bytes carried by a BUMP of its own, its
+  // parent along, is taken as unproven (the library's rule,
+  // GHSA-jjhc-7hvh-c3hm), at rest and inline: recorded unproven, posted, and
+  // left to the monitor with a request; no proof is stored. One whose entry
+  // names a BUMP that does not carry it (the parent's) is refused, as an
+  // entry of any other length is (bsv-rs 0.9), and nothing is written.
   {
     const SUBJECT_HEIGHT = HEIGHT + 2
     // One input (funding:0, an empty unlock), one output of `sats` locked by
@@ -344,17 +345,36 @@ print(json.dumps(statements))
     const beefOf = (id, bumps, entries) => Buffer.concat([
       u32(0x01010101), id, u32(0xefbe0002), varint(bumps.length), ...bumps, varint(entries.length), ...entries,
     ])
-    const atRestSubject = tx64(1000)
-    const atRestBeef = beefOf(atRestSubject.id, [parentBump],
-      [parentEntry, Buffer.concat([Buffer.from([1, 0]), atRestSubject.raw])])
-    const inlineSubject = tx64(999)
     const sibling = Buffer.alloc(32, 0x5a)
-    const ownBump = Buffer.concat([varint(SUBJECT_HEIGHT), Buffer.from([1, 2, 0, 2]), inlineSubject.id, Buffer.from([1, 0]), sibling])
-    rootAt.set(SUBJECT_HEIGHT, sha256d(Buffer.concat([inlineSubject.id, sibling])))
-    const inlineBeef = beefOf(inlineSubject.id, [parentBump, ownBump],
-      [parentEntry, Buffer.concat([Buffer.from([1, 1]), inlineSubject.raw])])
+    const ownBump = (subject, height) => {
+      rootAt.set(height, sha256d(Buffer.concat([subject.id, sibling])))
+      return Buffer.concat([varint(height), Buffer.from([1, 2, 0, 2]), subject.id, Buffer.from([1, 0]), sibling])
+    }
+    const carried64 = (subject, height) => beefOf(subject.id, [parentBump, ownBump(subject, height)],
+      [parentEntry, Buffer.concat([Buffer.from([1, 1]), subject.raw])])
+    // The entry names the parent's BUMP, which does not carry the subject.
+    {
+      const subject = tx64(998)
+      const txid = display(subject.id)
+      const beef = beefOf(subject.id, [parentBump], [parentEntry, Buffer.concat([Buffer.from([1, 0]), subject.raw])])
+      for (const [form, beefArg] of [
+        ['at rest', async () => ({ beefAtRest: await upload('02aa/w82-64-false-claim.beef', beef) })],
+        ['inline', async () => ({ tx: beef.toString('hex') })],
+      ]) {
+        const r = await internalize(await beefArg(), `64 bytes, a BUMP that does not carry it, ${form}`)
+        assert.ok(r.error, `${form}: ${JSON.stringify(r).slice(0, 600)}`)
+        assert.equal(r.error.code, -32602, JSON.stringify(r.error))
+        if (form === 'at rest') assert.ok(r.error.message.includes('TxidNotInBump'), r.error.message)
+        assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE txid = ?').bind(txid).first('n'), 0)
+        say(`64 bytes naming a BUMP that does not carry it, ${form}: refused -32602 "${r.error.message.slice(0, 90)}"`)
+      }
+    }
+    const atRestSubject = tx64(1000)
+    const atRestBeef = carried64(atRestSubject, SUBJECT_HEIGHT + 1)
+    const inlineSubject = tx64(999)
+    const inlineBeef = carried64(inlineSubject, SUBJECT_HEIGHT)
     for (const [form, subject, beefArg] of [
-      ['at rest, its entry naming the parent\'s BUMP', atRestSubject, async () => ({ beefAtRest: await upload('02aa/w82-64-at-rest.beef', atRestBeef) })],
+      ['at rest, a BUMP of its own', atRestSubject, async () => ({ beefAtRest: await upload('02aa/w82-64-at-rest.beef', atRestBeef) })],
       ['inline, a BUMP of its own', inlineSubject, async () => ({ tx: inlineBeef.toString('hex') })],
     ]) {
       const txid = display(subject.id)

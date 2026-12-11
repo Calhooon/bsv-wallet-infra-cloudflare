@@ -172,6 +172,16 @@ try {
       await abortA(r)
     }
   })
+  await check('n5 createAction names one of the wallet\'s own change outputs: taken, the named coin its one input and locked; the abort frees it (docs/DIVERGENCES.md row 18)', async () => {
+    const named = await coinA(6007, 1000)
+    const row = await w.db.prepare('SELECT change, purpose, provided_by FROM outputs WHERE txid = ? AND vout = 0 AND user_id = ?').bind(named.txid, userA).first()
+    assert.deepEqual({ ...row }, { change: 1, purpose: 'change', provided_by: 'storage' })
+    const r = await createA([named], 800, { namedInputsOnly: true })
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual(sourcesOf(r), [named.outpoint])
+    assert.equal((await coinRowA(named)).spendable, 0)
+    await abortA(r)
+    assert.deepEqual(await coinRowA(named), { spendable: 1, spent_by: null })
+  })
   // processAction's answer after its own send says what the broadcaster answered in the call.
   const processW = s => w.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
   const answerOf = r => ({ swr: (r.r ?? r).result.sendWithResults?.map(x => [x.txid, x.status]) ?? null, ndr: (r.r ?? r).result.notDelayedResults?.map(x => [x.txid, x.status]) ?? null })

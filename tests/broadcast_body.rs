@@ -120,7 +120,10 @@ fn arc_is_handed_a_plain_beef_for_every_row() {
         let beef = Beef::from_binary(&read).unwrap_or_else(|e| panic!("{name}: {e}"));
         if plain.is_some() {
             let subject = atomic_subject(&bytes[..36]).unwrap();
-            if beef.find_txid(&subject).is_none() {
+            if beef
+                .find_txid(bsv_sdk::Txid::from_hex(&subject).unwrap())
+                .is_none()
+            {
                 failures.push(format!("{name}: the subject {subject} is not in the BEEF"));
             }
         }

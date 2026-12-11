@@ -402,12 +402,57 @@ async fn handle_create_action<
     let args_val = extract_args(&params, true);
     // `options.namedInputsOnly`, read from the request itself.
     let named_inputs_only = named_inputs_only(&args_val)?;
-    let args: CreateActionArgs = serde_json::from_value(args_val)?;
+    let args = create_action_args(args_val)?;
     let result = storage
         .create_action(user_id, args, named_inputs_only)
         .await?;
     let result_val = serde_json::to_value(&result)?;
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
+}
+
+/// The typed arguments of a `createAction` request, its members whose wire
+/// form differs between callers read in both forms.
+///
+/// `options.knownTxids` and `options.sendWith` name transactions as the
+/// reference writes them (64 hex digits each) or as callers on bsv-rs 0.8
+/// write them (an array of 32 byte numbers each, display order): an array is
+/// rewritten to its hex text, and the library's type reads the text. This
+/// server reads neither member's value; a malformed one is still refused.
+///
+/// `inputBEEF` is left out of the typed read: this server builds the input
+/// BEEF itself and has never read the member under that name, so its value,
+/// in any form, changes no answer.
+///
+/// The arguments are read named or positional (an array in the type's field
+/// order: `inputBEEF` second, `options` eighth; within positional options,
+/// `knownTxids` fourth and `sendWith` eighth).
+pub fn create_action_args(mut args_val: Value) -> Result<CreateActionArgs, Error> {
+    use crate::beef_at_rest::{member_mut, wire_bytes};
+    // Named, the member is taken out; positional (the second place), its
+    // place is left empty.
+    match &mut args_val {
+        Value::Object(args) => {
+            args.remove("inputBEEF");
+        }
+        Value::Array(places) => {
+            if let Some(place) = places.get_mut(1) {
+                *place = Value::Null;
+            }
+        }
+        _ => {}
+    }
+    if let Some(options) = member_mut(&mut args_val, "options", 7) {
+        for (at_member, member) in [(3, "knownTxids"), (7, "sendWith")] {
+            let ids = member_mut(options, member, at_member).and_then(Value::as_array_mut);
+            for (at, id) in ids.into_iter().flatten().enumerate() {
+                if id.is_array() {
+                    let bytes = wire_bytes(&format!("options.{member}[{at}]"), id)?;
+                    *id = Value::String(hex::encode(bytes));
+                }
+            }
+        }
+    }
+    Ok(serde_json::from_value(args_val)?)
 }
 
 /// `options.namedInputsOnly` of a `createAction` request: absent or `null`
@@ -659,6 +704,115 @@ mod tests {
 
     // Re-import the function under test. It's private, so we test via super.
     use super::extract_args;
+
+    // =========================================================================
+    // createAction's typed arguments, in both wire forms
+    // =========================================================================
+
+    const TXID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+
+    fn txid_as_numbers() -> Value {
+        let mut bytes = vec![0xaau8; 32];
+        bytes[31] = 0xab;
+        json!(bytes)
+    }
+
+    /// `options.knownTxids` and `options.sendWith` are read as hex texts (the
+    /// reference's form) and as arrays of 32 byte numbers (bsv-rs 0.8's).
+    #[test]
+    fn create_action_reads_txid_lists_in_both_wire_forms() {
+        for id in [json!(TXID), txid_as_numbers()] {
+            let args = super::create_action_args(json!({
+                "description": "an action",
+                "options": { "knownTxids": [id.clone()], "sendWith": [id.clone()] },
+            }))
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+            let options = args.options.expect("options");
+            for ids in [options.known_txids, options.send_with] {
+                let ids: Vec<String> = ids.expect("ids").iter().map(|t| t.to_string()).collect();
+                assert_eq!(ids, [TXID], "{id}");
+            }
+        }
+    }
+
+    /// A txid that is neither form, or an array holding a number that is no
+    /// byte, is refused.
+    #[test]
+    fn create_action_refuses_a_txid_of_neither_form() {
+        for (id, words) in [
+            (json!("aa"), "expected 32 bytes for txid, got 1"),
+            (json!([1, 2]), "expected 32 bytes for txid, got 2"),
+            (
+                json!([256]),
+                "options.sendWith[0]: element 0 is not a byte (an integer from 0 to 255)",
+            ),
+            (json!(7), "invalid type: integer `7`, expected a string"),
+        ] {
+            let err = super::create_action_args(json!({
+                "description": "an action",
+                "options": { "sendWith": [id.clone()] },
+            }))
+            .err()
+            .unwrap_or_else(|| panic!("{id}: accepted"));
+            assert!(err.to_string().contains(words), "{id}: {err}");
+        }
+    }
+
+    /// `inputBEEF` is not read: an array, a hex text and bytes that are none
+    /// change nothing of the arguments. The other members are read as before.
+    #[test]
+    fn create_action_leaves_input_beef_unread() {
+        for beef in [
+            json!([1, 0, 190, 239]),
+            json!("0100beef"),
+            json!([256]),
+            json!(null),
+        ] {
+            let args = super::create_action_args(json!({
+                "description": "an action",
+                "inputBEEF": beef.clone(),
+                "outputs": [{ "lockingScript": "76a914", "satoshis": 1000,
+                              "outputDescription": "an output" }],
+            }))
+            .unwrap_or_else(|e| panic!("{beef}: {e}"));
+            assert!(args.input_beef.is_none(), "{beef}");
+            assert_eq!(
+                args.outputs.expect("outputs")[0].locking_script,
+                [0x76, 0xa9, 0x14]
+            );
+        }
+    }
+
+    /// Positional arguments (an array in the type's field order) are read
+    /// the same way: `inputBEEF`, the second, unread in any form, and the
+    /// txid lists of named options in both forms.
+    #[test]
+    fn create_action_reads_positional_arguments_the_same_way() {
+        for beef in [json!([1, 0, 190, 239]), json!("0100beef"), json!(null)] {
+            for id in [json!(TXID), txid_as_numbers()] {
+                let args = super::create_action_args(json!([
+                    "an action",
+                    beef.clone(),
+                    null,
+                    [{ "lockingScript": "76a914", "satoshis": 1000,
+                       "outputDescription": "an output" }],
+                    null,
+                    null,
+                    null,
+                    { "knownTxids": [id.clone()], "sendWith": [id.clone()] },
+                ]))
+                .unwrap_or_else(|e| panic!("{beef} {id}: {e}"));
+                assert!(args.input_beef.is_none(), "{beef}");
+                assert_eq!(args.outputs.expect("outputs").len(), 1);
+                let options = args.options.expect("options");
+                for ids in [options.known_txids, options.send_with] {
+                    let ids: Vec<String> =
+                        ids.expect("ids").iter().map(|t| t.to_string()).collect();
+                    assert_eq!(ids, [TXID], "{id}");
+                }
+            }
+        }
+    }
 
     // =========================================================================
     // Auth method = true (listOutputs, listActions, internalizeAction, etc.)

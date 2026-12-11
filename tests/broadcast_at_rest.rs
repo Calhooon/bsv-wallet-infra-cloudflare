@@ -163,8 +163,9 @@ fn whole_load_peak(n: usize) -> (usize, usize) {
     let mut stored = Vec::new(); // BlobStore::get: the object's bytes
     ChainSource::atomic(n).read_to_end(&mut stored).unwrap();
     let mut beef = Beef::from_binary(&stored).expect("the BEEF parses");
-    beef.merge_raw_tx(hex::decode(&raw_hex).unwrap(), None);
-    let merged_hex = hex::encode(beef.to_binary());
+    beef.merge_raw_tx(hex::decode(&raw_hex).unwrap(), None)
+        .unwrap();
+    let merged_hex = hex::encode(beef.to_binary().unwrap());
     let body = serde_json::json!({ "rawTx": merged_hex }).to_string(); // arc.rs:442
     let posted = body.len();
     let peak = heap::peak_since(start);

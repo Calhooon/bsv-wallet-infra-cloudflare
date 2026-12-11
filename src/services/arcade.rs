@@ -142,9 +142,13 @@ pub fn beef_to_ef_batch(beef_hex: &str) -> std::result::Result<(Vec<EfTx>, Strin
 
     // txid → the BEEF's own parsed transaction, borrowed: an input's spent output is read
     // in place.
-    let txids: Vec<String> = beef.txs.iter().map(|btx| btx.txid()).collect();
-    let mut sources: HashMap<&str, &Transaction> = HashMap::with_capacity(beef.txs.len());
-    for (btx, txid) in beef.txs.iter().zip(&txids) {
+    let txids: Vec<String> = beef
+        .txs()
+        .iter()
+        .map(|btx| btx.txid().to_string())
+        .collect();
+    let mut sources: HashMap<&str, &Transaction> = HashMap::with_capacity(beef.txs().len());
+    for (btx, txid) in beef.txs().iter().zip(&txids) {
         if let Some(tx) = btx.tx() {
             sources.insert(txid.as_str(), tx);
         }
@@ -158,7 +162,7 @@ pub fn beef_to_ef_batch(beef_hex: &str) -> std::result::Result<(Vec<EfTx>, Strin
     let mut efs = Vec::new();
     let mut subject_txid = String::new();
 
-    for (btx, txid) in beef.txs.iter().zip(&txids) {
+    for (btx, txid) in beef.txs().iter().zip(&txids) {
         subject_txid = txid.clone();
 
         if btx.has_proof() {
@@ -194,14 +198,14 @@ pub fn beef_to_ef_batch(beef_hex: &str) -> std::result::Result<(Vec<EfTx>, Strin
 
     // An ATOMIC-framed BEEF declares its subject — prefer it, but only if it AGREES with the
     // dependency-order derivation; a disagreement is an inconsistent BEEF (fail closed).
-    if let Some(atomic) = &beef.atomic_txid {
-        if *atomic != subject_txid {
+    if let Some(atomic) = beef.atomic_txid.map(|t| t.to_string()) {
+        if atomic != subject_txid {
             return Err(format!(
                 "Arcade EF: AtomicBEEF declares subject {atomic} but the last tx in \
                  dependency order is {subject_txid} — inconsistent BEEF; STOP"
             ));
         }
-        subject_txid = atomic.clone();
+        subject_txid = atomic;
     }
     if let Some(e) = respent {
         return Err(e);
@@ -228,13 +232,13 @@ fn spent_outputs<'a>(
     txid: &str,
     sources: &HashMap<&'a str, &'a Transaction>,
 ) -> std::result::Result<Vec<Spend<'a>>, String> {
-    let mut held: Vec<(&'a str, &'a Transaction)> = Vec::with_capacity(tx.inputs.len());
-    for input in &tx.inputs {
+    let mut held: Vec<(&'a str, &'a Transaction)> = Vec::with_capacity(tx.inputs().len());
+    for input in tx.inputs() {
         let src_txid = input
             .source_txid
-            .as_deref()
+            .map(|t| t.to_string())
             .ok_or_else(|| format!("Arcade EF: input in {txid} has no source txid"))?;
-        let (&src_txid, &src) = sources.get_key_value(src_txid).ok_or_else(|| {
+        let (&src_txid, &src) = sources.get_key_value(src_txid.as_str()).ok_or_else(|| {
             format!("Arcade EF: source tx {src_txid} for {txid} not present in BEEF")
         })?;
         held.push((src_txid, src));
@@ -242,14 +246,14 @@ fn spent_outputs<'a>(
     let sdk = |e: bsv_sdk::Error| format!("Arcade EF: {txid}: {e:?}");
     let refusal = |words: &str| sdk(bsv_sdk::Error::TransactionError(words.to_string()));
     let mut spends = Vec::with_capacity(held.len());
-    for (input, (src_txid, src)) in tx.inputs.iter().zip(held) {
+    for (input, (src_txid, src)) in tx.inputs().iter().zip(held) {
         let src_txid_bytes = input.get_source_txid_bytes().map_err(sdk)?;
         let unlocking = input
             .unlocking_script
             .as_ref()
             .ok_or_else(|| refusal("unlockingScript is undefined"))?;
         let output = src
-            .outputs
+            .outputs()
             .get(input.source_output_index as usize)
             .ok_or_else(|| refusal("Source output index out of bounds"))?;
         spends.push(Spend {
@@ -268,10 +272,10 @@ fn spent_outputs<'a>(
 /// `Transaction::to_ef`.
 fn write_ef(tx: &Transaction, spends: &[Spend<'_>]) -> Vec<u8> {
     let mut writer = Writer::new();
-    writer.write_u32_le(tx.version);
+    writer.write_u32_le(tx.version());
     writer.write_bytes(&[0x00, 0x00, 0x00, 0x00, 0x00, 0xEF]);
-    writer.write_var_int(tx.inputs.len() as u64);
-    for (input, spend) in tx.inputs.iter().zip(spends) {
+    writer.write_var_int(tx.inputs().len() as u64);
+    for (input, spend) in tx.inputs().iter().zip(spends) {
         writer.write_bytes(&spend.src_txid_bytes);
         writer.write_u32_le(spend.vout);
         let unlocking = spend.unlocking.to_binary();
@@ -283,14 +287,14 @@ fn write_ef(tx: &Transaction, spends: &[Spend<'_>]) -> Vec<u8> {
         writer.write_var_int(lock.len() as u64);
         writer.write_bytes(&lock);
     }
-    writer.write_var_int(tx.outputs.len() as u64);
-    for output in &tx.outputs {
+    writer.write_var_int(tx.outputs().len() as u64);
+    for output in tx.outputs() {
         writer.write_u64_le(output.satoshis.unwrap_or(0));
         let script = output.locking_script.to_binary();
         writer.write_var_int(script.len() as u64);
         writer.write_bytes(&script);
     }
-    writer.write_u32_le(tx.lock_time);
+    writer.write_u32_le(tx.lock_time());
     writer.into_bytes()
 }
 
@@ -936,6 +940,11 @@ pub async fn fetch_tx_record(base_url: &str, txid: &str, budget: u64) -> Option<
 mod tests {
     use super::*;
     use bsv_sdk::primitives::{sha256d, to_hex};
+
+    fn tid(text: &str) -> bsv_sdk::Txid {
+        bsv_sdk::Txid::from_hex(text).unwrap()
+    }
+
     use bsv_sdk::script::LockingScript;
     use bsv_sdk::transaction::{MerklePath, MerklePathLeaf, TransactionInput};
 
@@ -1036,15 +1045,15 @@ mod tests {
         // Single-leaf block: the root IS the merkle root of its (synthetic) block.
         let bump = MerklePath::new_unchecked(
             842_000,
-            vec![vec![MerklePathLeaf::new_txid(0, root_txid.clone())]],
+            vec![vec![MerklePathLeaf::new_txid(0, tid(&root_txid))]],
         )
         .expect("single-leaf bump");
         let bump_index = beef.merge_bump(bump);
         // Merge OUT of dependency order — sort_txs must restore it.
-        beef.merge_raw_tx(child, None);
-        beef.merge_raw_tx(parent, None);
-        beef.merge_raw_tx(root, Some(bump_index));
-        let beef_hex = to_hex(&beef.to_binary());
+        beef.merge_raw_tx(child, None).unwrap();
+        beef.merge_raw_tx(parent, None).unwrap();
+        beef.merge_raw_tx(root, Some(bump_index)).unwrap();
+        let beef_hex = to_hex(&beef.to_binary().unwrap());
 
         let (efs, subject) = beef_to_ef_batch(&beef_hex).expect("converts");
         assert_eq!(subject, child_txid);
@@ -1104,21 +1113,21 @@ mod tests {
             let mut beef = Beef::new();
             let bump = MerklePath::new_unchecked(
                 842_000,
-                vec![vec![MerklePathLeaf::new_txid(0, root_txid.clone())]],
+                vec![vec![MerklePathLeaf::new_txid(0, tid(&root_txid))]],
             )
             .unwrap();
             let idx = beef.merge_bump(bump);
-            beef.merge_raw_tx(root, Some(idx));
-            beef.merge_raw_tx(child, None);
-            (to_hex(&beef.to_binary()), child_txid)
+            beef.merge_raw_tx(root, Some(idx)).unwrap();
+            beef.merge_raw_tx(child, None).unwrap();
+            (to_hex(&beef.to_binary().unwrap()), child_txid)
         };
 
         // Unlinked, the parser's tx cannot EF-serialize…
         let beef = Beef::from_hex(&beef_hex).unwrap();
         let unlinked = beef
-            .txs
+            .txs()
             .iter()
-            .find(|t| t.txid() == child_txid)
+            .find(|t| t.txid() == tid(&child_txid))
             .and_then(|t| t.tx())
             .expect("child parsed");
         assert!(
@@ -1146,13 +1155,13 @@ mod tests {
         let mut beef = Beef::new();
         let bump = MerklePath::new_unchecked(
             842_000,
-            vec![vec![MerklePathLeaf::new_txid(0, root_txid.clone())]],
+            vec![vec![MerklePathLeaf::new_txid(0, tid(&root_txid))]],
         )
         .unwrap();
         let idx = beef.merge_bump(bump);
-        beef.merge_raw_tx(root, Some(idx));
-        beef.merge_raw_tx(parent, None);
-        beef.merge_raw_tx(child, None);
+        beef.merge_raw_tx(root, Some(idx)).unwrap();
+        beef.merge_raw_tx(parent, None).unwrap();
+        beef.merge_raw_tx(child, None).unwrap();
         (beef, parent_txid, child_txid)
     }
 
@@ -1161,7 +1170,7 @@ mod tests {
         // ATOMIC framed for the true subject (the child): agrees with the dependency-order
         // derivation → accepted, subject = the atomic txid.
         let (mut beef, parent_txid, child_txid) = beef_with_unmined_parent_child();
-        let atomic_ok = to_hex(&beef.to_binary_atomic(&child_txid).unwrap());
+        let atomic_ok = to_hex(&beef.to_binary_atomic(tid(&child_txid)).unwrap());
         let (efs, subject) = beef_to_ef_batch(&atomic_ok).expect("consistent atomic converts");
         assert_eq!(subject, child_txid);
         assert_eq!(efs.len(), 2);
@@ -1175,7 +1184,7 @@ mod tests {
         let mut subject = bsv_sdk::primitives::from_hex(&parent2).unwrap();
         subject.reverse();
         framed.extend_from_slice(&subject);
-        framed.extend_from_slice(&beef2.to_binary());
+        framed.extend_from_slice(&beef2.to_binary().unwrap());
         let atomic_bad = to_hex(&framed);
         let err = beef_to_ef_batch(&atomic_bad).expect_err("inconsistent atomic must STOP");
         assert!(err.contains("inconsistent BEEF"), "{err}");
@@ -1195,9 +1204,9 @@ mod tests {
         // (EF needs its sats + lock; Arcade would reject the raw form anyway).
         let orphan = raw_tx(&"aa".repeat(32), 0, &[0x51], &[(1000, lock(0x22))]);
         let mut beef = Beef::new();
-        beef.merge_raw_tx(orphan, None);
-        let err =
-            beef_to_ef_batch(&to_hex(&beef.to_binary())).expect_err("missing source must STOP");
+        beef.merge_raw_tx(orphan, None).unwrap();
+        let err = beef_to_ef_batch(&to_hex(&beef.to_binary().unwrap()))
+            .expect_err("missing source must STOP");
         assert!(
             err.contains("not present in BEEF"),
             "the error names the gap: {err}"
@@ -1212,16 +1221,16 @@ mod tests {
         let mut beef =
             Beef::from_hex(beef_hex).map_err(|e| format!("Arcade EF: BEEF parse: {e:?}"))?;
         beef.sort_txs();
-        let mut tx_map: HashMap<String, Transaction> = HashMap::with_capacity(beef.txs.len());
-        for btx in &beef.txs {
+        let mut tx_map: HashMap<String, Transaction> = HashMap::with_capacity(beef.txs().len());
+        for btx in beef.txs() {
             if let Some(tx) = btx.tx() {
-                tx_map.insert(btx.txid(), tx.clone());
+                tx_map.insert(btx.txid().to_string(), tx.clone());
             }
         }
         let mut efs = Vec::new();
         let mut subject_txid = String::new();
-        for btx in &beef.txs {
-            let txid = btx.txid();
+        for btx in beef.txs() {
+            let txid = btx.txid().to_string();
             subject_txid = txid.clone();
             if btx.has_proof() {
                 continue;
@@ -1230,13 +1239,13 @@ mod tests {
                 format!("Arcade EF: txid-only entry {txid} has no transaction data")
             })?;
             let mut tx = tx.clone();
-            for input in &mut tx.inputs {
+            for input in tx.inputs_mut() {
                 if input.source_transaction.is_some() {
                     continue;
                 }
                 let src_txid = input
                     .source_txid
-                    .clone()
+                    .map(|t| t.to_string())
                     .ok_or_else(|| format!("Arcade EF: input in {txid} has no source txid"))?;
                 let src = tx_map.get(&src_txid).ok_or_else(|| {
                     format!("Arcade EF: source tx {src_txid} for {txid} not present in BEEF")
@@ -1248,16 +1257,41 @@ mod tests {
                 .map_err(|e| format!("Arcade EF: {txid}: {e:?}"))?;
             efs.push((txid, ef));
         }
-        if let Some(atomic) = &beef.atomic_txid {
-            if *atomic != subject_txid {
+        if let Some(atomic) = beef.atomic_txid.map(|t| t.to_string()) {
+            if atomic != subject_txid {
                 return Err(format!(
                     "Arcade EF: AtomicBEEF declares subject {atomic} but the last tx in \
                      dependency order is {subject_txid} — inconsistent BEEF; STOP"
                 ));
             }
-            subject_txid = atomic.clone();
+            subject_txid = atomic;
         }
         Ok((efs, subject_txid))
+    }
+
+    /// `beef`'s bytes with its entry for `txid` carried a second time, at the end
+    /// (written by hand: no door of a `Beef` holds one transaction twice).
+    fn carried_twice(beef: &mut Beef, txid: bsv_sdk::Txid) -> Vec<u8> {
+        let mut bytes = beef.to_binary().unwrap();
+        let Some(entry) = beef.txs().iter().find(|t| t.txid() == txid) else {
+            return bytes;
+        };
+        // The entry count: after the version, the BUMP count and the BUMPs.
+        let bumps: usize = beef
+            .bumps()
+            .iter()
+            .map(|b| b.to_binary().unwrap().len())
+            .sum();
+        let at = 4 + 1 + bumps;
+        assert!(
+            beef.bumps().len() < 253 && bytes[at] < 252,
+            "one-byte counts"
+        );
+        bytes[at] += 1;
+        let mut writer = Writer::new();
+        entry.to_writer(&mut writer, beef.version).unwrap();
+        bytes.extend(writer.into_bytes());
+        bytes
     }
 
     /// The linking path's batch with a repeated entry of one transaction kept once.
@@ -1482,15 +1516,15 @@ mod tests {
             proven: bool,
         ) -> usize {
             let mut tx = Transaction::new();
-            tx.version = if rng.chance(80) { 1 } else { 2 };
-            tx.lock_time = if rng.chance(70) { 0 } else { rng.next() as u32 };
+            tx.set_version(if rng.chance(80) { 1 } else { 2 });
+            tx.set_lock_time(if rng.chance(70) { 0 } else { rng.next() as u32 });
             for &(i, vout) in spends {
                 let source_txid = match self.txs.get(i) {
                     Some(src) => src.id(),
                     None => to_hex(&rng.bytes(32)),
                 };
-                tx.inputs.push(TransactionInput {
-                    source_txid: Some(source_txid),
+                tx.inputs_mut().push(TransactionInput {
+                    source_txid: Some(tid(&source_txid)),
                     source_output_index: vout,
                     unlocking_script: Some(
                         UnlockingScript::from_binary(&script_bytes(rng, 120)).unwrap(),
@@ -1504,7 +1538,7 @@ mod tests {
                 });
             }
             for _ in 0..outputs {
-                tx.outputs.push(TransactionOutput::new(
+                tx.outputs_mut().push(TransactionOutput::new(
                     rng.below(5_000_000_000),
                     LockingScript::from_binary(&script_bytes(rng, lock_max)).unwrap(),
                 ));
@@ -1540,7 +1574,7 @@ mod tests {
             }
             let mut beef = Beef::new();
             for i in order {
-                let txid = self.txs[i].id();
+                let txid = self.txs[i].txid();
                 if txid_only.contains(&i) {
                     beef.merge_txid_only(txid);
                 } else if self.proven[i] {
@@ -1550,9 +1584,10 @@ mod tests {
                     )
                     .unwrap();
                     let idx = beef.merge_bump(bump);
-                    beef.merge_raw_tx(self.txs[i].to_binary(), Some(idx));
+                    beef.merge_raw_tx(self.txs[i].to_binary(), Some(idx))
+                        .unwrap();
                 } else {
-                    beef.merge_raw_tx(self.txs[i].to_binary(), None);
+                    beef.merge_raw_tx(self.txs[i].to_binary(), None).unwrap();
                 }
             }
             beef
@@ -1574,7 +1609,7 @@ mod tests {
                 let outs = 1 + rng.below(3) as u32;
                 let mut prev = g.root(&mut rng, outs, lock_max);
                 for _ in 0..1 + rng.below(10) {
-                    let vout = rng.below(g.txs[prev].outputs.len() as u64) as u32;
+                    let vout = rng.below(g.txs[prev].outputs().len() as u64) as u32;
                     let proven = rng.chance(15);
                     let outs = 1 + rng.below(3) as u32;
                     prev = g.add(&mut rng, &[(prev, vout)], outs, lock_max, proven);
@@ -1642,7 +1677,7 @@ mod tests {
                 }
                 1 => {
                     // an output index past the source's outputs
-                    let vout = g.txs[last].outputs.len() as u32 + rng.below(3) as u32;
+                    let vout = g.txs[last].outputs().len() as u32 + rng.below(3) as u32;
                     g.add(&mut rng, &[(last, vout)], 1, lock_max, false);
                 }
                 2 => {
@@ -1658,11 +1693,11 @@ mod tests {
                 }
                 5 => {
                     // a second transaction spending an outpoint already spent
-                    let spender = g.txs.iter().rposition(|t| !t.inputs.is_empty());
+                    let spender = g.txs.iter().rposition(|t| !t.inputs().is_empty());
                     if let Some(s) = spender.filter(|&s| s > 0 && !g.proven[s]) {
-                        let input = &g.txs[s].inputs[0];
-                        let src = input.source_txid.clone().unwrap();
-                        if let Some(i) = g.txs.iter().position(|t| t.id() == src) {
+                        let input = &g.txs[s].inputs()[0];
+                        let src = input.source_txid.unwrap();
+                        if let Some(i) = g.txs.iter().position(|t| t.txid() == src) {
                             let vout = input.source_output_index;
                             g.add(&mut rng, &[(i, vout)], 1, lock_max, false);
                             g.double_spends = true;
@@ -1677,13 +1712,10 @@ mod tests {
         }
 
         let mut beef = g.beef(&mut rng, &txid_only);
-        if let Some(i) = repeat {
-            let txid = g.txs[i].id();
-            if let Some(entry) = beef.txs.iter().find(|t| t.txid() == txid).cloned() {
-                beef.txs.push(entry);
-            }
-        }
-        let mut bytes = beef.to_binary();
+        let mut bytes = match repeat {
+            Some(i) => carried_twice(&mut beef, g.txs[i].txid()),
+            None => beef.to_binary().unwrap(),
+        };
         if let Some(subject) = atomic {
             let mut framed = 0x0101_0101u32.to_le_bytes().to_vec();
             let mut id = bsv_sdk::primitives::from_hex(&subject).unwrap();
@@ -1739,15 +1771,7 @@ mod tests {
         let child_txid = g.txs[child].id();
 
         // a repeated entry: the linking path wrote it twice, the batch writes it once
-        let mut beef = g.beef(&mut rng, &[]);
-        let entry = beef
-            .txs
-            .iter()
-            .find(|t| t.txid() == child_txid)
-            .cloned()
-            .unwrap();
-        beef.txs.push(entry);
-        let beef_hex = to_hex(&beef.to_binary());
+        let beef_hex = to_hex(&carried_twice(&mut g.beef(&mut rng, &[]), tid(&child_txid)));
         let (linked, _) = linked_ef_batch(&beef_hex).unwrap();
         let (efs, subject) = beef_to_ef_batch(&beef_hex).unwrap();
         assert_eq!(linked.len(), 3);
@@ -1758,7 +1782,7 @@ mod tests {
         // a second transaction spending root:1: refused, naming it and the outpoint
         let again = g.add(&mut rng, &[(root, 1)], 1, 25, false);
         let again_txid = g.txs[again].id();
-        let beef_hex = to_hex(&g.beef(&mut rng, &[]).to_binary());
+        let beef_hex = to_hex(&g.beef(&mut rng, &[]).to_binary().unwrap());
         assert!(linked_ef_batch(&beef_hex).is_ok());
         let err = beef_to_ef_batch(&beef_hex).expect_err("a double spend in the batch");
         assert!(err.contains("which the batch already spends"), "{err}");
@@ -1771,7 +1795,7 @@ mod tests {
         // and any other error the BEEF carries is the one reported, in its own words
         let missing = g.add(&mut rng, &[(again, 0), (usize::MAX, 0)], 1, 25, false);
         let _ = missing;
-        let beef_hex = to_hex(&g.beef(&mut rng, &[]).to_binary());
+        let beef_hex = to_hex(&g.beef(&mut rng, &[]).to_binary().unwrap());
         let linked = linked_ef_batch(&beef_hex).expect_err("a missing source");
         assert_eq!(beef_to_ef_batch(&beef_hex).expect_err("the same"), linked);
         assert!(linked.contains("not present in BEEF"), "{linked}");

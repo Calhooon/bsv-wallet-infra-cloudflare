@@ -112,7 +112,8 @@ fn parse_peak(bytes: &[u8]) -> (bool, usize) {
 fn merge_peak(stored: &[u8], raw: &[u8]) -> usize {
     peak_of(|| {
         let mut beef = Beef::from_binary(stored).expect("the stored BEEF parses");
-        beef.merge_raw_tx(raw.to_vec(), None);
+        beef.merge_raw_tx(raw.to_vec(), None)
+            .expect("the signed transaction merges");
         beef.sort_txs();
     })
     .1
@@ -315,8 +316,9 @@ fn process_peak(body: &[u8], stored: &[u8]) -> (Outcome, usize) {
                 // The local script check's parse, then the merge and the conversion.
                 drop(Transaction::from_binary(raw));
                 let mut beef = Beef::from_binary(&input_beef).expect("the stored BEEF parses");
-                beef.merge_raw_tx(raw.to_vec(), None);
-                let merged = hex::encode(beef.to_binary());
+                beef.merge_raw_tx(raw.to_vec(), None)
+                    .expect("the signed transaction merges");
+                let merged = hex::encode(beef.to_binary().expect("the merged BEEF is written"));
                 drop(beef);
                 let _ = beef_to_ef_batch(&merged);
                 Outcome::Parsed

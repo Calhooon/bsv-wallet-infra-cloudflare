@@ -25,11 +25,11 @@ const SCRIPT_MEMORY_LIMIT: usize = 1_000_000;
 /// supported block era and both UTXO eras. Policy flags are never applied.
 /// A local resource refusal or absent input context is no consensus verdict.
 pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option<String> {
-    if tx.inputs.is_empty() || sources.len() != tx.inputs.len() {
+    if tx.inputs().is_empty() || sources.len() != tx.inputs().len() {
         return None;
     }
     let inputs: Vec<TxInput> = tx
-        .inputs
+        .inputs()
         .iter()
         .map(|i| {
             Some(TxInput {
@@ -41,7 +41,7 @@ pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option
         })
         .collect::<Option<_>>()?;
     let outputs: Vec<TxOutput> = tx
-        .outputs
+        .outputs()
         .iter()
         .map(|o| {
             Some(TxOutput {
@@ -50,7 +50,7 @@ pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option
             })
         })
         .collect::<Option<_>>()?;
-    for (vin, (input, source)) in tx.inputs.iter().zip(sources).enumerate() {
+    for (vin, (input, source)) in tx.inputs().iter().zip(sources).enumerate() {
         let mut refused = true;
         let mut reason = String::new();
         for era in [ProtocolEra::PostGenesis, ProtocolEra::PostChronicle] {
@@ -60,7 +60,7 @@ pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option
                     source_output_index: input.source_output_index,
                     source_satoshis: source.satoshis?,
                     locking_script: source.locking_script.clone(),
-                    transaction_version: tx.version as i32,
+                    transaction_version: tx.version() as i32,
                     other_inputs: inputs
                         .iter()
                         .enumerate()
@@ -71,7 +71,7 @@ pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option
                     input_index: vin,
                     unlocking_script: input.unlocking_script.as_ref()?.clone(),
                     input_sequence: input.sequence,
-                    lock_time: tx.lock_time,
+                    lock_time: tx.lock_time(),
                     memory_limit: Some(SCRIPT_MEMORY_LIMIT),
                     work_limit: None,
                 });
@@ -258,16 +258,17 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         let Ok(tx) = Transaction::from_binary(raw) else {
             return Ok(None);
         };
-        let mut sources = Vec::with_capacity(tx.inputs.len());
+        let mut sources = Vec::with_capacity(tx.inputs().len());
         #[derive(Deserialize)]
         struct Source {
             transaction_id: f64,
             raw_tx: String,
         }
-        for input in &tx.inputs {
-            let Some(txid) = input.source_txid.as_deref() else {
+        for input in tx.inputs() {
+            let Some(txid) = input.source_txid.map(|t| t.to_string()) else {
                 return Ok(None);
             };
+            let txid = txid.as_str();
             let row: Option<Source> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx FROM transactions WHERE txid = ? ORDER BY transaction_id LIMIT 1")
                 .bind(txid).fetch_optional(self.db).await?;
             let Some(row) = row else { return Ok(None) };
@@ -287,7 +288,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             if parent.id() != txid {
                 return Ok(None);
             }
-            let Some(output) = parent.outputs.get(input.source_output_index as usize) else {
+            let Some(output) = parent.outputs().get(input.source_output_index as usize) else {
                 return Ok(None);
             };
             sources.push(output.clone());
@@ -384,12 +385,11 @@ mod tests {
         Transaction::with_params(
             1,
             vec![TransactionInput {
-                source_transaction: None,
-                source_txid: Some("ab".repeat(32)),
+                source_txid: Some(bsv_sdk::Txid::from_hex(&"ab".repeat(32)).unwrap()),
                 source_output_index: 0,
                 unlocking_script: Some(UnlockingScript::from_binary(unlock).unwrap()),
-                unlocking_script_template: None,
                 sequence: u32::MAX,
+                ..Default::default()
             }],
             vec![TransactionOutput {
                 satoshis: Some(1000),

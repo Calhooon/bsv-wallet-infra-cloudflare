@@ -246,9 +246,10 @@ async fn handle_one(
     // The BUMP must contain OUR txid (compute_root errs otherwise), and its root must be
     // canonical for that height — ChainTracks (WoC fallback) is the authority. NEVER
     // persist an unverified proof, however authenticated the webhook was.
-    let root = mp
-        .compute_root(Some(&ev.txid))
-        .map_err(|e| format!("BUMP root for {}: {e:?}", ev.txid))?;
+    let root = bsv_sdk::Txid::from_hex(&ev.txid)
+        .and_then(|txid| mp.compute_root(Some(txid)))
+        .map_err(|e| format!("BUMP root for {}: {e:?}", ev.txid))?
+        .to_string();
     // The header service did not answer: hold (#49). Nothing is stored and the
     // pushed bytes are not kept; the request keeps its state and the monitor's
     // `check_for_proofs` re-asks the proof on its next run.

@@ -4,6 +4,81 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.0, unreleased: bsv-rs 0.9.8 and bsv-middleware-cloudflare 0.8.1
+
+### Changed
+
+- **bsv-rs `0.9.8`** (the caret, from `0.8.15`) and
+  **bsv-middleware-cloudflare `=0.8.1`** (core `0.5.0`, from `=0.7.2` and
+  `0.4.1`); the lock holds one bsv-rs. The server's code moves to the 0.9
+  types (`Txid`, `MerkleHash`, a BEEF's rows changed through its doors, a
+  transaction's members through its accessors); what a call answers is the
+  same except in the rows below.
+- **A byte field of an argument is read in both wire forms.**
+  `internalizeAction`'s `tx` is read as an array of numbers (the reference's
+  form, the form bsv-rs 0.9 writes) and as a hex text, and the BEEF is built
+  from the decoded bytes. An array element that is not an integer from 0 to
+  255 is refused `-32602`, "tx: element N is not a byte (an integer from 0 to
+  255)"; a `tx` of any other JSON type is refused `-32602`, "tx: expected an
+  array of bytes or a hex text". A remittance member sent as `null` is read
+  as an absent one, as before. The arguments are read the same way named
+  and positional. `createAction`'s `options.knownTxids` and
+  `options.sendWith` are read as hex texts of 64 digits (the reference's
+  form) and as arrays of 32 numbers, and `options.returnTXIDOnly` (the
+  reference's name) is the member the typed arguments hold, a value of it
+  that is not a boolean refused `-32602`; the storage acts on none of the
+  three. `inputBEEF` is not read by this server, in either form and under
+  either name. What the server writes is unchanged: a
+  byte field of an answer (`inputBeef`, `sourceTransaction`, `competingBeef`,
+  `beef`) is an array of numbers, a script and a txid are hex texts.
+- **A BEEF is read by bsv-rs 0.9's rules.** An entry under a format byte
+  other than 0, 1 or 2 is refused; an entry of exactly 64 bytes that names a
+  BUMP which does not carry its txid is refused like an entry of any other
+  length (at rest: "TxidNotInBump"); an entry of 64 bytes carried by a BUMP
+  of its own is taken as unproven, as before. The words after "Failed to
+  parse AtomicBEEF: " and the names in an at-rest refusal's message are the
+  library's 0.9 words (a BEEF cut short: "BEEF error: invalid BEEF at byte
+  0: Truncated { needed: 4 }"); the code is `-32602` as before.
+- **The estimate's BUMP leaf constants are measured against bsv-rs 0.9.8's
+  reader** (`door::beef_measure`): the least that hold the estimate a fifth
+  over every measured parse of 0.9.8, rounded up (70, 40, 210 and 320 heap
+  bytes, from 85, 40, 510 and 355). A BEEF made mostly of BUMP leaves is
+  admitted at a larger size than before; the budget (24 MiB), the payment
+  figure and the refusals' wire shapes are unchanged.
+- **The authentication door is bsv-middleware-cloudflare 0.8.1's.** A
+  sign-in session held across the move is read as before (the stored
+  session's form and key are the same in both). An identity key that is not
+  a compressed public key (02 or 03 and 64 hex digits) is refused 401
+  `ERR_INVALID_AUTH`. A body that declares no length and passes 8 MiB is
+  refused by the middleware as it arrives, 413 `ERR_AUTH_BODY_TOO_LARGE`
+  with the bound in `budget`; unsigned bodies past the isolate's bound are
+  answered 503 `ERR_AUTH_BODIES_FULL` with `Retry-After`; a body that does
+  not arrive in 30 seconds is answered 408 `ERR_AUTH_BODY_TIMEOUT`. A body
+  that declares more than 8 MiB is refused as before, 413
+  `ERR_BODY_TOO_LARGE`.
+- **`docs/DIVERGENCES.md`** gains two rows kept on purpose: `createAction`
+  takes an input that names one of the wallet's own change outputs (row 18,
+  `tests/worker_answers.mjs` n5), and `internalizeAction` reads a `null`
+  remittance member as absent (row 19).
+- **Tests.** `tests/beef_at_rest.rs`: `tx` in both forms, an element that is
+  no byte, a `tx` of neither form, a `null` remittance, and the two answers
+  for a subject of 64 bytes, named and positional. `src/dispatch.rs`:
+  `createAction`'s txid lists in both forms and `inputBEEF` unread, named
+  and positional. `tests/beef_measure.rs` holds the estimate over 0.9.8's
+  measured parse on every family. On the compiled Worker,
+  `tests/worker_beef_at_rest.mjs` holds both answers for a subject of 64
+  bytes at rest and inline, and the route fixture of a BEEF cut short
+  carries the library's 0.9 words.
+- No migration, no `wrangler.toml` change.
+
+### Migration
+
+A caller that sends `tx` as hex or as an array of bytes, txid lists in either
+form, and its optional members absent or `null`, changes nothing. A caller
+whose identity key is sent uncompressed sends the compressed form. A client
+that holds a sign-in session keeps it across the deploy; a client that is
+answered 401 signs in again, as it does today.
+
 ## 0.7.12, 2026-12-09: the at-rest scripts pass runs under a memory budget of 8,000,000 bytes
 
 ### Changed

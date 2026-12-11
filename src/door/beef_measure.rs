@@ -1,8 +1,8 @@
 //! A BEEF is measured before it is parsed.
 //!
 //! bsv-rs's `Beef::from_binary` holds every element it reads as owned Rust
-//! values (each txid as a hex `String`, each script as its own `Vec`, an index
-//! entry and a sort entry per transaction), so the heap a parse reaches
+//! values (each txid, each script as its own `Vec`, an index entry and a sort
+//! entry per transaction), so the heap a parse reaches
 //! follows the number of elements as much as the number of bytes. Before a
 //! caller's bytes are parsed, [`measure`] walks them once in the BEEF layout
 //! (the version and the AtomicBEEF prefix, each BUMP with its levels and
@@ -13,7 +13,7 @@
 //! followed by `Beef::sort_txs` reaches, and [`admit_beef`] refuses a BEEF
 //! whose estimate is over [`PARSE_BUDGET`].
 //!
-//! The constants are measured, not derived: bsv-rs 0.8.15's parse and sort
+//! The constants are measured, not derived: bsv-rs 0.9.8's parse and sort
 //! under a counting allocator that charges every block its size plus 16 bytes
 //! (`tests/beef_measure.rs`, which holds the estimate over the measured peak on
 //! every shape it builds). A native build's types are at least as large as a
@@ -119,12 +119,12 @@ const PER_OUTPUT: u64 = 175;
 const PER_BUMP: u64 = 64;
 const PER_BUMP_LEVEL: u64 = 230;
 // The four BUMP leaf constants (the two below, `BUMP_PER_LEAF` and
-// `BUMP_PER_HASH`) are measured against bsv-rs 0.8.15's reader: the least that
+// `BUMP_PER_HASH`) are measured against bsv-rs 0.9.8's reader: the least that
 // hold the estimate a fifth over every measured parse, rounded up. They are
 // measured again at each bsv-rs pin: `tests/beef_measure.rs`,
 // `the_estimate_bounds_the_parse`, prints each shape's estimate over its
 // measured parse.
-const PER_BUMP_LEAF: u64 = 85;
+const PER_BUMP_LEAF: u64 = 70;
 const PER_BUMP_HASH: u64 = 40;
 // The transient of one transaction's own parse (bsv-rs reads a raw entry twice).
 const TX_PER_PARSE: u64 = 256;
@@ -133,8 +133,8 @@ const TX_PER_INPUT: u64 = 32;
 const TX_PER_OUTPUT: u64 = 110;
 // The transient of one BUMP's own parse (its leaves sorted and indexed, its
 // root computed from every txid it carries).
-const BUMP_PER_LEAF: u64 = 510;
-const BUMP_PER_HASH: u64 = 355;
+const BUMP_PER_LEAF: u64 = 210;
+const BUMP_PER_HASH: u64 = 320;
 
 fn tx_cost(tx: &TxCounts) -> u64 {
     TX_PER_PARSE
@@ -466,24 +466,24 @@ mod tests {
         let beef = Beef::from_binary(&bytes).expect("the BEEF parses");
         let c = m.counts;
         assert_eq!(c.bytes, bytes.len() as u64);
-        assert_eq!(c.entries, beef.txs.len() as u64);
+        assert_eq!(c.entries, beef.txs().len() as u64);
         assert_eq!(
             c.txid_only,
-            beef.txs.iter().filter(|t| t.is_txid_only()).count() as u64
+            beef.txs().iter().filter(|t| t.is_txid_only()).count() as u64
         );
-        let txs: Vec<_> = beef.txs.iter().filter_map(|t| t.tx()).collect();
+        let txs: Vec<_> = beef.txs().iter().filter_map(|t| t.tx()).collect();
         assert_eq!(
             c.inputs,
-            txs.iter().map(|t| t.inputs.len() as u64).sum::<u64>()
+            txs.iter().map(|t| t.inputs().len() as u64).sum::<u64>()
         );
         assert_eq!(
             c.outputs,
-            txs.iter().map(|t| t.outputs.len() as u64).sum::<u64>()
+            txs.iter().map(|t| t.outputs().len() as u64).sum::<u64>()
         );
-        assert_eq!(c.bumps, beef.bumps.len() as u64);
+        assert_eq!(c.bumps, beef.bumps().len() as u64);
         // Four leaves at level 0 (offsets 0 to 3, two levels) and the sibling at level 1.
         let leaves: u64 = beef
-            .bumps
+            .bumps()
             .iter()
             .map(|b| b.path.iter().map(|l| l.len() as u64).sum::<u64>())
             .sum();
@@ -492,15 +492,24 @@ mod tests {
         assert_eq!(c.max_bump_leaves, 5);
         // The leaves that carry a hash: the txid alone.
         let hashes: u64 = beef
-            .bumps
+            .bumps()
             .iter()
-            .map(|b| b.path.iter().flatten().filter(|l| l.hash.is_some()).count() as u64)
+            .map(|b| {
+                b.path
+                    .iter()
+                    .flatten()
+                    .filter(|l| l.hash().is_some())
+                    .count() as u64
+            })
             .sum();
         assert_eq!(c.bump_hashes, hashes);
         assert_eq!((c.bump_hashes, c.max_bump_hashes), (1, 1));
         assert_eq!(
             c.bump_levels,
-            beef.bumps.iter().map(|b| b.path.len() as u64).sum::<u64>()
+            beef.bumps()
+                .iter()
+                .map(|b| b.path.len() as u64)
+                .sum::<u64>()
         );
         assert_eq!(c.bump_levels, 2);
         assert_eq!(
@@ -546,14 +555,18 @@ mod tests {
         );
     }
 
+    /// The walk counts an entry under a format byte BRC-62 does not name as
+    /// a raw transaction (the most an entry can cost), and the parser, which
+    /// read it so under bsv-rs 0.8, refuses it from 0.9.
     #[test]
-    fn a_format_byte_the_parser_does_not_name_is_a_raw_transaction() {
+    fn a_format_byte_the_parser_does_not_name_is_counted_as_a_raw_transaction() {
         let mut bytes = BEEF_V2.to_le_bytes().to_vec();
         bytes.extend_from_slice(&[0, 1, 7]);
         bytes.extend(tx(1, 1, 0, 0));
         let m = measure(&bytes);
-        assert!(m.readable && Beef::from_binary(&bytes).is_ok());
+        assert!(m.readable);
         assert_eq!((m.counts.entries, m.counts.inputs), (1, 1));
+        assert!(Beef::from_binary(&bytes).is_err());
     }
 
     #[test]

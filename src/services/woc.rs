@@ -1117,11 +1117,18 @@ pub(crate) fn tsc_proof_to_binary(
         let sibling_leaf = if is_duplicate {
             MerklePathLeaf::new_duplicate(sibling_offset)
         } else {
-            MerklePathLeaf::new(sibling_offset, node.clone())
+            MerklePathLeaf::new(
+                sibling_offset,
+                bsv_sdk::transaction::MerkleHash::from_hex(node)
+                    .map_err(|e| format!("MerklePath::new: {}", e))?,
+            )
         };
 
         if level == 0 {
-            let txid_leaf = MerklePathLeaf::new_txid(proof.index as u64, txid.clone());
+            let txid_leaf = MerklePathLeaf::new_txid(
+                proof.index as u64,
+                bsv_sdk::Txid::from_hex(txid).map_err(|e| format!("MerklePath::new: {}", e))?,
+            );
             if is_odd {
                 path.push(vec![sibling_leaf, txid_leaf]);
             } else {
@@ -1136,7 +1143,9 @@ pub(crate) fn tsc_proof_to_binary(
 
     let merkle_path =
         MerklePath::new(block_height, path).map_err(|e| format!("MerklePath::new: {}", e))?;
-    Ok(merkle_path.to_binary())
+    merkle_path
+        .to_binary()
+        .map_err(|e| format!("MerklePath::new: {}", e))
 }
 
 // =============================================================================

@@ -547,11 +547,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         if tx_status == "sending" && !args.is_delayed {
             let beef_hex_opt: Option<String> = input_beef_bytes.as_ref().and_then(|ib| {
                 use bsv_sdk::transaction::Beef;
-                match Beef::from_binary(ib) {
-                    Ok(mut beef) => {
-                        beef.merge_raw_tx(raw_tx.to_vec(), None);
-                        Some(hex::encode(beef.to_binary()))
-                    }
+                match Beef::from_binary(ib).and_then(|mut beef| {
+                    beef.merge_raw_tx(raw_tx.to_vec(), None)?;
+                    beef.to_binary()
+                }) {
+                    Ok(bytes) => Some(hex::encode(bytes)),
                     Err(e) => {
                         worker::console_error!(
                             "processAction: could not rebuild BEEF for {} (falling back to raw_tx): {}",

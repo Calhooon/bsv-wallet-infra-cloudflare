@@ -218,13 +218,16 @@ pub(crate) struct PathFacts {
 /// not contain the txid — the same check `compute_root` applies at BEEF build).
 pub(crate) fn path_facts(merkle_path: &[u8], txid: &str) -> std::result::Result<PathFacts, String> {
     let mp = MerklePath::from_binary(merkle_path).map_err(|e| format!("BUMP parse: {e:?}"))?;
+    let id = bsv_sdk::Txid::from_hex(txid).map_err(|e| format!("BUMP root for {txid}: {e:?}"))?;
     let root = mp
-        .compute_root(Some(txid))
-        .map_err(|e| format!("BUMP root for {txid}: {e:?}"))?;
+        .compute_root(Some(id))
+        .map_err(|e| format!("BUMP root for {txid}: {e:?}"))?
+        .to_string();
+    let leaf_hash = bsv_sdk::transaction::MerkleHash::from_wire_bytes(*id.as_wire_bytes());
     let idx = mp
         .path
         .first()
-        .and_then(|lvl| lvl.iter().find(|l| l.hash.as_deref() == Some(txid)))
+        .and_then(|lvl| lvl.iter().find(|l| l.hash() == Some(leaf_hash)))
         .map(|l| l.offset)
         .unwrap_or(0);
     Ok(PathFacts {
@@ -1041,25 +1044,18 @@ mod tests {
         let mp = MerklePath::new(
             height,
             vec![vec![
-                MerklePathLeaf {
-                    offset: 0,
-                    hash: Some(a.clone()),
-                    txid: true,
-                    duplicate: false,
-                },
-                MerklePathLeaf {
-                    offset: 1,
-                    hash: Some(b),
-                    txid: false,
-                    duplicate: false,
-                },
+                MerklePathLeaf::new_txid(0, bsv_sdk::Txid::from_hex(&a).unwrap()),
+                MerklePathLeaf::new(1, bsv_sdk::transaction::MerkleHash::from_hex(&b).unwrap()),
             ]],
         )
         .unwrap();
-        let root = mp.compute_root(Some(&a)).unwrap();
+        let root = mp
+            .compute_root(Some(bsv_sdk::Txid::from_hex(&a).unwrap()))
+            .unwrap()
+            .to_string();
         let proof = ProofResult {
             txid: a.clone(),
-            merkle_path_binary: mp.to_binary(),
+            merkle_path_binary: mp.to_binary().unwrap(),
             block_height: height,
             block_hash: "00".repeat(32),
             merkle_root: String::new(), // ARC-style: provider gave no root
