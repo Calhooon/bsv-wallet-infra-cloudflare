@@ -57,10 +57,12 @@ struct ProvenTxReqIdRow {
 // =============================================================================
 
 /// Parsed script location within a raw transaction.
-#[derive(Debug, Clone)]
-struct ScriptInfo {
-    offset: usize,
-    length: usize,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptInfo {
+    /// Where the script starts in the transaction's bytes.
+    pub offset: usize,
+    /// The script's length in bytes.
+    pub length: usize,
 }
 
 /// Parse a raw BSV transaction and extract output script offsets.
@@ -77,41 +79,76 @@ struct ScriptInfo {
 /// without the `MAX_SIZE` bound (the sibling's `readVarInt`): a value written
 /// wider than it needs is refused, as the node refuses it, and so is a varint
 /// past the end of the bytes.
-fn parse_output_scripts(raw_tx: &[u8]) -> Result<Vec<ScriptInfo>> {
+///
+/// Every count and length is carried at 64 bits and narrowed to the target's
+/// width only where it moves the position, by a checked conversion; one that
+/// cannot be narrowed, or that runs past the end of the bytes, is refused as a
+/// transaction that cannot be read to its end. Outputs are reserved no more
+/// than the remaining bytes could hold, nor in more bytes than remain.
+pub fn parse_output_scripts(raw_tx: &[u8]) -> Result<Vec<ScriptInfo>> {
+    parse_output_scripts_at(raw_tx, usize::BITS)
+}
+
+/// The fewest bytes an output takes: 8 of satoshis and a one-byte script length.
+const MIN_OUTPUT_BYTES: usize = 9;
+
+/// `parse_output_scripts` on a target whose positions are `width` bits wide.
+fn parse_output_scripts_at(raw_tx: &[u8], width: u32) -> Result<Vec<ScriptInfo>> {
     let mut pos = 4; // Skip version
 
     // Skip inputs
-    let (input_count, bytes_read) =
-        from_var_int(raw_tx.get(pos..).unwrap_or_default()).map_err(varint_error(pos))?;
-    pos += bytes_read;
-
+    let input_count = read_varint(raw_tx, &mut pos)?;
     for _ in 0..input_count {
-        pos += 32 + 4; // txid + vout
-        let (script_len, bytes_read) =
-            from_var_int(raw_tx.get(pos..).unwrap_or_default()).map_err(varint_error(pos))?;
-        pos += bytes_read + script_len as usize + 4; // script + sequence
+        skip(raw_tx, &mut pos, 32 + 4, width)?; // txid + vout
+        let script_len = read_varint(raw_tx, &mut pos)?;
+        skip(raw_tx, &mut pos, script_len, width)?;
+        skip(raw_tx, &mut pos, 4, width)?; // sequence
     }
 
     // Parse outputs
-    let (output_count, bytes_read) =
-        from_var_int(raw_tx.get(pos..).unwrap_or_default()).map_err(varint_error(pos))?;
-    pos += bytes_read;
-
-    let mut scripts = Vec::with_capacity(output_count as usize);
+    let output_count = read_varint(raw_tx, &mut pos)?;
+    // At most as many as the remaining bytes could hold, and no more bytes
+    // reserved than remain.
+    let per_output = MIN_OUTPUT_BYTES.max(std::mem::size_of::<ScriptInfo>());
+    let most = raw_tx.len().saturating_sub(pos) / per_output;
+    let mut scripts =
+        Vec::with_capacity(usize::try_from(output_count).map_or(most, |n| n.min(most)));
 
     for _ in 0..output_count {
-        pos += 8; // satoshis
-        let (script_len, bytes_read) =
-            from_var_int(raw_tx.get(pos..).unwrap_or_default()).map_err(varint_error(pos))?;
-        pos += bytes_read;
+        skip(raw_tx, &mut pos, 8, width)?; // satoshis
+        let script_len = read_varint(raw_tx, &mut pos)?;
+        let offset = pos;
+        skip(raw_tx, &mut pos, script_len, width)?;
         scripts.push(ScriptInfo {
-            offset: pos,
-            length: script_len as usize,
+            offset,
+            length: pos - offset,
         });
-        pos += script_len as usize;
     }
 
     Ok(scripts)
+}
+
+/// Read the varint at `pos` and move past it.
+fn read_varint(raw_tx: &[u8], pos: &mut usize) -> Result<u64> {
+    let (n, bytes_read) =
+        from_var_int(raw_tx.get(*pos..).unwrap_or_default()).map_err(varint_error(*pos))?;
+    *pos += bytes_read;
+    Ok(n)
+}
+
+/// Move `pos` past `len` bytes: refused when the end is not below `2^width`
+/// or past the end of the bytes.
+fn skip(raw_tx: &[u8], pos: &mut usize, len: u64, width: u32) -> Result<()> {
+    *pos = u64::try_from(*pos)
+        .ok()
+        .and_then(|p| p.checked_add(len))
+        .filter(|&end| width >= u64::BITS || end >> width == 0)
+        .and_then(|end| usize::try_from(end).ok())
+        .filter(|&end| end <= raw_tx.len())
+        .ok_or_else(|| {
+            Error::ValidationError(crate::door::beef_measure::TX_UNREADABLE.to_string())
+        })?;
+    Ok(())
 }
 
 /// The error for a varint at `pos` that bsv-rs's `from_var_int` refused.
@@ -1058,6 +1095,123 @@ mod tests {
         let short = 1u32.to_le_bytes().to_vec(); // the version and nothing else
         let err = parse_output_scripts(&short).unwrap_err().to_string();
         assert!(err.contains("varint at 4"), "{err}");
+    }
+
+    /// A varint of `n` in its shortest form.
+    fn varint(n: u64, o: &mut Vec<u8>) {
+        match n {
+            0..=0xFC => o.push(n as u8),
+            0xFD..=0xFFFF => {
+                o.push(0xFD);
+                o.extend_from_slice(&(n as u16).to_le_bytes());
+            }
+            0x1_0000..=0xFFFF_FFFF => {
+                o.push(0xFE);
+                o.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+            _ => {
+                o.push(0xFF);
+                o.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+    }
+
+    /// A transaction of inputs with unlocking scripts of `unlocks` lengths and
+    /// outputs with locking scripts of `locks` lengths, each script's bytes
+    /// distinct.
+    fn tx_of(unlocks: &[usize], locks: &[usize]) -> Vec<u8> {
+        let mut o = 2u32.to_le_bytes().to_vec();
+        varint(unlocks.len() as u64, &mut o);
+        for (k, &n) in unlocks.iter().enumerate() {
+            o.extend_from_slice(&[k as u8; 32]);
+            o.extend_from_slice(&(k as u32).to_le_bytes());
+            varint(n as u64, &mut o);
+            o.extend((0..n).map(|b| (b * 7 + k) as u8));
+            o.extend_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        }
+        varint(locks.len() as u64, &mut o);
+        for (k, &n) in locks.iter().enumerate() {
+            o.extend_from_slice(&(k as u64 * 1000).to_le_bytes());
+            varint(n as u64, &mut o);
+            o.extend((0..n).map(|b| (b * 13 + k) as u8));
+        }
+        o.extend_from_slice(&0u32.to_le_bytes());
+        o
+    }
+
+    /// Ordinary transactions: the spans name each output's script as bsv-rs
+    /// reads it, byte for byte, with script lengths across every varint width.
+    #[test]
+    fn output_scripts_match_the_library_on_ordinary_transactions() {
+        let shapes: &[(&[usize], &[usize])] = &[
+            (&[], &[]),
+            (&[], &[25]),
+            (&[107], &[25, 0, 34]),
+            (&[107, 0, 253], &[252, 253, 300]),
+            (&[70_000], &[65_535, 65_536, 1]),
+            (&[1; 300], &[25; 260]),
+        ];
+        for (unlocks, locks) in shapes {
+            let raw = tx_of(unlocks, locks);
+            let spans = parse_output_scripts(&raw).unwrap();
+            let tx = bsv_sdk::Transaction::from_binary(&raw).unwrap();
+            assert_eq!(spans.len(), tx.outputs().len());
+            for (span, out) in spans.iter().zip(tx.outputs()) {
+                assert_eq!(
+                    &raw[span.offset..span.offset + span.length],
+                    out.locking_script.to_binary().as_slice()
+                );
+            }
+            for width in [32, 64] {
+                assert_eq!(parse_output_scripts_at(&raw, width).unwrap(), spans);
+            }
+        }
+    }
+
+    /// A script length is read at 64 bits and refused when it cannot be
+    /// narrowed to the target's width or runs past the bytes: at 32 bits and
+    /// at 64, for an output's script and for an input's.
+    #[test]
+    fn script_lengths_past_32_bits_are_refused_at_every_width() {
+        let wide = (1u64 << 32) + 3;
+        let mut out = 1u32.to_le_bytes().to_vec();
+        out.push(0x00); // no inputs
+        out.push(0x01); // one output
+        out.extend_from_slice(&0u64.to_le_bytes());
+        varint(wide, &mut out);
+        out.extend_from_slice(&[0x51, 0x51, 0x51]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut inp = 1u32.to_le_bytes().to_vec();
+        inp.push(0x01); // one input
+        inp.extend_from_slice(&[0u8; 36]);
+        varint(wide, &mut inp);
+        inp.extend_from_slice(&[0x51, 0x51, 0x51]);
+        inp.extend_from_slice(&0u32.to_le_bytes());
+        inp.push(0x00); // no outputs
+        inp.extend_from_slice(&0u32.to_le_bytes());
+
+        for raw in [&out, &inp] {
+            for width in [32, 64] {
+                let err = parse_output_scripts_at(raw, width).unwrap_err().to_string();
+                assert!(
+                    err.contains(crate::door::beef_measure::TX_UNREADABLE),
+                    "{width}: {err}"
+                );
+            }
+        }
+    }
+
+    /// A script that runs past the end of the bytes is refused.
+    #[test]
+    fn a_script_past_the_end_is_refused() {
+        let mut raw = tx_of(&[], &[25]);
+        raw.truncate(raw.len() - 4 - 1); // the locktime and the script's last byte
+        let err = parse_output_scripts(&raw).unwrap_err().to_string();
+        assert!(
+            err.contains(crate::door::beef_measure::TX_UNREADABLE),
+            "{err}"
+        );
     }
 
     #[test]

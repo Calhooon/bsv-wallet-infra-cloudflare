@@ -24,7 +24,9 @@
 //! 5. every varint read at the decoder's 64 bits, and every BEEF the library
 //!    reads (generated and mutated) read whole by the measure, its estimate
 //!    over the parse;
-//! 6. `createAction`'s sign-later answer under the ceiling.
+//! 6. `createAction`'s sign-later answer under the ceiling;
+//! 7. processAction's reading of a signed transaction's outputs reserves no
+//!    more than its bytes back, and reads every stored transaction.
 //!
 //! The tests share the allocator's counters, so each holds one lock.
 
@@ -45,7 +47,7 @@ use rust_wallet_infra::door::payment::DEFAULT_MAX_PAYMENT_BYTES;
 use rust_wallet_infra::json_rpc::JsonRpcRequest;
 use rust_wallet_infra::services::arcade::beef_to_ef_batch;
 use rust_wallet_infra::storage::internalize_action::parse_inline_beef;
-use rust_wallet_infra::storage::process_action::admit_signed_tx;
+use rust_wallet_infra::storage::process_action::{admit_signed_tx, parse_output_scripts};
 use rust_wallet_infra::types::{
     StorageCreateActionResult, StorageCreateTransactionInput, StorageProcessActionArgs,
 };
@@ -676,6 +678,18 @@ fn stored_requests_pass_the_measure() {
         let stored =
             hex::decode(row["input_beef"].as_str().unwrap_or_default()).expect("input_beef is hex");
         rows += 1;
+        let spans =
+            parse_output_scripts(&raw).unwrap_or_else(|e| panic!("{txid}, its outputs: {e}"));
+        let outs = Transaction::from_binary(&raw).map(|t| t.outputs().to_vec());
+        let outs = outs.unwrap_or_else(|e| panic!("{txid}: {e}"));
+        assert_eq!(spans.len(), outs.len(), "{txid}: the outputs");
+        for (s, o) in spans.iter().zip(&outs) {
+            assert_eq!(
+                &raw[s.offset..s.offset + s.length],
+                o.locking_script.to_binary().as_slice(),
+                "{txid}: an output's script"
+            );
+        }
         let mut note = |est: u64, peak: usize| {
             assert!(
                 est >= peak as u64,
@@ -975,4 +989,38 @@ fn the_sign_later_answer_stays_under_the_ceiling() {
         mib(worst as u64),
         mib(REQUEST_CEILING as u64)
     );
+}
+
+/// processAction's reading of a signed transaction's outputs reserves no more
+/// than its bytes back: for an output count far past what they hold, the
+/// heap grows by no more than the bytes' own size, with 4 KiB over it for the
+/// refusal's words and the harness's own blocks.
+#[test]
+fn an_output_count_reserves_no_more_than_the_bytes_hold() {
+    let _one = lock();
+    for (count, pad) in [
+        (4_000_000u32, 0usize),
+        (4_000_000, 65_536),
+        (u32::MAX, 65_536),
+    ] {
+        let mut raw = 1u32.to_le_bytes().to_vec();
+        raw.push(0x00); // no inputs
+        raw.push(0xFE);
+        raw.extend_from_slice(&count.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 8]); // the first output's satoshis
+        raw.push(0xFE);
+        raw.extend_from_slice(&u32::MAX.to_le_bytes()); // its script, past the end
+        raw.extend(std::iter::repeat_n(0u8, pad));
+        let (out, peak) = peak_of(|| parse_output_scripts(&raw));
+        assert!(
+            out.is_err(),
+            "{count} outputs in {} bytes: refused",
+            raw.len()
+        );
+        assert!(
+            peak <= raw.len() + 4096,
+            "{count} outputs in {} bytes: the heap grew {peak}",
+            raw.len()
+        );
+    }
 }

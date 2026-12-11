@@ -53,6 +53,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   the transaction: it cannot be read to its end"; a signed transaction whose
   stored input BEEF it cannot read whole, "the transaction is too large to
   process".
+- **`processAction` reads a signed transaction's outputs the same way.**
+  Every count and length is read at 64 bits on every target, a script or
+  input that runs past the bytes is refused as above, and no more outputs
+  are set aside than the bytes can hold; a transaction read before is read
+  the same.
 - **The authentication door is bsv-middleware-cloudflare 0.8.1's.** A
   sign-in session held across the move is read as before (the stored
   session's form and key are the same in both). An identity key that is not
