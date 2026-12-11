@@ -25,7 +25,9 @@
     "body": {
       "error": {
         "code": -32001,
-        "message": "Transaction with reference 'cm91dGUtZml4dHVyZXM=' not found"
+        "isError": true,
+        "message": "Transaction with reference 'cm91dGUtZml4dHVyZXM=' not found",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 20,
       "jsonrpc": "2.0"

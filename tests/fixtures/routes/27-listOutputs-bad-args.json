@@ -25,7 +25,9 @@
     "body": {
       "error": {
         "code": -32602,
-        "message": "invalid type: integer `7`, expected a string"
+        "isError": true,
+        "message": "invalid type: integer `7`, expected a string",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 9,
       "jsonrpc": "2.0"

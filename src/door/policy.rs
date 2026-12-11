@@ -18,7 +18,7 @@ pub const LIST_METHODS: [&str; 4] = [
     "findProvenTxReqs",
 ];
 
-/// The JSON-RPC code of a call refused for the caller's identity, answered 401.
+/// The JSON-RPC code of a call refused for the caller's identity.
 pub const UNAUTHORIZED: i32 = -32003;
 
 /// The reference's text for `findOrInsertUser` with another key (`StorageServer.ts:1048`).
@@ -65,10 +65,13 @@ pub fn check_request(
     check_user_bound(method, params, identity_key, id)
 }
 
-/// `findOrInsertUser` names the session's own identity key or is refused 401
-/// with `WERR_UNAUTHORIZED` (`StorageServer.ts:1046-1050`). The key is read as
+/// `findOrInsertUser` names the session's own identity key or is refused as
+/// the reference refuses it: HTTP 200, `WERR_UNAUTHORIZED`, "function may only
+/// access authenticated user." (`StorageServer.ts:1335-1338`, sent with status
+/// 200 by `sendRpcError`, `:964-975`, at ts-stack 57c5f13). The key is read as
 /// the dispatch reads it (`["key"]` or `{identityKey}`); a call naming none is
-/// left to the dispatch's own refusal.
+/// left to the dispatch's own refusal. It is the one method that takes an
+/// identity from its arguments: every other reads the session's.
 pub fn check_user_bound(
     method: &str,
     params: &Value,
@@ -88,7 +91,7 @@ pub fn check_user_bound(
                 serde_json::to_value(JsonRpcError::new(id.clone(), UNAUTHORIZED, ANOTHER_USER))
                     .unwrap_or(Value::Null);
             body["error"]["data"] = serde_json::json!({ "name": "WERR_UNAUTHORIZED" });
-            Err(Refusal { status: 401, body })
+            Err(Refusal { status: 200, body })
         }
         _ => Ok(()),
     }
@@ -133,7 +136,7 @@ mod tests {
         let me = "02aa";
         for params in [json!(["02bb"]), json!({"identityKey": "02bb"})] {
             let r = check_request("findOrInsertUser", &params, me, &json!(3)).unwrap_err();
-            assert_eq!(r.status, 401);
+            assert_eq!(r.status, 200);
             assert_eq!(r.body["error"]["code"], UNAUTHORIZED);
             assert_eq!(r.body["error"]["message"], ANOTHER_USER);
             assert_eq!(r.body["error"]["data"]["name"], "WERR_UNAUTHORIZED");

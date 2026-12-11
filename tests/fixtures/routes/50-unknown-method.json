@@ -18,7 +18,9 @@
     "body": {
       "error": {
         "code": -32601,
-        "message": "Method not found: noSuchMethod"
+        "isError": true,
+        "message": "Method not found: noSuchMethod",
+        "name": "WERR_NOT_IMPLEMENTED"
       },
       "id": 32,
       "jsonrpc": "2.0"

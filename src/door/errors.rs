@@ -46,7 +46,24 @@ pub fn rpc_error(id: Value, e: &Error) -> Value {
     if let Error::Refused { data, .. } = e {
         answer.error.data = Some(data.clone());
     }
+    answer.error.parameter = parameter_of(e);
     serde_json::to_value(answer).unwrap_or(Value::Null)
+}
+
+/// The argument a refusal names, as the reference names it in
+/// `WERR_INVALID_PARAMETER`: the outpoint of an unavailable input
+/// (`createAction.ts:1062-1065` at ts-stack 57c5f13), `tx` for a payment the
+/// network refused or one over the payment figure.
+fn parameter_of(e: &Error) -> Option<String> {
+    match e {
+        Error::PaymentSize { .. } => Some("tx".to_string()),
+        Error::Refused { data, .. } => match data["code"].as_str() {
+            Some("ERR_INPUT_UNAVAILABLE") => data["outpoint"].as_str().map(str::to_string),
+            Some("ERR_TX_REFUSED") => Some("tx".to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -91,6 +108,8 @@ mod tests {
                     "code": -32602,
                     "message": "explicit input x.0 is unavailable",
                     "data": { "code": "ERR_INPUT_UNAVAILABLE", "reason": "spent" },
+                    "isError": true,
+                    "name": "WERR_INVALID_PARAMETER",
                 },
                 "id": 4,
             })
@@ -114,6 +133,9 @@ mod tests {
                     "code": -32602,
                     "message": crate::door::payment::description(Some(614_401), 614_400),
                     "data": { "code": "ERR_PAYMENT_SIZE", "budget": 614_400, "size": 614_401 },
+                    "isError": true,
+                    "name": "WERR_INVALID_PARAMETER",
+                    "parameter": "tx",
                 },
                 "id": 3,
             })

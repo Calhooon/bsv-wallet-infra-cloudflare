@@ -13,7 +13,7 @@
 
 use crate::d1::Query;
 use crate::error::{Error, Result};
-use crate::storage::internalize_action::generate_uuid;
+use crate::storage::internalize_action::generate_reference;
 use crate::types::{
     StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
     StorageProvidedBy,
@@ -226,7 +226,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // =====================================================================
         // Step 3: Generate reference and derivation prefix
         // =====================================================================
-        let reference = generate_uuid();
+        let reference = generate_reference();
         let derivation_prefix = generate_base64_random();
 
         // =====================================================================
@@ -2027,6 +2027,7 @@ fn generate_base64_random() -> String {
 #[allow(clippy::assertions_on_constants, clippy::identity_op)]
 mod tests {
     use super::*;
+    use crate::storage::internalize_action::generate_uuid;
     use bsv_sdk::wallet::CreateActionOutput;
 
     // =========================================================================

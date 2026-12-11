@@ -110,6 +110,10 @@ const refusalOf = size => ({
   code: -32602,
   message: pinned(size),
   data: size === undefined ? { code: 'ERR_PAYMENT_SIZE', budget: CAP } : { code: 'ERR_PAYMENT_SIZE', budget: CAP, size },
+  // The reference's WalletError members, added beside the three above (0.8.0).
+  isError: true,
+  name: 'WERR_INVALID_PARAMETER',
+  parameter: 'tx',
 })
 
 // ---------------------------------------------------------------------------
@@ -491,7 +495,7 @@ print(json.dumps(statements))
     assert.ok(r.result && r.result.accepted, JSON.stringify(r).slice(0, 600))
     assert.equal(r.result.txid, exact.txid)
     const chained = await internalize({ tx: paid[LINKS].beef.toString('hex') }, 'exactly the budget, a chain')
-    assert.deepEqual(chained.error, { code: -32602, message: 'the BEEF is too large to process' }, JSON.stringify(chained).slice(0, 600))
+    assert.deepEqual(chained.error, { code: -32602, message: 'the BEEF is too large to process', isError: true, name: 'WERR_INVALID_PARAMETER' }, JSON.stringify(chained).slice(0, 600))
     say(`inline, exactly ${exact.beef.length} bytes: accepted ${exact.txid}; the chain of ${LINKS} at ${paid[LINKS].beef.length} bytes meets the measure: -32602 "${chained.error.message}"`)
   }
 

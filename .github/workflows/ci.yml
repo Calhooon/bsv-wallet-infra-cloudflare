@@ -112,6 +112,33 @@ jobs:
         node tests/worker_reorg_gate.mjs
 
         node tests/worker_answers.mjs'
+  reference-client:
+    name: reference-client
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+      with:
+        toolchain: 1.95.0
+        components: rustfmt, clippy
+        targets: wasm32-unknown-unknown
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: . -> target
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: '22'
+    - run: cargo install worker-build@0.8.4 --locked
+    - run: worker-build --release
+    - run: npm install --prefix "$RUNNER_TEMP/reference-client-node" --no-save --package-lock=false miniflare@4.20260426.0
+        @bsv/sdk@3.2.0 @bsv/wallet-toolbox-client@2.18.1
+    - run: 'export MINIFLARE_MODULE="$RUNNER_TEMP/reference-client-node/node_modules/miniflare/dist/src/index.js"
+
+        export BSV_SDK_MODULE="$RUNNER_TEMP/reference-client-node/node_modules/@bsv/sdk/dist/esm/mod.js"
+
+        export REFERENCE_CLIENT_MODULE="$RUNNER_TEMP/reference-client-node/node_modules/@bsv/wallet-toolbox-client/out/index.client.mjs"
+
+        node tests/worker_reference_client.mjs'
   scrub:
     name: scrub
     runs-on: ubuntu-latest

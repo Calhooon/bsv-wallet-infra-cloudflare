@@ -602,7 +602,7 @@ fn the_refusal_is_the_storages_refusal_of_a_beef() {
     );
     assert_eq!(
         refused,
-        json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": BEEF_TOO_LARGE}, "id": 7})
+        json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": BEEF_TOO_LARGE, "isError": true, "name": "WERR_INVALID_PARAMETER"}, "id": 7})
     );
     assert_eq!(malformed["error"]["code"], refused["error"]["code"]);
     let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
@@ -640,7 +640,7 @@ fn the_refusal_is_the_storages_refusal_of_a_beef() {
     let e = admit_signed_tx(&raw, None).unwrap_err();
     assert_eq!(
         rpc_error(json!(7), &e),
-        json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": TX_TOO_LARGE}, "id": 7})
+        json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": TX_TOO_LARGE, "isError": true, "name": "WERR_INVALID_PARAMETER"}, "id": 7})
     );
     println!("the budget: {:.0} MiB", mib(PARSE_BUDGET));
 }

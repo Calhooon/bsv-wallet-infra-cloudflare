@@ -1033,7 +1033,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // route large AtomicBEEFs (which are regularly >4 KB on refund /
             // cross-wallet internalize flows) to R2 instead of hitting the D1
             // 1 MB row limit.
-            let reference = generate_uuid();
+            let reference = generate_reference();
 
             // The insert carries the step-3 read's predicate: it writes the
             // row only when that read would still find none.
@@ -2407,6 +2407,20 @@ fn validate_merge_status(status: &TransactionStatus) -> Result<()> {
 }
 
 /// Generate a simple UUID v4 without pulling in the uuid crate.
+/// A new action's `reference`: twelve random bytes in base64, as the
+/// reference's storage writes it (`randomBytesBase64(12)`,
+/// `createAction.ts:802` at ts-stack 57c5f13) and as the reference's wallet
+/// requires it back (`validateAbortActionArgs`, a base64 text). A reference
+/// written before 0.8.0 is a UUID text and is still read as any text.
+pub(crate) fn generate_reference() -> String {
+    use base64::Engine;
+    let mut bytes = [0u8; 12];
+    getrandom::getrandom(&mut bytes)
+        .expect("getrandom failed — cannot generate secure random bytes");
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[cfg(test)]
 pub(crate) fn generate_uuid() -> String {
     use getrandom::getrandom;
     let mut bytes = [0u8; 16];
@@ -2435,6 +2449,57 @@ mod tests {
     /// A 64-byte subject carried by a BUMP of its own, its parent along (the
     /// parent proven by a one-leaf BUMP): the inline form's word is "no
     /// proof", whether or not a BUMP is found for the subject.
+    /// An inline BEEF entry under a format byte other than 0, 1 or 2 is
+    /// refused (docs/DIVERGENCES.md row 21); the same entry under 0 is read.
+    #[test]
+    fn an_inline_format_byte_other_than_0_1_2_is_refused() {
+        let raw: Vec<u8> = [
+            &1u32.to_le_bytes()[..],
+            &[1],
+            &[7u8; 32],
+            &0u32.to_le_bytes(),
+            &[0],
+            &u32::MAX.to_le_bytes(),
+            &[1],
+            &1000u64.to_le_bytes(),
+            &[1, 0x51],
+            &0u32.to_le_bytes(),
+        ]
+        .concat();
+        let id: Vec<u8> = bsv_sdk::sha256d(&raw).to_vec();
+        let atomic = |format: u8| -> Vec<u8> {
+            [
+                &0x0101_0101u32.to_le_bytes()[..],
+                &id,
+                &0xefbe_0002u32.to_le_bytes(),
+                &[0, 1, format],
+                &raw,
+            ]
+            .concat()
+        };
+        assert!(parse_inline_beef(&atomic(0)).is_ok());
+        for format in [3u8, 4, 0x7f, 0xff] {
+            let e = parse_inline_beef(&atomic(format)).expect_err("refused");
+            assert!(
+                e.to_string().contains("Failed to parse AtomicBEEF"),
+                "{format}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_is_twelve_random_bytes_in_base64() {
+        use base64::Engine;
+        let a = generate_reference();
+        let b = generate_reference();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 16);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&a)
+            .expect("base64");
+        assert_eq!(bytes.len(), 12);
+    }
+
     #[test]
     fn a_64_byte_subject_found_in_a_bump_has_no_proof_inline() {
         use bsv_sdk::primitives::sha256d;

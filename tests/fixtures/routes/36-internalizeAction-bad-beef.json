@@ -28,7 +28,9 @@
     "body": {
       "error": {
         "code": -32602,
-        "message": "Failed to parse AtomicBEEF: BEEF error: invalid BEEF at byte 0: Truncated { needed: 4 }"
+        "isError": true,
+        "message": "Failed to parse AtomicBEEF: BEEF error: invalid BEEF at byte 0: Truncated { needed: 4 }",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 18,
       "jsonrpc": "2.0"

@@ -69,8 +69,16 @@ pub async fn dispatch<B: crate::services::BroadcastService + crate::services::Pr
 ) -> Value {
     let result = match method {
         // Phase 1: Core methods
-        "makeAvailable" => handle_make_available(storage, id.clone()).await,
+        "makeAvailable" | "getSettings" => handle_make_available(storage, id.clone()).await,
         "migrate" => handle_migrate(storage, id.clone()).await,
+        "getCapabilities" => {
+            Ok(serde_json::to_value(JsonRpcResponse::success(id.clone(), capabilities())).unwrap())
+        }
+        // Answered null, destroying nothing, as the reference ignores it
+        // (`StorageServer.ts:1329-1331` at ts-stack 57c5f13).
+        "destroy" => {
+            Ok(serde_json::to_value(JsonRpcResponse::success(id.clone(), Value::Null)).unwrap())
+        }
         "findOrInsertUser" => handle_find_or_insert_user(storage, params, id.clone()).await,
         "internalizeAction" => handle_internalize_action(storage, params, id.clone(), auth).await,
 
@@ -97,6 +105,9 @@ pub async fn dispatch<B: crate::services::BroadcastService + crate::services::Pr
         // Certificate CRUD
         "listCertificates" => handle_list_certificates(storage, params, id.clone(), auth).await,
         "insertCertificate" => handle_insert_certificate(storage, params, id.clone(), auth).await,
+        "insertCertificateAuth" => {
+            handle_insert_certificate_auth(storage, params, id.clone(), auth).await
+        }
         "relinquishCertificate" => {
             handle_relinquish_certificate(storage, params, id.clone(), auth).await
         }
@@ -164,6 +175,61 @@ async fn handle_find_proven_tx_reqs<
     ))?)
 }
 
+/// The chain a stored `chain` is answered as: a stored `mainnet` is the
+/// reference's `main`; every other value is answered as stored.
+pub fn answered_chain(chain: &str) -> &str {
+    match chain {
+        "mainnet" => "main",
+        other => other,
+    }
+}
+
+/// The settings row as `makeAvailable`, `getSettings` and `migrate` answer
+/// it, with no write: the owner's ruling of 2026-12-09, no migration. The
+/// reference's client refuses a `chain` outside `main`, `test`, `stn`, `ttn`,
+/// `tstn`, `regtest` and a `dbtype` outside `SQLite`, `MySQL`, `Postgres`,
+/// `IndexedDB` (`StorageClientBase.ts:355-369` at ts-stack 57c5f13), so a
+/// stored `mainnet` is answered `main` and a stored `D1` (SQLite) `SQLite`;
+/// every other stored value is answered as stored. The dates stay
+/// `createdAt` and `updatedAt`, which this estate's toolbox requires; the
+/// reference's `created_at` and `updated_at` are not added beside them: that
+/// toolbox reads `createdAt` under the alias `created_at`, and the two
+/// together are a duplicate field it refuses, while the reference's client
+/// checks them only when present (`StorageClientBase.ts:375-383`).
+pub fn settings_answer(settings: &crate::entities::TableSettings) -> Result<Value, Error> {
+    let mut answer = serde_json::to_value(settings)?;
+    answer["chain"] = Value::from(answered_chain(&settings.chain));
+    if settings.dbtype.as_deref() == Some("D1") {
+        answer["dbtype"] = Value::from("SQLite");
+    }
+    Ok(answer)
+}
+
+/// `createAction`'s answer with each input's script type also under `type`,
+/// the reference's name for it (`StorageCreateTransactionSdkInput.type`; the
+/// reference's signer refuses a storage input whose `type` is not `P2PKH`,
+/// `buildSignableTransaction.ts:145-150` at ts-stack 57c5f13). `inputType`,
+/// the name this estate's toolbox reads, stays.
+pub fn with_input_type(mut answer: Value) -> Value {
+    if let Some(inputs) = answer.get_mut("inputs").and_then(Value::as_array_mut) {
+        for input in inputs {
+            if let Some(kind) = input.get("inputType").cloned() {
+                input["type"] = kind;
+            }
+        }
+    }
+    answer
+}
+
+/// `getCapabilities` per the reference's `StorageCapabilities` at ts-stack
+/// 57c5f13 (`sdk/ActionBatch.interfaces.ts:13-55`): every member is optional
+/// and its absence says the store does not offer it. This server offers none
+/// of them (scheduled concurrent access, BRC-177 no-send expiry, action
+/// batches), so the answer is empty.
+pub fn capabilities() -> Value {
+    serde_json::json!({})
+}
+
 async fn handle_make_available<
     B: crate::services::BroadcastService + crate::services::ProofService,
 >(
@@ -171,13 +237,14 @@ async fn handle_make_available<
     id: Value,
 ) -> Result<Value, Error> {
     let settings = storage.make_available().await?;
-    let result = serde_json::to_value(&settings)?;
+    let result = settings_answer(&settings)?;
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result)).unwrap())
 }
 
 /// `migrate` is answered without a write, as the reference ignores it
-/// (`StorageServer.ts:1040-1043`): the stored chain, or the refusal of a store
-/// the operator has not initialized (README, "Bindings and settings").
+/// (`StorageServer.ts:1329-1331` at ts-stack 57c5f13): the chain as
+/// `makeAvailable` answers it, or the refusal of a store the operator has not
+/// initialized (README, "Bindings and settings").
 async fn handle_migrate<B: crate::services::BroadcastService + crate::services::ProofService>(
     storage: &mut StorageD1<'_, B>,
     id: Value,
@@ -185,7 +252,7 @@ async fn handle_migrate<B: crate::services::BroadcastService + crate::services::
     let settings = storage.make_available().await?;
     Ok(serde_json::to_value(JsonRpcResponse::success(
         id,
-        serde_json::json!(settings.chain),
+        serde_json::json!(answered_chain(&settings.chain)),
     ))?)
 }
 
@@ -406,7 +473,7 @@ async fn handle_create_action<
     let result = storage
         .create_action(user_id, args, named_inputs_only)
         .await?;
-    let result_val = serde_json::to_value(&result)?;
+    let result_val = with_input_type(serde_json::to_value(&result)?);
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
 }
 
@@ -608,6 +675,30 @@ async fn handle_insert_certificate<
     Ok(serde_json::to_value(JsonRpcResponse::success(id, result_val)).unwrap())
 }
 
+/// `insertCertificateAuth(auth, certificate)`, the reference's name for
+/// `insertCertificate` (`StorageClientBase.ts:1451-1452` at ts-stack
+/// 57c5f13): the same insert for the session's user, answered with the new
+/// certificate's id, the number the reference's method returns.
+async fn handle_insert_certificate_auth<
+    B: crate::services::BroadcastService + crate::services::ProofService,
+>(
+    storage: &StorageD1<'_, B>,
+    params: Value,
+    id: Value,
+    auth: Option<&AuthId>,
+) -> Result<Value, Error> {
+    let auth = auth.ok_or_else(|| {
+        Error::ValidationError("insertCertificateAuth requires authentication".to_string())
+    })?;
+    let (user_id, _auth) = storage.resolve_auth(auth).await?;
+    let args: InsertCertificateArgs = serde_json::from_value(extract_args(&params, true))?;
+    let result = storage.insert_certificate(user_id, args).await?;
+    Ok(serde_json::to_value(JsonRpcResponse::success(
+        id,
+        serde_json::json!(result.certificate.certificate_id),
+    ))?)
+}
+
 async fn handle_relinquish_certificate<
     B: crate::services::BroadcastService + crate::services::ProofService,
 >(
@@ -699,6 +790,88 @@ async fn handle_unreserve_outputs<
 }
 
 #[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use crate::entities::TableSettings;
+    use serde_json::json;
+
+    fn stored(chain: &str, dbtype: Option<&str>) -> TableSettings {
+        serde_json::from_value(json!({
+            "settingsId": 1, "storageIdentityKey": "02aa", "storageName": "wallet-infra",
+            "chain": chain, "maxOutputScript": 10000, "dbtype": dbtype,
+            "createdAt": "2026-01-02T03:04:05Z", "updatedAt": "2026-01-02T03:04:06Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_stored_mainnet_and_d1_are_answered_main_and_sqlite() {
+        let answer = settings_answer(&stored("mainnet", Some("D1"))).unwrap();
+        assert_eq!(answer["chain"], "main");
+        assert_eq!(answer["dbtype"], "SQLite");
+        assert_eq!(answer["storageIdentityKey"], "02aa");
+        assert_eq!(answer["storageName"], "wallet-infra");
+        assert_eq!(answer["maxOutputScript"], 10000);
+        assert_eq!(answer["settingsId"], 1);
+        assert_eq!(answer["createdAt"], "2026-01-02T03:04:05Z");
+        assert_eq!(answer["updatedAt"], "2026-01-02T03:04:06Z");
+        assert_eq!(answered_chain("mainnet"), "main");
+    }
+
+    #[test]
+    fn every_other_stored_value_is_answered_as_stored() {
+        for chain in ["main", "test", "testnet", "regtest", "other"] {
+            assert_eq!(
+                settings_answer(&stored(chain, None)).unwrap()["chain"],
+                chain
+            );
+            assert_eq!(answered_chain(chain), chain);
+        }
+        for dbtype in ["SQLite", "MySQL", "d1", "Postgres"] {
+            let answer = settings_answer(&stored("mainnet", Some(dbtype))).unwrap();
+            assert_eq!(answer["dbtype"], dbtype);
+        }
+        let answer = settings_answer(&stored("mainnet", Some("D1"))).unwrap();
+        assert!(answer.get("created_at").is_none() && answer.get("updated_at").is_none());
+        assert!(settings_answer(&stored("mainnet", None))
+            .unwrap()
+            .get("dbtype")
+            .is_none());
+    }
+
+    /// This estate's toolbox reads the answer into a `TableSettings` whose
+    /// dates are `createdAt` with the alias `created_at`
+    /// (bsv-wallet-toolbox-rs `src/storage/entities/mod.rs`, the same derive
+    /// as this crate's own type): the answer must read there.
+    #[test]
+    fn the_answer_reads_as_this_estates_toolbox_reads_it() {
+        let answer = settings_answer(&stored("mainnet", Some("D1"))).unwrap();
+        let read: TableSettings = serde_json::from_value(answer).expect("the toolbox reads it");
+        assert_eq!(read.chain, "main");
+        assert_eq!(read.dbtype.as_deref(), Some("SQLite"));
+    }
+
+    #[test]
+    fn create_action_inputs_carry_type_beside_input_type() {
+        let answer = with_input_type(json!({"reference": "r", "inputs": [
+            {"vin": 0, "inputType": "P2PKH"}, {"vin": 1, "inputType": ""}
+        ]}));
+        assert_eq!(answer["inputs"][0]["type"], "P2PKH");
+        assert_eq!(answer["inputs"][0]["inputType"], "P2PKH");
+        assert_eq!(answer["inputs"][1]["type"], "");
+        assert_eq!(
+            with_input_type(json!({"inputs": []})),
+            json!({"inputs": []})
+        );
+    }
+
+    #[test]
+    fn capabilities_offer_nothing_the_server_does_not_do() {
+        assert_eq!(capabilities(), json!({}));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
 
@@ -732,6 +905,30 @@ mod tests {
                 let ids: Vec<String> = ids.expect("ids").iter().map(|t| t.to_string()).collect();
                 assert_eq!(ids, [TXID], "{id}");
             }
+        }
+    }
+
+    /// `options.returnTXIDOnly` that is not a boolean is refused (the
+    /// library's typed read; docs/DIVERGENCES.md row 20); a boolean or none
+    /// is read.
+    #[test]
+    fn return_txid_only_that_is_not_a_boolean_is_refused() {
+        for bad in [json!("yes"), json!(1), json!({})] {
+            let e = super::create_action_args(json!({
+                "description": "an action", "options": { "returnTXIDOnly": bad.clone() },
+            }))
+            .err()
+            .unwrap_or_else(|| panic!("{bad}: taken"));
+            assert!(e.to_string().contains("expected a boolean"), "{bad}: {e}");
+        }
+        for good in [json!(true), json!(false), json!(null)] {
+            assert!(
+                super::create_action_args(json!({
+                    "description": "an action", "options": { "returnTXIDOnly": good.clone() },
+                }))
+                .is_ok(),
+                "{good}"
+            );
         }
     }
 

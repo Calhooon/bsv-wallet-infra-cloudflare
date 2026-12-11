@@ -29,12 +29,22 @@ pub struct JsonRpcError {
     pub id: Value,
 }
 
+/// The error object: the JSON-RPC members every caller reads (`code`,
+/// `message`, `data`), and beside them the members the reference's client
+/// decodes as its `WalletError` (`isError`, `name`, and `parameter` where the
+/// refusal names one: `WalletErrorFromJson.ts` at ts-stack 57c5f13).
 #[derive(Debug, Serialize)]
 pub struct JsonRpcErrorBody {
     pub code: i32,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+    #[serde(rename = "isError", skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<String>,
 }
 
 // Standard JSON-RPC error codes
@@ -43,6 +53,24 @@ pub const INVALID_REQUEST: i32 = -32600;
 pub const METHOD_NOT_FOUND: i32 = -32601;
 pub const INVALID_PARAMS: i32 = -32602;
 pub const INTERNAL_ERROR: i32 = -32603;
+
+/// The reference's `WalletError` name for an error answered under `code`:
+/// a request that is not JSON-RPC is `WERR_BAD_REQUEST`, an unknown method
+/// `WERR_NOT_IMPLEMENTED`, a refused argument (and a thing it names that is
+/// not here, -32001) `WERR_INVALID_PARAMETER`, a collapsed fault
+/// `WERR_INTERNAL`, another user's identity (-32003) `WERR_UNAUTHORIZED`.
+/// Any other code (the response bound's -32005, answered 413 as the
+/// reference answers it, with no name) carries none.
+pub fn wallet_error_name(code: i32) -> Option<&'static str> {
+    match code {
+        PARSE_ERROR | INVALID_REQUEST => Some("WERR_BAD_REQUEST"),
+        METHOD_NOT_FOUND => Some("WERR_NOT_IMPLEMENTED"),
+        INVALID_PARAMS | -32001 => Some("WERR_INVALID_PARAMETER"),
+        INTERNAL_ERROR => Some("WERR_INTERNAL"),
+        -32003 => Some("WERR_UNAUTHORIZED"),
+        _ => None,
+    }
+}
 
 impl JsonRpcResponse {
     pub fn success(id: Value, result: Value) -> Self {
@@ -62,6 +90,9 @@ impl JsonRpcError {
                 code,
                 message: message.into(),
                 data: None,
+                is_error: wallet_error_name(code).map(|_| true),
+                name: wallet_error_name(code),
+                parameter: None,
             },
             id,
         }
@@ -274,6 +305,9 @@ mod tests {
             code: -32602,
             message: "test".to_string(),
             data: None,
+            is_error: None,
+            name: None,
+            parameter: None,
         };
         let val = serde_json::to_value(&body).unwrap();
         assert!(val.get("data").is_none());
@@ -285,6 +319,9 @@ mod tests {
             code: -32603,
             message: "test".to_string(),
             data: Some(json!({"detail": "extra info"})),
+            is_error: None,
+            name: None,
+            parameter: None,
         };
         let val = serde_json::to_value(&body).unwrap();
         assert_eq!(val["data"]["detail"], "extra info");

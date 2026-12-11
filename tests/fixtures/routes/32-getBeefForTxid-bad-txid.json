@@ -25,7 +25,9 @@
     "body": {
       "error": {
         "code": -32602,
-        "message": "getBeefForTxid: txid must be 64 hex chars"
+        "isError": true,
+        "message": "getBeefForTxid: txid must be 64 hex chars",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 14,
       "jsonrpc": "2.0"

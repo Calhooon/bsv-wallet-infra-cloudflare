@@ -69,12 +69,56 @@ are named by their program and their date, and the manifest then read 0.1.0.
   `tests/worker_beef_at_rest.mjs` holds both answers for a subject of 64
   bytes at rest and inline, and the route fixture of a BEEF cut short
   carries the library's 0.9 words.
+- **The reference's storage client can use this server (#23).** The
+  settings are answered by a mapping, with no write: `makeAvailable`, the new
+  `getSettings` and `migrate` answer a stored `mainnet` as `main` and a
+  stored `D1` as `SQLite`; every other stored value as stored; the row is not
+  rewritten. The dates stay `createdAt` and `updatedAt` (the snake-case
+  names are not added beside them: this estate's toolbox reads either name,
+  and both at once are refused there). `getCapabilities` answers `{}` (no
+  scheduled concurrent access, no BRC-177 no-send expiry, no action
+  batches). `destroy` answers `null` and destroys nothing.
+  `insertCertificateAuth(auth, certificate)` inserts as `insertCertificate`
+  does and answers the new certificate's id.
+- **An error carries the reference's `WalletError` members beside its own.**
+  Every JSON-RPC error keeps its `code`, `message` and `data` byte for byte
+  and adds `isError: true` and `name`: `WERR_INVALID_PARAMETER` for -32602
+  and -32001, `WERR_INTERNAL` for -32603, `WERR_UNAUTHORIZED` for -32003,
+  `WERR_NOT_IMPLEMENTED` for -32601, `WERR_BAD_REQUEST` for -32700 and
+  -32600; `parameter` where the refusal names one (the outpoint of
+  `ERR_INPUT_UNAVAILABLE`, `tx` for `ERR_TX_REFUSED` and `ERR_PAYMENT_SIZE`).
+  The response bound's 413 -32005 is unchanged.
+- **`findOrInsertUser` with an identity other than the session's** is
+  answered as the reference answers it: HTTP 200 (was 401), its `code`
+  -32003, `message` and `data` as before, with `name: "WERR_UNAUTHORIZED"`.
+  It is the one method that takes an identity from its arguments; every
+  other acts for the session's identity.
+- **`createAction`'s inputs carry `type`** beside `inputType` (the
+  reference's signer reads `type`), and **a new action's `reference` is
+  twelve random bytes in base64**, as the reference writes it and as the
+  reference's wallet requires it back; a reference written before is read as
+  any text.
+- **`tests/worker_reference_client.mjs`**, the CI job `reference-client`:
+  the reference's `StorageClient` (`@bsv/wallet-toolbox-client` 2.18.1)
+  completes `makeAvailable`, `findOrInsertUser`, `internalizeAction`,
+  `listOutputs`, `listActions`, `createAction`, `abortAction`,
+  `processAction` and `destroy` against the compiled Worker.
+  `tests/stored_beef_readers.rs` reads an export of stored transactions
+  (`STORED_TX_ROWS`, skipped without it) through the readers `createAction`
+  and `listOutputs` use. `docs/DIVERGENCES.md` gains rows 20 to 30.
 - No migration, no `wrangler.toml` change.
 
 ### Migration
 
 A caller that sends `tx` as hex or as an array of bytes, txid lists in either
-form, and its optional members absent or `null`, changes nothing. A caller
+form, and its optional members absent or `null`, changes nothing. A caller of
+`makeAvailable` or `migrate` that compares `chain` with `mainnet`, or `dbtype`
+with `D1`, compares with `main` and `SQLite` (or accepts both). A caller that
+reads an error by `code`, `message` or `data` meets them unchanged, beside the
+added `isError`, `name` and `parameter`. A caller that calls
+`findOrInsertUser` with another identity meets HTTP 200 where it met 401.
+`getSettings`, `getCapabilities`, `destroy` and `insertCertificateAuth` are
+answered where they were -32601. A new action's `reference` is a base64 text. A caller
 whose identity key is sent uncompressed sends the compressed form. A client
 that holds a sign-in session keeps it across the deploy; a client that is
 answered 401 signs in again, as it does today.

@@ -20,7 +20,9 @@
     "body": {
       "error": {
         "code": -32602,
-        "message": "missing identityKey"
+        "isError": true,
+        "message": "missing identityKey",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 6,
       "jsonrpc": "2.0"
