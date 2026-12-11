@@ -13,11 +13,13 @@
 //! followed by `Beef::sort_txs` reaches, and [`admit_beef`] refuses a BEEF
 //! whose estimate is over [`PARSE_BUDGET`].
 //!
-//! The constants are measured, not derived: bsv-rs 0.9.8's parse and sort
-//! under a counting allocator that charges every block its size plus 16 bytes
-//! (`tests/beef_measure.rs`, which holds the estimate over the measured peak on
-//! every shape it builds). A native build's types are at least as large as a
-//! wasm32 build's, so the native measure bounds the Worker's.
+//! The BUMP constants are derived from what bsv-rs 0.9.8's reader keeps (the
+//! note beside them); the others are measured. Every one is held by bsv-rs
+//! 0.9.8's parse and sort under a counting allocator that charges every block
+//! its size plus 16 bytes (`tests/beef_measure.rs`, which holds the estimate
+//! over the measured peak on every shape it builds). A native build's types
+//! are at least as large as a wasm32 build's, so the native measure bounds the
+//! Worker's.
 
 use crate::error::Error;
 
@@ -123,23 +125,46 @@ const PER_ENTRY: u64 = 2_700;
 const PER_TXID_ONLY: u64 = 300;
 const PER_INPUT: u64 = 950;
 const PER_OUTPUT: u64 = 175;
-const PER_BUMP: u64 = 64;
+// The BUMP constants pay for what bsv-rs 0.9.8's reader (`Beef::collect`)
+// holds for every BUMP read so far (sizes native; a block charged 16 bytes
+// over its size; a hash table's bucket its entry and one control byte, at
+// most 16/7 of a bucket an entry when it has just grown and 24/7 while it
+// grows, the old and the new buckets live at once; a `Vec` at most twice
+// its length, three times while it grows). The reader keeps no copy of a
+// BUMP's bytes, so their `PER_BYTE` charge (each leaf's offset and flag, a
+// hash's 32 bytes, each level's leaf count, the height and tree height)
+// pays for the BUMP's structures too.
+//
+// A BUMP: its `MerklePath` (32 bytes) in the BEEF's BUMPs, its (height,
+// root) (40) in the structure check's list of roots, its height's root (40)
+// in the check's table of leading roots, one of them growing (285 at
+// worst), and its path's block (16): 301, less what one level and the four
+// bytes every BUMP has pay over their own (196): 105, rounded up.
+const PER_BUMP: u64 = 110;
+// A level: its slot in the path (24) and its leaves' block (16), and the
+// transient of the root's walk over one level of the BUMP being read (a
+// table of the level's leaves, of the path nodes and of their parents);
+// measured with the other measured constants.
 const PER_BUMP_LEVEL: u64 = 230;
-// The four BUMP leaf constants (the two below, `BUMP_PER_LEAF` and
-// `BUMP_PER_HASH`) are measured against bsv-rs 0.9.8's reader: the least that
-// hold the estimate a fifth over every measured parse, rounded up. They are
-// measured again at each bsv-rs pin: `tests/beef_measure.rs`,
-// `the_estimate_bounds_the_parse`, prints each shape's estimate over its
-// measured parse.
+// A leaf: its `MerklePathLeaf` (48) in its level; 70 since 0.8.0.
 const PER_BUMP_LEAF: u64 = 70;
-const PER_BUMP_HASH: u64 = 40;
+// A hash: at level 0, one entry (a txid and a BUMP's position, 40) in the
+// check's table of the txids the BUMPs prove, kept for the whole parse over
+// every BUMP: 141 while the table grows, of which its 32 bytes' `PER_BYTE`
+// charge pays 64: 77, rounded up. Hashes above level 0 are charged alike.
+const PER_BUMP_HASH: u64 = 80;
 // The transient of one transaction's own parse (bsv-rs reads a raw entry twice).
 const TX_PER_PARSE: u64 = 256;
 const TX_PER_BYTE: u64 = 7;
 const TX_PER_INPUT: u64 = 32;
 const TX_PER_OUTPUT: u64 = 110;
-// The transient of one BUMP's own parse (its leaves sorted and indexed, its
-// root computed from every txid it carries).
+// The transient of the largest BUMP's own parse, freed before the next
+// BUMP is read: per leaf, the decoder's `Leaf` (56) in a `Vec` grown by
+// pushes, the set of offsets seen (16 an entry), and the root's walk's table
+// of level 0 by offset (48 an entry): 263 at once at worst, which this and
+// `PER_BUMP_LEAF` pay; per hash, the walk's path nodes (56) twice, its
+// table of them (48 an entry) and of their parents (40 an entry): 318.
+// Measured, and held by that derivation.
 const BUMP_PER_LEAF: u64 = 210;
 const BUMP_PER_HASH: u64 = 320;
 

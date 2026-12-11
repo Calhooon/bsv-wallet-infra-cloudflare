@@ -8,8 +8,10 @@
 //!    `Beef::sort_txs` on every family of `support/beef_shapes.rs` at sizes
 //!    from 10 KB to 1.5 MB and at the payment figure, the BUMP families at
 //!    the sizes between, on random valid BEEFs (V1, V2, AtomicBEEF), on a
-//!    pair merged as processAction merges it, and on BEEFs of distinct hashed
-//!    leaves just past each growth of the reader's index of them;
+//!    pair merged as processAction merges it, and just past each growth of
+//!    the reader's tables on BEEFs of many BUMPs and of one (their leaves
+//!    hashes, txids or duplicates) and of many minimal transactions, with the
+//!    largest of each shape the door admits;
 //! 2. each door's request under the ceiling, through the steps the Worker takes
 //!    for it: the body, the JSON-RPC parse, the argument's clone and decode,
 //!    then, for `internalizeAction`, the measure, the parse, its clone and
@@ -1026,24 +1028,54 @@ fn an_output_count_reserves_no_more_than_the_bytes_hold() {
     }
 }
 
-/// One BUMP at `height` whose level 0 is `n` hashed leaves in a row from
-/// offset 0, each a hash of its own (`first` the first, where given), as tall
-/// as they need; where a level's row is odd, the duplicate that pairs its
-/// last node.
-fn hashed_row(height: u64, n: u64, first: Option<[u8; 32]>) -> Vec<u8> {
+/// What a BUMP's level-0 leaves are, past the first (a txid): a hash (flag
+/// 0), a txid (flag 2) or a duplicate (flag 1). The reader keeps a hash and
+/// a txid alike, a path leaf and an entry in its table of the txids the
+/// BUMPs prove; a duplicate, a path leaf alone.
+#[derive(Clone, Copy, Debug)]
+enum LeafKind {
+    Hash,
+    Txid,
+    Duplicate,
+}
+
+/// One BUMP at `height` whose level 0 is `n` leaves in a row from offset 0,
+/// the first a txid (`first`, where given) and the rest of `kind`, each hash
+/// of its own, as tall as the offsets need. A row of hashes is climbed whole
+/// (where a level's row is odd, the duplicate that pairs its last node); a
+/// row of duplicates leaves the first leaf's path alone, its sibling at each
+/// level a duplicate.
+fn leaf_row(height: u64, n: u64, first: Option<[u8; 32]>, kind: LeafKind) -> Vec<u8> {
+    let flag = match kind {
+        LeafKind::Hash => 0u8,
+        LeafKind::Txid => 2,
+        LeafKind::Duplicate => 1,
+    };
+    let first_flag = if flag == 1 { 2 } else { flag };
     let mut level0: Vec<(u64, u8, [u8; 32])> = (0..n)
         .map(|k| {
             let mut h = [0x5Au8; 32];
             h[..8].copy_from_slice(&height.to_le_bytes());
             h[8..16].copy_from_slice(&k.to_le_bytes());
-            (k, 2u8, if k == 0 { first.unwrap_or(h) } else { h })
+            match k {
+                0 => (0, first_flag, first.unwrap_or(h)),
+                _ => (k, flag, h),
+            }
         })
         .collect();
+    let tall = 64 - n.saturating_sub(1).leading_zeros();
+    let mut levels = Vec::new();
+    if let LeafKind::Duplicate = kind {
+        levels.push(level0);
+        for _ in 1..tall {
+            levels.push(vec![(1u64, 1u8, [0u8; 32])]);
+        }
+        return bump(height, &levels);
+    }
     if n > 1 && n % 2 == 1 {
         level0.push((n, 1, [0u8; 32]));
     }
-    let tall = 64 - n.saturating_sub(1).leading_zeros();
-    let mut levels = vec![level0];
+    levels.push(level0);
     let mut row = n;
     for _ in 1..tall {
         row = row.div_ceil(2);
@@ -1056,62 +1088,213 @@ fn hashed_row(height: u64, n: u64, first: Option<[u8; 32]>) -> Vec<u8> {
     bump(height, &levels)
 }
 
-/// A BEEF of `leaves` distinct hashed leaves at level 0, `per_bump` to a
-/// BUMP (the last BUMP the rest), each BUMP at a height of its own, over one
-/// proven transaction whose txid is the first leaf; the BEEF and its BUMPs.
-fn hashed_leaves_beef(leaves: u64, per_bump: u64) -> (Vec<u8>, u64) {
+/// A BEEF of `leaves` level-0 leaves of `kind`, `per_bump` to a BUMP (the
+/// last BUMP the rest), each BUMP at a height of its own, over one proven
+/// transaction whose txid is the first leaf; the BEEF and its BUMPs.
+fn leaves_beef(leaves: u64, per_bump: u64, kind: LeafKind) -> (Vec<u8>, u64) {
     let r = root(&[0], 0);
     let bumps: Vec<Vec<u8>> = (0..leaves.div_ceil(per_bump))
         .map(|b| {
             let n = per_bump.min(leaves - b * per_bump);
-            hashed_row(1 + b, n, (b == 0).then(|| id(&r)))
+            leaf_row(1 + b, n, (b == 0).then(|| id(&r)), kind)
         })
         .collect();
     let count = bumps.len() as u64;
     (beef(V2, &bumps, &[Entry::Proven(0, r)]), count)
 }
 
-/// The reader indexes each distinct hashed leaf once, in a table that grows
-/// when its entries pass seven eighths of its 2^k buckets. Just past each
-/// growth for k from 12 to 17, and at 449 BUMPs of 256 leaves, in many BUMPs
-/// of 256 leaves and in one BUMP of them all, the estimate is at or over the
-/// parse's heap, and where the estimate is within the budget, so is the parse.
+/// `n` minimal transactions (one input, one output, no script byte), each
+/// spending the one before it, the first proven by a BUMP of its own.
+fn minimal_chain(n: usize) -> Vec<Vec<u8>> {
+    let mut txs = vec![root(&[0], 0)];
+    while txs.len() < n {
+        let spent = In {
+            txid: id(&txs[txs.len() - 1]),
+            vout: 0,
+            script: 0,
+        };
+        txs.push(tx(&[spent], &[0], 0));
+    }
+    txs
+}
+
+/// A BEEF of the transactions of `chain`, in order.
+fn chain_beef(chain: &[Vec<u8>]) -> Vec<u8> {
+    let entries: Vec<Entry> = chain
+        .iter()
+        .enumerate()
+        .map(|(k, t)| match k {
+            0 => Entry::Proven(0, t.clone()),
+            _ => Entry::Raw(t.clone()),
+        })
+        .collect();
+    beef(V2, &[bump_of(1, id(&chain[0]))], &entries)
+}
+
+/// One measured case: the estimate and the parse's heap, kept to be judged
+/// once every case is measured.
+struct Case {
+    shape: String,
+    name: String,
+    bytes: usize,
+    read_whole: bool,
+    est: u64,
+    peak: u64,
+    largest: bool,
+}
+
+impl Case {
+    fn ratio(&self) -> f64 {
+        self.est as f64 / self.peak as f64
+    }
+}
+
+/// Measure and parse `bytes`, print the case, and keep it.
+fn growth_case(shape: &str, name: String, bytes: &[u8], largest: bool) -> Case {
+    let m = measure(bytes);
+    let (parsed, peak) = parse_peak(bytes);
+    let c = Case {
+        shape: shape.to_string(),
+        name,
+        bytes: bytes.len(),
+        read_whole: m.readable && parsed,
+        est: estimate(&m.counts),
+        peak: peak as u64,
+        largest,
+    };
+    println!(
+        "growth case: {}, {}, {} bytes, estimate {} ({:.2} MiB), parse {} ({:.2} MiB), {:.3}x{}",
+        c.shape,
+        c.name,
+        c.bytes,
+        c.est,
+        mib(c.est),
+        c.peak,
+        mib(c.peak),
+        c.ratio(),
+        if c.read_whole { "" } else { ", NOT READ WHOLE" }
+    );
+    c
+}
+
+/// The most units whose BEEF (`make`) the door admits: a search between one,
+/// which it admits, and `hi`, which it refuses.
+fn most_admitted(hi: u64, make: impl Fn(u64) -> Vec<u8>) -> u64 {
+    let (mut lo, mut hi) = (1u64, hi);
+    assert!(admit_beef(&make(lo)).is_ok() && admit_beef(&make(hi)).is_err());
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if admit_beef(&make(mid)).is_ok() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The reader indexes each distinct level-0 hash once, and each transaction
+/// once, in tables that grow when their entries pass seven eighths of their
+/// 2^k buckets. Just past each growth for k from 12 to 17, and at 449 x 256:
+/// leaves 2, 16, 256 and 4,096 to a BUMP and all in one BUMP, of hashes, of
+/// txids and of duplicates; and as many minimal transactions. In each shape
+/// also the largest BEEF the door admits. Every case is measured before any
+/// is judged: the estimate at or over the parse's heap, and where the
+/// estimate is within the budget, so is the parse.
 #[test]
 fn the_estimate_bounds_the_parse_just_past_each_table_growth() {
     let _one = lock();
     let mut totals: Vec<u64> = (12..=17u32).map(|k| (7u64 << (k - 3)) + 1).collect();
     totals.push(449 * 256);
-    let mut worst = f64::MAX;
-    for leaves in totals {
-        for per_bump in [256, leaves] {
-            let (bytes, bumps) = hashed_leaves_beef(leaves, per_bump);
-            let name = format!("{leaves} hashed leaves in {bumps} BUMPs");
-            let m = measure(&bytes);
-            assert!(m.readable, "{name}: the measure reads the whole BEEF");
-            let (parsed, peak) = parse_peak(&bytes);
-            assert!(parsed, "{name}: the BEEF parses");
-            let est = estimate(&m.counts);
-            let ratio = est as f64 / peak as f64;
-            println!(
-                "growth case: leaves {leaves}, BUMPs {bumps}, {} bytes, estimate {est} ({:.2} MiB), parse {peak} ({:.2} MiB), {ratio:.3}x",
-                bytes.len(),
-                mib(est),
-                mib(peak as u64)
-            );
-            assert!(
-                est >= peak as u64,
-                "{name} at {} bytes: the estimate {est} and the parse's {peak}",
-                bytes.len()
-            );
-            if est <= PARSE_BUDGET {
-                assert!(
-                    peak as u64 <= PARSE_BUDGET,
-                    "{name} at {} bytes: the estimate {est} within the budget, the parse's {peak} over it",
-                    bytes.len()
-                );
+    let mut cases = Vec::new();
+    for kind in [LeafKind::Txid, LeafKind::Hash, LeafKind::Duplicate] {
+        for per_bump in [Some(2u64), Some(16), Some(256), Some(4_096), None] {
+            let shape = match per_bump {
+                Some(p) => format!("{kind:?} leaves, {p} a BUMP"),
+                None => format!("{kind:?} leaves, all in one BUMP"),
+            };
+            for &leaves in &totals {
+                if per_bump.is_some_and(|p| p >= leaves) {
+                    continue; // the one-BUMP shape's case
+                }
+                let (bytes, bumps) = leaves_beef(leaves, per_bump.unwrap_or(leaves), kind);
+                let name = format!("leaves {leaves}, BUMPs {bumps}");
+                cases.push(growth_case(&shape, name, &bytes, false));
             }
-            worst = worst.min(ratio);
+            let make = |n: u64| leaves_beef(n, per_bump.unwrap_or(n), kind).0;
+            let hi: u64 = match kind {
+                LeafKind::Duplicate => 1 << 20,
+                _ => 1 << 18,
+            };
+            let most = most_admitted(hi, make);
+            let name = format!("the largest admitted, leaves {most}");
+            cases.push(growth_case(&shape, name, &make(most), true));
         }
     }
-    println!("growth cases: the estimate over the parse at least {worst:.3}x");
+    let longest = *totals.iter().max().unwrap();
+    let chain = minimal_chain(longest as usize);
+    let shape = "minimal transactions";
+    for &n in &totals {
+        let bytes = chain_beef(&chain[..n as usize]);
+        cases.push(growth_case(
+            shape,
+            format!("transactions {n}"),
+            &bytes,
+            false,
+        ));
+    }
+    let most = most_admitted(20_000, |n| chain_beef(&chain[..n as usize]));
+    let bytes = chain_beef(&chain[..most as usize]);
+    let name = format!("the largest admitted, transactions {most}");
+    cases.push(growth_case(shape, name, &bytes, true));
+
+    let mut shapes: Vec<&str> = Vec::new();
+    for c in &cases {
+        if !shapes.contains(&c.shape.as_str()) {
+            shapes.push(&c.shape);
+        }
+    }
+    for s in shapes {
+        let of: Vec<&Case> = cases.iter().filter(|c| c.shape == s).collect();
+        let least = of.iter().map(|c| c.ratio()).fold(f64::MAX, f64::min);
+        let big = of
+            .iter()
+            .find(|c| c.largest)
+            .expect("a largest admitted case");
+        println!(
+            "growth shape: {s}: {} cases, the estimate over the parse at least {least:.3}x; the largest admitted ({}): estimate {:.2} MiB, parse {:.2} MiB, the budget {:.0} MiB",
+            of.len(),
+            big.name,
+            mib(big.est),
+            mib(big.peak),
+            mib(PARSE_BUDGET)
+        );
+    }
+    let least = cases.iter().map(Case::ratio).fold(f64::MAX, f64::min);
+    println!(
+        "growth cases: {} cases, the estimate over the parse at least {least:.3}x",
+        cases.len()
+    );
+    for c in &cases {
+        let at = format!("{}, {}, at {} bytes", c.shape, c.name, c.bytes);
+        assert!(
+            c.read_whole,
+            "{at}: the measure and the library read it whole"
+        );
+        assert!(
+            c.est >= c.peak,
+            "{at}: the estimate {} and the parse's {}",
+            c.est,
+            c.peak
+        );
+        if c.est <= PARSE_BUDGET {
+            assert!(
+                c.peak <= PARSE_BUDGET,
+                "{at}: the estimate {} within the budget, the parse's {} over it",
+                c.est,
+                c.peak
+            );
+        }
+        assert!(!c.largest || c.est <= PARSE_BUDGET, "{at}: admitted");
+    }
 }
