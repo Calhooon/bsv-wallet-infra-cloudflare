@@ -254,7 +254,7 @@ pub fn atomic(subject: [u8; 32], beef: &[u8]) -> Vec<u8> {
 }
 
 /// How many families there are.
-pub const FAMILIES: usize = 22;
+pub const FAMILIES: usize = 26;
 
 /// The families, each filled to about `target` bytes.
 pub fn families(target: usize) -> Vec<(&'static str, Vec<u8>)> {
@@ -656,7 +656,99 @@ fn families_only(target: usize, only: Option<usize>) -> Vec<(&'static str, Vec<u
             beef(V2, &bumps, &[Entry::Proven(0, r)]),
         ));
     }
+    // K transactions each carrying one large script (a lock or an unlock),
+    // chained or each from a parent of its own: every transaction's bytes
+    // are held whole by the parse, not the largest one's alone.
+    for (k, (name, count, place, chained)) in [
+        ("ten large locks, chained", 10, Script::Lock, true),
+        (
+            "forty large unlocks, each its own parent",
+            40,
+            Script::Unlock,
+            false,
+        ),
+        ("three large unlocks, chained", 3, Script::Unlock, true),
+        (
+            "a hundred large locks, each its own parent",
+            100,
+            Script::Lock,
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if only.is_none_or(|o| o == 22 + k) {
+            let s = (target / count).saturating_sub(60);
+            v.push((name, large_scripts(count as u64, s, place, chained, true)));
+        }
+    }
     v
+}
+
+/// Where a large script sits: an output's lock or an input's unlock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script {
+    Lock,
+    Unlock,
+}
+
+/// A parent of its own for the `k`-th transaction (no entry of the BEEF).
+fn orphan(k: u64) -> [u8; 32] {
+    let mut t = [0xC3u8; 32];
+    t[..8].copy_from_slice(&k.to_le_bytes());
+    t
+}
+
+/// A BEEF of `k` transactions each carrying one `s`-byte script, as a lock
+/// (one output) or as an unlock (one input), its outputs and inputs
+/// otherwise empty. Chained: a proven root (a lock's first carrier, or an
+/// unlock chain's parent) and each transaction spending the one before it;
+/// else every transaction unproven over a parent of its own. With `hashed`
+/// false a chain's outpoints are a placeholder (the same bytes' lengths and
+/// counts, without hashing each transaction: for a search on the measure).
+pub fn large_scripts(k: u64, s: usize, place: Script, chained: bool, hashed: bool) -> Vec<u8> {
+    let carrier = |from: [u8; 32]| match place {
+        Script::Lock => tx(
+            &[In {
+                txid: from,
+                vout: 0,
+                script: 0,
+            }],
+            &[s],
+            0,
+        ),
+        Script::Unlock => tx(
+            &[In {
+                txid: from,
+                vout: 0,
+                script: s,
+            }],
+            &[0],
+            0,
+        ),
+    };
+    if !chained {
+        let e: Vec<Entry> = (0..k).map(|n| Entry::Raw(carrier(orphan(n)))).collect();
+        return beef(V2, &[], &e);
+    }
+    let first = match place {
+        Script::Lock => root(&[s], 0),
+        Script::Unlock => root(&[0], 0),
+    };
+    let first_id = id(&first);
+    let mut prev = first_id;
+    let mut e = vec![Entry::Proven(0, first)];
+    let carriers = match place {
+        Script::Lock => k.saturating_sub(1),
+        Script::Unlock => k,
+    };
+    for _ in 0..carriers {
+        let t = carrier(prev);
+        prev = if hashed { id(&t) } else { [0x77; 32] };
+        e.push(Entry::Raw(t));
+    }
+    beef(V2, &[bump_of(1, first_id)], &e)
 }
 
 /// A small deterministic generator (xorshift).
@@ -677,10 +769,25 @@ impl Rng {
 }
 
 /// A random valid BEEF: proven roots, unproven spenders of earlier outputs,
-/// txid-only entries, BUMPs of random shape; V1, V2 or AtomicBEEF.
+/// txid-only entries, BUMPs of random shape, scripts small and large; V1, V2
+/// or AtomicBEEF.
 pub fn random_beef(rng: &mut Rng, max_entries: u64) -> Vec<u8> {
     let version = if rng.below(4) == 0 { V1 } else { V2 };
-    let n = 1 + rng.below(max_entries);
+    // One BEEF in four carries large scripts (one script in eight of 2,000
+    // to 20,000 bytes) on at most 40 entries.
+    let large = rng.below(4) == 0;
+    let n = 1 + rng.below(if large {
+        max_entries.min(40)
+    } else {
+        max_entries
+    });
+    let script = |rng: &mut Rng, sizes: &[usize]| {
+        if large && rng.below(8) == 0 {
+            [2_000, 8_000, 20_000][rng.below(3) as usize]
+        } else {
+            sizes[rng.below(sizes.len() as u64) as usize]
+        }
+    };
     let mut bumps: Vec<Vec<u8>> = Vec::new();
     let mut e = Vec::new();
     let mut spendable: Vec<([u8; 32], u32)> = Vec::new();
@@ -688,7 +795,7 @@ pub fn random_beef(rng: &mut Rng, max_entries: u64) -> Vec<u8> {
     for k in 0..n {
         let wide = if rng.below(8) == 0 { 300 } else { 12 };
         let outs: Vec<usize> = (0..1 + rng.below(wide))
-            .map(|_| [0, 1, 25, 25, 34, 80, 300][rng.below(7) as usize])
+            .map(|_| script(rng, &[0, 1, 25, 25, 34, 80, 300]))
             .collect();
         let kind = rng.below(10);
         if version == V2 && kind == 0 {
@@ -714,7 +821,7 @@ pub fn random_beef(rng: &mut Rng, max_entries: u64) -> Vec<u8> {
                     In {
                         txid,
                         vout,
-                        script: [0, 1, 72, 107, 107, 300][rng.below(6) as usize],
+                        script: script(rng, &[0, 1, 72, 107, 107, 300]),
                     }
                 })
                 .collect();

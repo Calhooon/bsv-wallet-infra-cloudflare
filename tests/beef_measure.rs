@@ -1197,6 +1197,63 @@ fn most_admitted(hi: u64, make: impl Fn(u64) -> Vec<u8>) -> u64 {
     lo
 }
 
+/// Judge the cases once every one is measured: print each shape's least
+/// ratio and its largest admitted case, then hold the estimate at or over
+/// the parse's heap, and, where the estimate is within the budget, the
+/// parse within it too.
+fn judge(cases: &[Case]) {
+    let mut shapes: Vec<&str> = Vec::new();
+    for c in cases {
+        if !shapes.contains(&c.shape.as_str()) {
+            shapes.push(&c.shape);
+        }
+    }
+    for s in shapes {
+        let of: Vec<&Case> = cases.iter().filter(|c| c.shape == s).collect();
+        let least = of.iter().map(|c| c.ratio()).fold(f64::MAX, f64::min);
+        let big = of
+            .iter()
+            .filter(|c| c.largest)
+            .max_by_key(|c| c.peak)
+            .expect("a largest admitted case");
+        report(&format!(
+            "growth shape: {s}: {} cases, the estimate over the parse at least {least:.3}x; the largest admitted ({}): estimate {:.2} MiB, parse {:.2} MiB, the budget {:.0} MiB",
+            of.len(),
+            big.name,
+            mib(big.est),
+            mib(big.peak),
+            mib(PARSE_BUDGET)
+        ));
+    }
+    let least = cases.iter().map(Case::ratio).fold(f64::MAX, f64::min);
+    report(&format!(
+        "growth cases: {} cases, the estimate over the parse at least {least:.3}x",
+        cases.len()
+    ));
+    for c in cases {
+        let at = format!("{}, {}, at {} bytes", c.shape, c.name, c.bytes);
+        assert!(
+            c.read_whole,
+            "{at}: the measure and the library read it whole"
+        );
+        assert!(
+            c.est >= c.peak,
+            "{at}: the estimate {} and the parse's {}",
+            c.est,
+            c.peak
+        );
+        if c.est <= PARSE_BUDGET {
+            assert!(
+                c.peak <= PARSE_BUDGET,
+                "{at}: the estimate {} within the budget, the parse's {} over it",
+                c.est,
+                c.peak
+            );
+        }
+        assert!(!c.largest || c.est <= PARSE_BUDGET, "{at}: admitted");
+    }
+}
+
 /// The reader indexes each distinct level-0 hash once, and each transaction
 /// once, in tables that grow when their entries pass seven eighths of their
 /// 2^k buckets. Just past each growth for k from 12 to 17, and at 449 x 256:
@@ -1251,53 +1308,52 @@ fn the_estimate_bounds_the_parse_just_past_each_table_growth() {
     let name = format!("the largest admitted, transactions {most}");
     cases.push(growth_case(shape, name, &bytes, true));
 
-    let mut shapes: Vec<&str> = Vec::new();
-    for c in &cases {
-        if !shapes.contains(&c.shape.as_str()) {
-            shapes.push(&c.shape);
+    judge(&cases);
+}
+
+/// The parse holds every transaction's bytes until it returns, not the
+/// largest one's alone: K transactions each carrying an S-byte script, as a
+/// lock and as an unlock, chained and each over a parent of its own, for K
+/// from 1 to 100 and S from 8,000 to 285,000 bytes (to 12 MB a BEEF), and in
+/// each shape the largest BEEF the door admits for K of 1, 3, 10, 40 and 100.
+/// Every case is measured before any is judged.
+#[test]
+fn the_estimate_bounds_the_parse_of_many_large_scripts() {
+    let mut cases = Vec::new();
+    for (place, chained) in [
+        (Script::Lock, true),
+        (Script::Lock, false),
+        (Script::Unlock, true),
+        (Script::Unlock, false),
+    ] {
+        let shape = format!(
+            "large {}, {}",
+            match place {
+                Script::Lock => "locks",
+                Script::Unlock => "unlocks",
+            },
+            if chained {
+                "chained"
+            } else {
+                "each its own parent"
+            }
+        );
+        for k in [1u64, 3, 10, 30, 40, 60, 100] {
+            for s in [8_000u64, 40_000, 60_000, 120_000, 285_000] {
+                if k * s > 12_000_000 {
+                    continue;
+                }
+                let bytes = large_scripts(k, s as usize, place, chained, true);
+                cases.push(growth_case(&shape, format!("{k} x {s}"), &bytes, false));
+            }
+        }
+        for k in [1u64, 3, 10, 40, 100] {
+            let make = |s: u64| large_scripts(k, s as usize, place, chained, false);
+            let most = most_admitted(13_000_000 / k, make);
+            let bytes = large_scripts(k, most as usize, place, chained, true);
+            let name = format!("the largest admitted, {k} x {most}");
+            cases.push(growth_case(&shape, name, &bytes, true));
         }
     }
-    for s in shapes {
-        let of: Vec<&Case> = cases.iter().filter(|c| c.shape == s).collect();
-        let least = of.iter().map(|c| c.ratio()).fold(f64::MAX, f64::min);
-        let big = of
-            .iter()
-            .find(|c| c.largest)
-            .expect("a largest admitted case");
-        report(&format!(
-            "growth shape: {s}: {} cases, the estimate over the parse at least {least:.3}x; the largest admitted ({}): estimate {:.2} MiB, parse {:.2} MiB, the budget {:.0} MiB",
-            of.len(),
-            big.name,
-            mib(big.est),
-            mib(big.peak),
-            mib(PARSE_BUDGET)
-        ));
-    }
-    let least = cases.iter().map(Case::ratio).fold(f64::MAX, f64::min);
-    report(&format!(
-        "growth cases: {} cases, the estimate over the parse at least {least:.3}x",
-        cases.len()
-    ));
-    for c in &cases {
-        let at = format!("{}, {}, at {} bytes", c.shape, c.name, c.bytes);
-        assert!(
-            c.read_whole,
-            "{at}: the measure and the library read it whole"
-        );
-        assert!(
-            c.est >= c.peak,
-            "{at}: the estimate {} and the parse's {}",
-            c.est,
-            c.peak
-        );
-        if c.est <= PARSE_BUDGET {
-            assert!(
-                c.peak <= PARSE_BUDGET,
-                "{at}: the estimate {} within the budget, the parse's {} over it",
-                c.est,
-                c.peak
-            );
-        }
-        assert!(!c.largest || c.est <= PARSE_BUDGET, "{at}: admitted");
-    }
+    judge(&cases);
 }

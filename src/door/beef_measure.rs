@@ -13,10 +13,10 @@
 //! followed by `Beef::sort_txs` reaches, and [`admit_beef`] refuses a BEEF
 //! whose estimate is over [`PARSE_BUDGET`].
 //!
-//! The BUMP constants are derived from what bsv-rs 0.9.8's reader keeps (the
-//! note beside them); the others are measured. Every one is held by bsv-rs
-//! 0.9.8's parse and sort under a counting allocator that charges every block
-//! its size plus 16 bytes (`tests/beef_measure.rs`, which holds the estimate
+//! The BUMP constants and the byte terms are derived from what bsv-rs
+//! 0.9.8's reader keeps (the notes beside them); the others are measured.
+//! Every one is held by bsv-rs 0.9.8's parse and sort under a counting
+//! allocator that charges every block its size plus 16 bytes (`tests/beef_measure.rs`, which holds the estimate
 //! over the measured peak on every shape it builds). A native build's types
 //! are at least as large as a wasm32 build's, so the native measure bounds the
 //! Worker's.
@@ -118,9 +118,20 @@ pub struct Measure {
     pub readable: bool,
 }
 
-// The cost per element, in heap bytes (see the module's note on how they are found).
+// The cost per element, in heap bytes (see the module's note on how they are
+// found). Each allocation of bsv-rs's reader, the term that pays for it and
+// the test family that measures it at its worst: `docs/beef-measure-audit.md`.
 const PER_PARSE: u64 = 4 * 1024;
+// Every byte: a BUMP's structures (below), a txid-only entry's txid.
 const PER_BYTE: u64 = 2;
+// Every transaction's bytes, over every transaction, on top of `PER_BYTE`:
+// the reader keeps each raw transaction's bytes until the parse returns in
+// its entry (the decoder's body, grown by doubling and kept unshrunk: up to
+// twice its bytes), in its transaction's serialization cache (once) and in
+// its scripts (each script's own bytes, at most once): four times at worst,
+// and one more so that the estimate stays over the measured parse by a
+// margin where the bytes are all there is (five with `PER_BYTE`).
+const PER_TX_BYTE: u64 = 3;
 const PER_ENTRY: u64 = 2_700;
 const PER_TXID_ONLY: u64 = 300;
 const PER_INPUT: u64 = 950;
@@ -153,9 +164,14 @@ const PER_BUMP_LEAF: u64 = 70;
 // every BUMP: 141 while the table grows, of which its 32 bytes' `PER_BYTE`
 // charge pays 64: 77, rounded up. Hashes above level 0 are charged alike.
 const PER_BUMP_HASH: u64 = 80;
-// The transient of one transaction's own parse (bsv-rs reads a raw entry twice).
+// The transient of one transaction's own parse, freed before the next
+// transaction is read, so paid for the largest alone: the decoder's body at
+// its last growth, the old block (at most the bytes read) live beside the
+// new one `PER_TX_BYTE` pays for, and the inputs and outputs as they grow.
+// The copies the parse keeps are every transaction's, paid by `PER_BYTE`
+// and `PER_TX_BYTE` over every one, not here.
 const TX_PER_PARSE: u64 = 256;
-const TX_PER_BYTE: u64 = 7;
+const TX_PER_BYTE: u64 = 1;
 const TX_PER_INPUT: u64 = 32;
 const TX_PER_OUTPUT: u64 = 110;
 // The transient of the largest BUMP's own parse, freed before the next
@@ -181,6 +197,7 @@ pub fn estimate(c: &BeefCounts) -> u64 {
     let terms = [
         PER_PARSE,
         PER_BYTE.saturating_mul(c.bytes),
+        PER_TX_BYTE.saturating_mul(c.tx_bytes),
         PER_ENTRY.saturating_mul(c.entries),
         PER_TXID_ONLY.saturating_mul(c.txid_only),
         PER_INPUT.saturating_mul(c.inputs),

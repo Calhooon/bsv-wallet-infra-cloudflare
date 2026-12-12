@@ -46,8 +46,19 @@ are named by their program and their date, and the manifest then read 0.1.0.
   and 355). The reader keeps an entry for every hash of every BUMP until
   the parse ends. A BEEF of one BUMP of many leaves, or of leaves that are
   duplicates, is admitted at a larger size than before; one of many BUMPs
-  whose leaves carry hashes, at a size about 11% smaller. The budget
-  (24 MiB), the payment figure and the refusals' wire shapes are
+  whose leaves carry hashes, at a size about 11% smaller.
+- **The estimate pays for every transaction's bytes as 0.9.8's reader
+  keeps them** (`door::beef_measure`): an entry's body (up to twice its
+  bytes), its transaction's serialization cache and its scripts, held
+  until the parse ends. Every transaction's bytes are charged 5 heap bytes
+  a byte (2 on every byte of the BEEF, as before, and 3 more on a
+  transaction's, new); the transaction whose own read costs the most is
+  charged 1 a byte for its read (from 7). A BEEF of one large transaction
+  is admitted up to about 4.19 MB (from about 2.80 MB); one of 3 to 100
+  transactions carrying large scripts, up to about 4.7 to 5.0 MB (from
+  5.8 to 12.0 MB). Each allocation of the reader, the term that pays for it
+  and the family that measures it: `docs/beef-measure-audit.md`. The
+  budget (24 MiB), the payment figure and the refusals' wire shapes are
   unchanged.
 - **The measure reads what the library's decoder reads.** Every varint is
   read at the decoder's full 64 bits, on every target alike.
@@ -85,9 +96,12 @@ are named by their program and their date, and the manifest then read 0.1.0.
   and positional. `tests/beef_measure.rs` holds the estimate over 0.9.8's
   measured parse on every family, and just past each growth of the
   reader's tables on BEEFs of many BUMPs and of one (their leaves hashes,
-  txids or duplicates) and of many minimal transactions, with the largest
-  of each shape the door admits: the estimate at least 1.19 times the
-  parse. On the compiled Worker,
+  txids or duplicates) and of many minimal transactions, and on BEEFs of
+  1 to 100 transactions each carrying a lock or an unlock of 8,000 to
+  285,000 bytes, chained or not, with the largest of each shape the door
+  admits: the estimate at least 1.19 times the parse, every admitted parse
+  within the budget. The generated BEEFs carry scripts up to 20,000
+  bytes. On the compiled Worker,
   `tests/worker_beef_at_rest.mjs` holds both answers for a subject of 64
   bytes at rest and inline, and the route fixture of a BEEF cut short
   carries the measure's words. `tests/beef_measure.rs` holds the measure to
