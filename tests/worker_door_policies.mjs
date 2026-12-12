@@ -18,6 +18,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import http from 'node:http'
 import assert from 'node:assert/strict'
 
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
@@ -262,13 +263,32 @@ print(json.dumps(statements))
     say('list budgets: limit 1001 refused on listOutputs, listActions, findProvenTxReqs (paged), listCertificates; 1000 served')
   }
 
-  // 6. A body of 9 MiB is refused unread, 413.
+  // 6. A body of 9 MiB is refused unread, 413. The client declares the body and
+  // waits to be asked for it (`Expect: 100-continue`, as curl sends a large one):
+  // the door answers on the declared length before a byte of the body is sent.
+  // A client that writes the body regardless races the local runtime, which
+  // closes the socket under the unread bytes (ECONNRESET in place of the answer).
   {
     const body = JSON.stringify({ jsonrpc: '2.0', method: 'listOutputs', id: 1, params: ['x'.repeat(9 * 1024 * 1024)] })
-    const response = await fetch(new URL('/', base), { method: 'POST', headers: { 'content-type': 'application/json' }, body })
-    assert.equal(response.status, 413)
-    assert.deepEqual(await response.json(), { status: 'error', code: 'ERR_BODY_TOO_LARGE', description: 'The request body exceeds the endpoint limit.' })
-    say(`body of ${body.length} bytes: 413 ERR_BODY_TOO_LARGE`)
+    const answer = await new Promise((done, fail) => {
+      let sent = false
+      const request = http.request(new URL('/', base), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), expect: '100-continue' },
+      })
+      request.on('continue', () => { sent = true; request.end(body) })
+      request.on('response', response => {
+        const chunks = []
+        response.on('data', chunk => chunks.push(chunk))
+        response.on('end', () => { done({ status: response.statusCode, sent, text: Buffer.concat(chunks).toString() }); request.destroy() })
+        response.on('error', fail)
+      })
+      request.on('error', fail)
+    })
+    assert.equal(answer.status, 413)
+    assert.equal(answer.sent, false, 'the door asked for the body it refuses')
+    assert.deepEqual(JSON.parse(answer.text), { status: 'error', code: 'ERR_BODY_TOO_LARGE', description: 'The request body exceeds the endpoint limit.' })
+    say(`body of ${body.length} bytes declared: 413 ERR_BODY_TOO_LARGE before a byte of it was sent`)
   }
 
   // 7. A D1 fault answers WERR_INTERNAL's text, never the database's.
