@@ -196,6 +196,107 @@ await check('createAction then processAction: signed by the reference signer\'s 
   return `txid ${tx.id('hex')}, status ${row.status}, delayed ${vargs.isDelayed}, answer ${JSON.stringify(r)}`
 })
 
+// processAction's check of each stored output against the signed transaction
+// (`processAction.ts:446-455` at the pin): a script stored at createAction is the one signed.
+// A script over 4,096 bytes is kept in the bucket, its row's column NULL (`src/r2.rs`), and
+// read back for the comparison. Each action: the outputs named, and the storage's change (not
+// the caller's to give, so not compared); signed as the reference's signer signs it; then
+// processAction with the scripts as created (taken), or with ONE byte of one script changed
+// (refused with the reference's text and nothing written: the action's row, its outputs' and
+// its inputs' rows and the requests as before the call; then aborted to free its inputs).
+const dataScript = n => {
+  const d = n - 5 <= 0xffff ? n - 5 : n - 7
+  const h = d === n - 5 ? Buffer.from([0x00, 0x6a, 0x4d, d & 0xff, d >> 8]) : Buffer.concat([Buffer.from([0x00, 0x6a, 0x4e]), u32(d)])
+  return Buffer.concat([h, Buffer.alloc(d, 0x5a)])
+}
+const p2pkhHex = () => new P2PKH().lock(PrivateKey.fromRandom().toPublicKey().toAddress()).toHex()
+const rowsOf = async reference => {
+  const t = { ...await db.prepare('SELECT transaction_id, status, txid, raw_tx IS NULL AS no_raw_tx, input_beef IS NULL AS no_input_beef, updated_at FROM transactions WHERE reference = ?').bind(reference).first() }
+  const outputs = (await db.prepare('SELECT output_id, transaction_id, vout, change, spendable, spent_by, txid, script_offset, script_length, locking_script IS NULL AS no_script, length(locking_script) AS script_bytes, updated_at FROM outputs WHERE transaction_id = ? OR spent_by = ? ORDER BY output_id').bind(t.transaction_id, t.transaction_id).all()).results.map(r => ({ ...r }))
+  const requests = (await db.prepare('SELECT COUNT(*) AS n FROM proven_tx_reqs').first()).n
+  return { transaction: t, outputs, requests }
+}
+const blobs = await mf.getR2Bucket('BLOBS')
+const notEqual = vout => `rawTx output locking script for vout ${vout} not equal to expected output script.`
+const shown = v => JSON.stringify(v, (k, x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x) ? 'TXID' : x)
+// outputs: [{ script, description }]; tamper: the description of the output whose signed
+// script differs from the stored one by one byte; forget: the description of an output whose
+// stored script is set NULL before the call (a row with no script recorded).
+const scriptCase = async ({ outputs, tamper, forget }) => {
+  const vargs = Validation.validateCreateActionArgs({ description: 'the script check', outputs: outputs.map(o => ({ lockingScript: o.script.toString('hex'), satoshis: 1000, outputDescription: o.description })) })
+  const dcr = await client.createAction(state.auth, vargs)
+  assert.ok(dcr.outputs.some(o => o.providedBy === 'storage' && o.purpose === 'change'), 'the action has the storage\'s change')
+  const t = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(dcr.reference).first()).transaction_id
+  const vouts = {}
+  for (const o of outputs) {
+    const vout = dcr.outputs.find(x => x.outputDescription === o.description).vout
+    vouts[o.description] = vout
+    const row = await db.prepare('SELECT output_id, locking_script IS NULL AS no_script, script_length FROM outputs WHERE transaction_id = ? AND vout = ?').bind(t, vout).first()
+    assert.equal(row.script_length, o.script.length)
+    const blob = await blobs.get(`outputs/${row.output_id}/locking_script`)
+    if (o.script.length > 4096) {
+      assert.equal(row.no_script, 1, 'a large script is not in its row')
+      assert.ok(blob && Buffer.from(await blob.arrayBuffer()).equals(o.script), 'a large script is in the bucket')
+    } else {
+      assert.equal(row.no_script, 0); assert.equal(blob, null)
+    }
+    if (o.description === forget) await db.prepare('UPDATE outputs SET locking_script = NULL WHERE output_id = ?').bind(row.output_id).run()
+  }
+  const tx = sign(dcr)
+  if (tamper) {
+    const out = tx.outputs[vouts[tamper]]
+    const b = [...out.lockingScript.toBinary()]
+    b[b.length - 2] ^= 1
+    out.lockingScript = Script.fromBinary(b)
+  }
+  await tx.sign()
+  for (const o of outputs) {
+    const signed = Buffer.from(tx.outputs[vouts[o.description]].lockingScript.toBinary())
+    assert.equal(signed.equals(o.script), o.description !== tamper, `${o.description}: the signed script as intended`)
+  }
+  const before = await rowsOf(dcr.reference)
+  let answer, error
+  try {
+    answer = await client.processAction(state.auth, { isNewTx: vargs.isNewTx, isSendWith: vargs.isSendWith, isNoSend: vargs.isNoSend, isDelayed: vargs.isDelayed, reference: dcr.reference, txid: tx.id('hex'), rawTx: tx.toUint8Array(), sendWith: [] })
+  } catch (e) { error = { name: e.name, message: e.message } }
+  const after = await rowsOf(dcr.reference)
+  return { dcr, vouts, answer, error, before, after }
+}
+const taken = r => {
+  assert.equal(r.error, undefined, `refused: ${shown(r.error)}`)
+  assert.ok(['unprocessed', 'sending', 'unproven', 'completed'].includes(r.after.transaction.status), r.after.transaction.status)
+  return `taken, answer ${shown(r.answer)}, the action ${r.after.transaction.status}`
+}
+const refused = async (r, vout) => {
+  assert.ok(r.error, `taken: answer ${shown(r.answer)}, the action ${r.after.transaction.status}`)
+  assert.deepEqual(r.error, { name: 'WERR_INVALID_PARAMETER', message: notEqual(vout) })
+  assert.deepEqual(r.after, r.before, 'nothing written')
+  assert.equal(r.after.transaction.status, 'unsigned')
+  const held = r.after.outputs.filter(o => o.spent_by === r.after.transaction.transaction_id).length
+  assert.ok(held >= 1, 'its inputs still held')
+  const a = await client.abortAction(state.auth, Validation.validateAbortActionArgs({ reference: r.dcr.reference }))
+  assert.equal(a.aborted, true)
+  return `refused ${r.error.name} "${r.error.message}"; after the call: the action ${r.after.transaction.status}, txid ${r.after.transaction.txid}, ${held} input(s) still held, no request written (${r.after.requests} before and after), every row as before; aborted`
+}
+const big = n => ({ script: dataScript(n), description: `a ${n}-byte data output` })
+const small = () => ({ script: Buffer.from(p2pkhHex(), 'hex'), description: 'a 25-byte P2PKH' })
+
+for (const n of [5000, 100000]) {
+  await check(`processAction, a ${n}-byte script (in the bucket) beside a 25-byte one, one byte of the large one changed in the signed transaction: refused with the reference's text, nothing written`, async () => {
+    const r = await scriptCase({ outputs: [big(n), small()], tamper: big(n).description })
+    return refused(r, r.vouts[big(n).description])
+  })
+}
+await check('processAction, a 25-byte script beside a 5000-byte one, one byte of the small one changed: refused with the reference\'s text, nothing written', async () => {
+  const r = await scriptCase({ outputs: [big(5000), small()], tamper: 'a 25-byte P2PKH' })
+  return refused(r, r.vouts['a 25-byte P2PKH'])
+})
+for (const n of [5000, 100000]) {
+  await check(`processAction, a ${n}-byte script (in the bucket) and a 25-byte one, signed as created, with the storage's change: taken`, async () => taken(await scriptCase({ outputs: [big(n), small()] })))
+}
+await check('processAction, a 25-byte script alone, signed as created, with the storage\'s change: taken', async () => taken(await scriptCase({ outputs: [small()] })))
+await check('processAction, an output whose row holds no script (set NULL before the call), signed as created: taken', async () => taken(await scriptCase({ outputs: [big(5000), small()], forget: 'a 25-byte P2PKH' })))
+
 await check('listActions: both actions after the spend', async () => {
   const r = await client.listActions(state.auth, Validation.validateListActionsArgs({ labels: [] }))
   assert.ok(r.actions.some(a => a.txid === state.spent))
@@ -226,6 +327,36 @@ await check('insertCertificateAuth: the new certificate\'s id', async () => {
 
 await check('relinquishCertificate: the count, as the reference answers it', async () => {
   assert.equal(await client.relinquishCertificate(state.auth, { type: Buffer.from('t').toString('base64'), serialNumber: Buffer.from('s').toString('base64'), certifier: payer.toPublicKey().toString() }), 1)
+})
+
+// relinquishCertificate with type and certifier sent: the lookup binds them (and binds a null
+// for one not sent). Another user holds a row of the same serial number, type and certifier,
+// stored BEFORE the caller's, so a lookup that ignored the user would meet it first.
+await check('relinquishCertificate with type and certifier: a type or a certifier that does not match answered 0; the caller\'s own row 1; another user\'s same-serial row untouched; serial only (both bound null) 1', async () => {
+  const b64 = s => Buffer.from(s).toString('base64')
+  const certifier = payer.toPublicKey().toString()
+  const other = (await db.prepare("INSERT INTO users (identity_key, active_storage, created_at, updated_at) VALUES (?, '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z') RETURNING user_id").bind(PrivateKey.fromRandom().toPublicKey().toString()).first()).user_id
+  const ids = {}
+  for (const s of ['s2', 's3']) {
+    const cert = { type: b64('t2'), serialNumber: b64(s), certifier, subject: identityKey, revocationOutpoint: `${'00'.repeat(32)}.0`, signature: '3044', fields: [] }
+    ids[`theirs ${s}`] = (await db.prepare('INSERT INTO certificates (user_id, serial_number, type, certifier, subject, revocation_outpoint, signature) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING certificate_id').bind(other, cert.serialNumber, cert.type, certifier, identityKey, cert.revocationOutpoint, cert.signature).first()).certificate_id
+    ids[`mine ${s}`] = await client.insertCertificateAuth(state.auth, cert)
+  }
+  const deleted = async () => Object.fromEntries(await Promise.all(Object.entries(ids).map(async ([k, id]) => [k, (await db.prepare('SELECT is_deleted FROM certificates WHERE certificate_id = ?').bind(id).first()).is_deleted])))
+  const answers = {}
+  answers.wrongType = await client.relinquishCertificate(state.auth, { type: b64('t3'), serialNumber: b64('s2'), certifier })
+  answers.wrongCertifier = await client.relinquishCertificate(state.auth, { type: b64('t2'), serialNumber: b64('s2'), certifier: PrivateKey.fromRandom().toPublicKey().toString() })
+  const afterWrong = await deleted()
+  answers.matching = await client.relinquishCertificate(state.auth, { type: b64('t2'), serialNumber: b64('s2'), certifier })
+  const afterMatching = await deleted()
+  answers.serialOnly = await client.rpcCall('relinquishCertificate', [state.auth, { serialNumber: b64('s3') }])
+  const afterSerialOnly = await deleted()
+  const said = `answers ${JSON.stringify(answers)}; is_deleted after the two that do not match ${JSON.stringify(afterWrong)}, after the match ${JSON.stringify(afterMatching)}, after serial only ${JSON.stringify(afterSerialOnly)}`
+  assert.deepEqual(answers, { wrongType: 0, wrongCertifier: 0, matching: 1, serialOnly: 1 }, said)
+  assert.deepEqual(afterWrong, { 'theirs s2': 0, 'mine s2': 0, 'theirs s3': 0, 'mine s3': 0 }, said)
+  assert.deepEqual(afterMatching, { 'theirs s2': 0, 'mine s2': 1, 'theirs s3': 0, 'mine s3': 0 }, said)
+  assert.deepEqual(afterSerialOnly, { 'theirs s2': 0, 'mine s2': 1, 'theirs s3': 0, 'mine s3': 1 }, said)
+  return said
 })
 
 await check('a refusal decodes as the reference\'s WalletError', async () => {
