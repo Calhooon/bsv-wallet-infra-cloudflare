@@ -44,6 +44,11 @@ struct OutputForProcessRow {
     vout: Option<f64>,
     change: Option<f64>,
     custom_instructions: Option<String>,
+    /// The script stored when the action was created, hex; empty when none
+    /// is stored in the row (`script_absent`), as for change.
+    locking_script: Option<String>,
+    script_absent: Option<f64>,
+    script_length: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,6 +173,31 @@ pub fn admit_signed_tx(raw_tx: &[u8], input_beef: Option<&[u8]>) -> Result<()> {
         m => m.map(|m| m.counts),
     };
     admit_tx(raw_tx, stored.as_ref())
+}
+
+/// The reference's check of each stored output against the signed
+/// transaction (`processAction.ts:446-455` at `ts-stack@57c5f13`): where the
+/// action stored the output's script when it was created, the signed
+/// transaction's output at that `vout` carries the same script. A script the
+/// storage could not know (change, which the caller derives) is not stored,
+/// so not compared. An output the signed transaction does not have is refused
+/// too: no script there can be the one stored.
+pub fn check_signed_output(
+    raw_tx: &[u8],
+    scripts: &[ScriptInfo],
+    vout: usize,
+    stored: Option<&[u8]>,
+) -> Result<()> {
+    let signed = scripts
+        .get(vout)
+        .and_then(|i| raw_tx.get(i.offset..i.offset.checked_add(i.length)?));
+    match (signed, stored) {
+        (Some(_), None) => Ok(()),
+        (Some(signed), Some(stored)) if signed == stored => Ok(()),
+        _ => Err(Error::ValidationError(format!(
+            "rawTx output locking script for vout {vout} not equal to expected output script."
+        ))),
+    }
 }
 
 /// Compute txid from raw transaction bytes: SHA256d, reversed.
@@ -331,11 +361,34 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // Step 8: Load output records for this transaction
         // =====================================================================
         let output_rows: Vec<OutputForProcessRow> = Query::new(
-            "SELECT output_id, vout, change, custom_instructions FROM outputs WHERE transaction_id = ? ORDER BY vout",
+            "SELECT output_id, vout, change, custom_instructions, \
+             hex(locking_script) AS locking_script, locking_script IS NULL AS script_absent, \
+             script_length FROM outputs WHERE transaction_id = ? ORDER BY vout",
         )
         .bind(tx_id)
         .fetch_all(self.db)
         .await?;
+
+        // Every stored output against the signed transaction, before anything
+        // is written: a script stored at creation must be the one signed.
+        let blobs = crate::r2::BlobStore::new(self.blobs);
+        for row in &output_rows {
+            let output_id = row.output_id.map(|v| v as i64).unwrap_or(0);
+            let vout = row.vout.map(|v| v as usize).unwrap_or(0);
+            let stored = if row.script_absent.unwrap_or(1.0) == 0.0 {
+                Some(
+                    hex::decode(row.locking_script.as_deref().unwrap_or_default())
+                        .map_err(|e| Error::DatabaseError(e.to_string()))?,
+                )
+            } else if row.script_length.unwrap_or(0.0) as usize > crate::r2::THRESHOLD {
+                blobs
+                    .get("outputs", output_id, "locking_script", None)
+                    .await?
+            } else {
+                None
+            };
+            check_signed_output(raw_tx, &output_scripts, vout, stored.as_deref())?;
+        }
 
         bench.lap("setup");
 
@@ -1024,6 +1077,54 @@ mod tests {
         }
         tx.extend_from_slice(&0u32.to_le_bytes()); // locktime
         tx
+    }
+
+    // =========================================================================
+    // check_signed_output: the stored outputs against the signed transaction
+    // =========================================================================
+
+    const NOT_EQUAL: &str =
+        "rawTx output locking script for vout 1 not equal to expected output script.";
+
+    #[test]
+    fn a_stored_script_signed_as_stored_is_accepted() {
+        let paid = [0x76u8, 0xa9, 0x14];
+        let change = [0x51u8];
+        let raw_tx = build_raw_tx(&[(1000, &change), (5000, &paid)]);
+        let scripts = parse_output_scripts(&raw_tx).unwrap();
+        // The recipient's output, stored at creation, and the change, not.
+        check_signed_output(&raw_tx, &scripts, 1, Some(&paid[..])).unwrap();
+        check_signed_output(&raw_tx, &scripts, 0, None).unwrap();
+        // A stored empty script is a script, compared like any other.
+        let raw_empty = build_raw_tx(&[(1000, &change), (0, &[])]);
+        let empty = parse_output_scripts(&raw_empty).unwrap();
+        check_signed_output(&raw_empty, &empty, 1, Some(&[][..])).unwrap();
+    }
+
+    #[test]
+    fn a_stored_script_signed_otherwise_is_refused_with_the_references_text() {
+        let paid = [0x76u8, 0xa9, 0x14];
+        let other = [0x76u8, 0xa9, 0x15];
+        let raw_tx = build_raw_tx(&[(1000, &[0x51]), (5000, &other)]);
+        let scripts = parse_output_scripts(&raw_tx).unwrap();
+        match check_signed_output(&raw_tx, &scripts, 1, Some(&paid[..])) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, NOT_EQUAL),
+            other => panic!("expected the reference's refusal, got {other:?}"),
+        }
+        // A stored empty script signed as a non-empty one.
+        assert!(check_signed_output(&raw_tx, &scripts, 1, Some(&[][..])).is_err());
+    }
+
+    #[test]
+    fn a_stored_output_the_signed_transaction_lacks_is_refused() {
+        let raw_tx = build_raw_tx(&[(1000, &[0x51])]);
+        let scripts = parse_output_scripts(&raw_tx).unwrap();
+        for stored in [Some(&[0x51u8][..]), None] {
+            match check_signed_output(&raw_tx, &scripts, 1, stored) {
+                Err(Error::ValidationError(m)) => assert_eq!(m, NOT_EQUAL),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
     }
 
     #[test]
