@@ -4,6 +4,28 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.2, unreleased: relinquish answers for the caller's own row
+
+### Changed
+
+- **`relinquishCertificate` by serial number finds the caller's own
+  certificate**, matched on the caller, the serial number, and the `type`
+  and `certifier` when given, as the reference keys it. A caller whose
+  serial number another user also holds is answered `1` for its own; a
+  caller who holds no such certificate is answered `0`.
+- **A relinquish answers what it changed.** `relinquishOutput` and
+  `relinquishCertificate` answer `1` only when the call relinquished a row
+  still held; of two calls at once for one row, one is answered `1` and
+  the other `0`.
+- **`processAction` refuses a signed transaction whose output differs from
+  the script the action stored for it** at creation, with the reference's
+  text, "rawTx output locking script for vout N not equal to expected
+  output script.", before anything is written; and the same when the
+  signed transaction lacks an output the action stored. Change, whose
+  script the caller derives, is not compared. A stored script the server
+  cannot read back is answered `WERR_INTERNAL`, nothing written; the
+  action can be processed again or aborted.
+
 ## 0.8.1, 2026-12-12: answers written from their types
 
 ### Changed
