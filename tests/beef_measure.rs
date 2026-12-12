@@ -1149,6 +1149,13 @@ impl Case {
     }
 }
 
+/// A line of the growth cases, written past the test harness's capture so
+/// that a passing run shows it too.
+fn report(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Measure and parse `bytes`, print the case, and keep it.
 fn growth_case(shape: &str, name: String, bytes: &[u8], largest: bool) -> Case {
     let m = measure(bytes);
@@ -1162,7 +1169,7 @@ fn growth_case(shape: &str, name: String, bytes: &[u8], largest: bool) -> Case {
         peak: peak as u64,
         largest,
     };
-    println!(
+    report(&format!(
         "growth case: {}, {}, {} bytes, estimate {} ({:.2} MiB), parse {} ({:.2} MiB), {:.3}x{}",
         c.shape,
         c.name,
@@ -1173,7 +1180,7 @@ fn growth_case(shape: &str, name: String, bytes: &[u8], largest: bool) -> Case {
         mib(c.peak),
         c.ratio(),
         if c.read_whole { "" } else { ", NOT READ WHOLE" }
-    );
+    ));
     c
 }
 
@@ -1261,20 +1268,20 @@ fn the_estimate_bounds_the_parse_just_past_each_table_growth() {
             .iter()
             .find(|c| c.largest)
             .expect("a largest admitted case");
-        println!(
+        report(&format!(
             "growth shape: {s}: {} cases, the estimate over the parse at least {least:.3}x; the largest admitted ({}): estimate {:.2} MiB, parse {:.2} MiB, the budget {:.0} MiB",
             of.len(),
             big.name,
             mib(big.est),
             mib(big.peak),
             mib(PARSE_BUDGET)
-        );
+        ));
     }
     let least = cases.iter().map(Case::ratio).fold(f64::MAX, f64::min);
-    println!(
+    report(&format!(
         "growth cases: {} cases, the estimate over the parse at least {least:.3}x",
         cases.len()
-    );
+    ));
     for c in &cases {
         let at = format!("{}, {}, at {} bytes", c.shape, c.name, c.bytes);
         assert!(
