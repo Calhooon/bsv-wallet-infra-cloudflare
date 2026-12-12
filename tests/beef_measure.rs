@@ -27,7 +27,12 @@
 //! 5. every varint read at the decoder's 64 bits, and every BEEF the library
 //!    reads (generated and mutated) read whole by the measure, its estimate
 //!    over the parse;
-//! 6. `createAction`'s sign-later answer under the ceiling;
+//! 6. every answer that carries bytes (`createAction`'s, filled and not,
+//!    `listOutputs`', `findProvenTxReqs`', `processAction`'s,
+//!    `internalizeAction`'s, and the text-carrying `listActions`' and
+//!    `getBeefForTxid`'s) under the ceiling at the response bound, from the
+//!    method's result to the signed response; the sign-later answer's own
+//!    cases;
 //! 7. processAction's reading of a signed transaction's outputs reserves no
 //!    more than its bytes back, and reads every stored transaction.
 //!
@@ -39,7 +44,7 @@ use std::cell::Cell;
 
 use bsv_sdk::transaction::{Beef, Transaction};
 use rust_wallet_infra::beef_at_rest::{parse_internalize_params, InternalizeParams};
-use rust_wallet_infra::dispatch::{create_action_answer, MAX_FILLED_RESPONSE_BYTES};
+use rust_wallet_infra::dispatch::{answer, create_action_answer, MAX_FILLED_RESPONSE_BYTES};
 use rust_wallet_infra::door::beef_measure::{
     admit_beef, estimate, estimate_tx, measure, measure_tx, BEEF_TOO_LARGE, BEEF_UNREADABLE,
     PARSE_BUDGET, TX_TOO_LARGE,
@@ -47,7 +52,7 @@ use rust_wallet_infra::door::beef_measure::{
 use rust_wallet_infra::door::bounds::{bound_response, MAX_JSON_BODY_BYTES, MAX_RESPONSE_BYTES};
 use rust_wallet_infra::door::errors::{public_parts, rpc_error};
 use rust_wallet_infra::door::payment::DEFAULT_MAX_PAYMENT_BYTES;
-use rust_wallet_infra::json_rpc::JsonRpcRequest;
+use rust_wallet_infra::json_rpc::{raw, JsonRpcRequest};
 use rust_wallet_infra::services::arcade::beef_to_ef_batch;
 use rust_wallet_infra::storage::internalize_action::parse_inline_beef;
 use rust_wallet_infra::storage::process_action::{admit_signed_tx, parse_output_scripts};
@@ -893,28 +898,43 @@ fn create_result(sources: &[Vec<u8>], inputs: usize) -> StorageCreateActionResul
     }
 }
 
-/// The peak of createAction's answer path on `result`, its source
-/// transactions asked for: the answer built and filled
-/// (`dispatch::create_action_answer`), the response bound read, and the
-/// response written as the BRC-31 layer writes and signs it (the body, the
-/// body's copy in the signed payload, the payload: three copies of the
-/// text). Whether it was filled, the response's length, and the peak.
-fn answer_peak(result: StorageCreateActionResult) -> (bool, usize, usize) {
-    let ((filled, len), peak) = peak_of(move || {
-        let response = create_action_answer(result, true, json!(7)).expect("the answer");
-        let (status, response) = bound_response(response, &json!(7));
-        assert_eq!(status, 200);
-        let body = serde_json::to_vec(&response).unwrap();
+/// The response path from a method's answer to the signed response, as the
+/// Worker takes it: the response's text written (`build`), the response
+/// bound read on it, and the text signed as the BRC-31 layer signs it,
+/// borrowed as JSON (`json_rpc::raw`): the body it writes, the body's copy
+/// in the signed payload, the payload (three copies of the text). The
+/// status, the text and the peak.
+fn response_peak(build: impl FnOnce() -> String) -> ((u16, String), usize) {
+    peak_of(move || {
+        let text = build();
+        let (status, text) = bound_response(text, &json!(7));
+        let body = serde_json::to_vec(&raw(&text).unwrap()).unwrap();
         let in_payload = body.clone();
         let mut payload = Vec::with_capacity(body.len() + 64);
         payload.extend_from_slice(&in_payload);
-        let filled = response["result"]["inputs"]
-            .as_array()
-            .is_some_and(|i| i.iter().all(|i| i["sourceTransaction"].is_array()));
-        drop((response, in_payload, payload));
-        (filled, body.len())
-    });
-    (filled, len, peak)
+        assert_eq!(body, text.as_bytes(), "the text goes out as it stands");
+        drop((body, in_payload, payload));
+        (status, text)
+    })
+}
+
+/// Whether every input of `createAction`'s response carries its source
+/// transaction.
+fn filled(text: &str) -> bool {
+    let response: serde_json::Value = serde_json::from_str(text).unwrap();
+    response["result"]["inputs"]
+        .as_array()
+        .is_some_and(|i| i.iter().all(|i| i["sourceTransaction"].is_array()))
+}
+
+/// The peak of createAction's answer path on `result`, its source
+/// transactions asked for (`dispatch::create_action_answer`): whether it was
+/// filled, the response's length, and the peak.
+fn answer_peak(result: StorageCreateActionResult) -> (bool, usize, usize) {
+    let ((status, text), peak) =
+        response_peak(move || create_action_answer(result, true, &json!(7)).expect("the answer"));
+    assert_eq!(status, 200);
+    (filled(&text), text.len(), peak)
 }
 
 /// The sign-later answer stays under the request ceiling: many inputs
@@ -955,20 +975,13 @@ fn the_sign_later_answer_stays_under_the_ceiling() {
     );
     // The largest filled response the fill's bound admits: one input, its
     // transaction as large as fits (each byte written twice, in the input
-    // BEEF and in the input), and as many one-input transactions as fit.
-    let fits = |n: usize| {
-        let (filled, _, _) = answer_peak(create_result(&[zeros_tx(n, 0)], 1));
-        filled
+    // BEEF and in the input), found on the filled answer's own length.
+    let filled_len = |n: usize| {
+        create_action_answer(filled_result(n), false, &json!(7))
+            .unwrap()
+            .len()
     };
-    let (mut lo, mut hi) = (1_000usize, 1_000_000usize);
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if fits(mid) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
+    let lo = at_the_bound(filled_len, 4, MAX_FILLED_RESPONSE_BYTES);
     check(
         "the largest filled, one input",
         create_result(&[zeros_tx(lo, 0)], 1),
@@ -1356,4 +1369,274 @@ fn the_estimate_bounds_the_parse_of_many_large_scripts() {
         }
     }
     judge(&cases);
+}
+
+// =============================================================================
+// Every answer that carries bytes, at the response bound.
+// =============================================================================
+
+/// The largest `n` whose response `len(n)` is within `bound`, each step of
+/// `n` adding about `step` bytes of text (a zero byte is `0,`).
+fn at_the_bound(len: impl Fn(usize) -> usize, step: usize, bound: u64) -> usize {
+    let n0 = 100_000;
+    let l0 = len(n0);
+    let mut n = n0 + (bound as usize - l0) / step;
+    // A length's own digits move a few bytes as `n` grows.
+    while len(n) > bound as usize {
+        n -= 1;
+    }
+    n
+}
+
+fn list_outputs_result(n: usize) -> rust_wallet_infra::storage::readers::ListOutputsResult {
+    rust_wallet_infra::storage::readers::ListOutputsResult {
+        total_outputs: 0,
+        outputs: vec![],
+        beef: Some(vec![0; n]),
+    }
+}
+
+fn proven_tx_reqs(n: usize) -> Vec<rust_wallet_infra::entities::TableProvenTxReq> {
+    let mut req: rust_wallet_infra::entities::TableProvenTxReq =
+        serde_json::from_value(json!({})).unwrap();
+    req.raw_tx = Some(vec![0; n / 2]);
+    req.input_beef = Some(vec![0; n - n / 2]);
+    vec![req]
+}
+
+fn review(n: usize) -> Vec<rust_wallet_infra::types::ReviewActionResult> {
+    vec![rust_wallet_infra::types::ReviewActionResult {
+        txid: "aa".repeat(32),
+        status: rust_wallet_infra::types::ReviewActionResultStatus::DoubleSpend,
+        competing_txs: Some(vec!["bb".repeat(32)]),
+        competing_beef: Some(vec![0; n]),
+    }]
+}
+
+fn process_result(n: usize) -> rust_wallet_infra::types::StorageProcessActionResults {
+    rust_wallet_infra::types::StorageProcessActionResults {
+        send_with_results: Some(vec![]),
+        not_delayed_results: Some(review(n)),
+        log: None,
+    }
+}
+
+fn internalize_result(n: usize) -> rust_wallet_infra::types::StorageInternalizeActionResult {
+    rust_wallet_infra::types::StorageInternalizeActionResult {
+        accepted: true,
+        is_merge: false,
+        txid: "aa".repeat(32),
+        satoshis: 1000,
+        send_with_results: None,
+        not_delayed_results: Some(review(n)),
+        merge_results: None,
+        noop: None,
+    }
+}
+
+/// `listActions`' answer: one action of one output carrying `n` tags of one
+/// letter (`"a",`: the most values a byte of response for a text member).
+fn list_actions_result(n: usize) -> rust_wallet_infra::storage::readers::ListActionsResult {
+    use rust_wallet_infra::storage::readers::{ActionItem, ActionOutputItem, ListActionsResult};
+    ListActionsResult {
+        total_actions: 1,
+        actions: vec![ActionItem {
+            txid: "aa".repeat(32),
+            satoshis: 1000,
+            status: "completed".into(),
+            is_outgoing: false,
+            description: "an action".into(),
+            labels: Some(vec![]),
+            version: 1,
+            lock_time: 0,
+            outputs: Some(vec![ActionOutputItem {
+                satoshis: 1000,
+                spendable: true,
+                output_index: 0,
+                output_description: "an output".into(),
+                basket: "default".into(),
+                tags: vec!["a".into(); n],
+                locking_script: None,
+                custom_instructions: None,
+            }]),
+        }],
+    }
+}
+
+/// `getBeefForTxid`'s answer for a transaction of `n` zero bytes and no proof.
+fn beef_for_txid(n: usize) -> Option<rust_wallet_infra::storage::create_action::BeefForTxid> {
+    Some(rust_wallet_infra::storage::create_action::BeefForTxid {
+        txid: "aa".repeat(32),
+        raw_tx: hex::encode(vec![0u8; n]),
+        merkle_path: None,
+        proven: false,
+    })
+}
+
+/// `createAction`'s result with its input's source transaction already in
+/// it: the result a fill makes.
+fn filled_result(n: usize) -> StorageCreateActionResult {
+    let source = zeros_tx(n, 0);
+    let mut result = create_result(std::slice::from_ref(&source), 1);
+    result.inputs[0].source_transaction = Some(source);
+    result
+}
+
+/// One answer at the response bound: `make(n)` the method's result, `step`
+/// the text each step of `n` adds, `respond` the method's answer. The
+/// response's length and the peak from the result to the signed response.
+fn at_bound_peak<T>(
+    make: impl Fn(usize) -> T,
+    step: usize,
+    respond: impl Fn(T) -> String + Copy,
+) -> (usize, usize) {
+    let n = at_the_bound(|n| respond(make(n)).len(), step, MAX_RESPONSE_BYTES);
+    let result = make(n);
+    let ((status, text), peak) = response_peak(move || respond(result));
+    assert_eq!(status, 200);
+    (text.len(), peak)
+}
+
+fn answered<T: serde::Serialize>(result: T) -> String {
+    answer(&json!(7), &result).unwrap()
+}
+
+/// Every answer that carries bytes, the largest the response bound admits
+/// with each byte a zero (the most values a byte of response), stays under
+/// the request ceiling from the method's result to the signed response: an
+/// answer's peak memory is bounded by a small multiple of its length.
+#[test]
+fn every_answer_that_carries_bytes_stays_under_the_ceiling() {
+    let mut worst = 0usize;
+    let mut failed = Vec::new();
+    let mut run = |name: &str, (len, peak): (usize, usize)| {
+        println!(
+            "{name}: response {len} bytes ({:.2} MiB), peak {:.1} MiB",
+            mib(len as u64),
+            mib(peak as u64)
+        );
+        assert!(len as u64 <= MAX_RESPONSE_BYTES, "{name}");
+        assert!(len as u64 + 16 > MAX_RESPONSE_BYTES, "{name}: at the bound");
+        if peak > REQUEST_CEILING {
+            failed.push(format!("{name}: {:.1} MiB", mib(peak as u64)));
+        }
+        worst = worst.max(peak);
+    };
+    run(
+        "listOutputs, entire transactions",
+        at_bound_peak(list_outputs_result, 2, answered),
+    );
+    run(
+        "findProvenTxReqs",
+        at_bound_peak(proven_tx_reqs, 2, answered),
+    );
+    run(
+        "processAction, a competing BEEF",
+        at_bound_peak(process_result, 2, answered),
+    );
+    run(
+        "internalizeAction, a competing BEEF",
+        at_bound_peak(internalize_result, 2, answered),
+    );
+    run(
+        "listActions, one-letter tags",
+        at_bound_peak(list_actions_result, 4, answered),
+    );
+    run("getBeefForTxid", at_bound_peak(beef_for_txid, 2, answered));
+    run(
+        "createAction, unfilled",
+        at_bound_peak(
+            |n| create_result(&[zeros_tx(n, 0)], 1),
+            2,
+            |r| create_action_answer(r, false, &json!(7)).unwrap(),
+        ),
+    );
+    run(
+        "createAction, filled",
+        at_bound_peak(filled_result, 4, |r| {
+            create_action_answer(r, false, &json!(7)).unwrap()
+        }),
+    );
+    // The fill itself at the bound: the input BEEF parsed, the transaction
+    // taken from it, the answer written twice (unfilled, then filled).
+    let n = at_the_bound(
+        |n| {
+            create_action_answer(filled_result(n), false, &json!(7))
+                .unwrap()
+                .len()
+        },
+        4,
+        MAX_FILLED_RESPONSE_BYTES,
+    );
+    let result = create_result(&[zeros_tx(n, 0)], 1);
+    let ((status, text), peak) =
+        response_peak(move || create_action_answer(result, true, &json!(7)).unwrap());
+    assert_eq!(status, 200);
+    assert!(filled(&text), "filled at the fill's bound");
+    run("createAction, filled by the fill", (text.len(), peak));
+
+    println!(
+        "every answer that carries bytes: the largest held {:.1} MiB, the ceiling {:.0} MiB",
+        mib(worst as u64),
+        mib(REQUEST_CEILING as u64)
+    );
+    assert!(failed.is_empty(), "past the ceiling: {failed:?}");
+}
+
+/// Each answer that carries bytes is the text written before 0.8.1, byte
+/// for byte, when the result was a JSON value first: every object's members
+/// in key order, every byte a number.
+#[test]
+fn every_answer_is_the_text_written_before() {
+    use rust_wallet_infra::storage::readers::{OutpointItem, OutputItem};
+    fn before<T: serde::Serialize>(result: &T) -> String {
+        let id = json!({"b": 1, "a": "x"});
+        let result = serde_json::to_value(result).unwrap();
+        serde_json::to_string(&json!({"jsonrpc": "2.0", "result": result, "id": id})).unwrap()
+    }
+    fn now<T: serde::Serialize>(result: &T) -> String {
+        answer(&json!({"b": 1, "a": "x"}), result).unwrap()
+    }
+    let mut outputs = list_outputs_result(300);
+    outputs.beef = Some((0..=255).collect());
+    outputs.outputs = vec![OutputItem {
+        satoshis: 5,
+        spendable: true,
+        outpoint: OutpointItem {
+            txid: "cc".repeat(32),
+            vout: 1,
+        },
+        custom_instructions: Some("{\"k\":\"é\"}".into()),
+        tags: Some(vec!["t".into()]),
+        labels: None,
+        locking_script: Some("76a9".into()),
+    }];
+    assert_eq!(now(&outputs), before(&outputs), "listOutputs");
+    let reqs = proven_tx_reqs(300);
+    assert_eq!(now(&reqs), before(&reqs), "findProvenTxReqs");
+    let process = process_result(300);
+    assert_eq!(now(&process), before(&process), "processAction");
+    let mut internalize = internalize_result(300);
+    internalize.merge_results = Some(vec![rust_wallet_infra::types::MergeResult {
+        output_index: 0,
+        merged: false,
+    }]);
+    internalize.noop = Some(true);
+    assert_eq!(now(&internalize), before(&internalize), "internalizeAction");
+    let actions = list_actions_result(30);
+    assert_eq!(now(&actions), before(&actions), "listActions");
+    let beef = beef_for_txid(300);
+    assert_eq!(
+        now(&beef),
+        before(&json!({
+            "txid": "aa".repeat(32), "rawTx": "00".repeat(300),
+            "merklePath": null, "proven": false
+        })),
+        "getBeefForTxid, as the storage wrote its value"
+    );
+    assert_eq!(
+        now(&None::<u8>),
+        before(&json!(null)),
+        "getBeefForTxid, absent"
+    );
 }

@@ -13,14 +13,6 @@ pub struct JsonRpcRequest {
     pub id: Value,
 }
 
-/// JSON-RPC 2.0 success response.
-#[derive(Debug, Serialize)]
-pub struct JsonRpcResponse {
-    pub jsonrpc: &'static str,
-    pub result: Value,
-    pub id: Value,
-}
-
 /// JSON-RPC 2.0 error response.
 #[derive(Debug, Serialize)]
 pub struct JsonRpcError {
@@ -72,21 +64,27 @@ pub fn wallet_error_name(code: i32) -> Option<&'static str> {
     }
 }
 
-/// The success envelope as a JSON value, `result` moved into it (not
-/// copied): the value `serde_json::to_value` makes of
-/// [`JsonRpcResponse::success`].
-pub fn success_value(id: Value, result: Value) -> Value {
-    serde_json::json!({"jsonrpc": "2.0", "result": result, "id": id})
+/// The success response's text, `{"id":…,"jsonrpc":"2.0","result":…}`:
+/// the members in key order, as every answer has written them, `result`
+/// written from its own type straight into the text
+/// (`crate::json_text`). Every method answers through it.
+pub fn success_text<T: Serialize + ?Sized>(
+    id: &Value,
+    result: &T,
+) -> Result<String, serde_json::Error> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"{\"id\":");
+    crate::json_text::write(&mut out, id)?;
+    out.extend_from_slice(b",\"jsonrpc\":\"2.0\",\"result\":");
+    crate::json_text::write(&mut out, result)?;
+    out.push(b'}');
+    Ok(crate::json_text::utf8(out))
 }
 
-impl JsonRpcResponse {
-    pub fn success(id: Value, result: Value) -> Self {
-        Self {
-            jsonrpc: "2.0",
-            result,
-            id,
-        }
-    }
+/// A response's text as the JSON the signing layer writes, borrowed, not
+/// copied (it writes it as it stands).
+pub fn raw(text: &str) -> Result<&serde_json::value::RawValue, serde_json::Error> {
+    serde_json::from_str(text)
 }
 
 impl JsonRpcError {
@@ -210,13 +208,16 @@ mod tests {
     }
 
     // =========================================================================
-    // JsonRpcResponse serialization
+    // The success response's text
     // =========================================================================
+
+    fn success(id: Value, result: Value) -> Value {
+        serde_json::from_str(&success_text(&id, &result).unwrap()).unwrap()
+    }
 
     #[test]
     fn serialize_success_response() {
-        let resp = JsonRpcResponse::success(json!(1), json!({"status": "ok"}));
-        let val = serde_json::to_value(&resp).unwrap();
+        let val = success(json!(1), json!({"status": "ok"}));
         assert_eq!(val["jsonrpc"], "2.0");
         assert_eq!(val["result"]["status"], "ok");
         assert_eq!(val["id"], 1);
@@ -226,17 +227,37 @@ mod tests {
 
     #[test]
     fn serialize_success_response_with_null_result() {
-        let resp = JsonRpcResponse::success(json!(2), Value::Null);
-        let val = serde_json::to_value(&resp).unwrap();
+        let val = success(json!(2), Value::Null);
         assert_eq!(val["result"], Value::Null);
         assert_eq!(val["id"], 2);
     }
 
     #[test]
     fn serialize_success_response_with_string_id() {
-        let resp = JsonRpcResponse::success(json!("req-99"), json!(true));
-        let val = serde_json::to_value(&resp).unwrap();
+        let val = success(json!("req-99"), json!(true));
         assert_eq!(val["id"], "req-99");
+    }
+
+    /// The envelope's text is the one written before 0.8.1, when the
+    /// response was a JSON value first: its members in key order, with
+    /// those of the id and the result.
+    #[test]
+    fn the_success_text_is_the_one_written_before() {
+        for (id, result) in [
+            (
+                json!(1),
+                json!({"status": "ok", "b": [1, {"z": 0, "a": null}]}),
+            ),
+            (json!("x"), Value::Null),
+            (json!({"k": 2, "j": 1}), json!([255, 0, 9])),
+        ] {
+            let before = serde_json::to_string(
+                &json!({"jsonrpc": "2.0", "result": result.clone(), "id": id.clone()}),
+            )
+            .unwrap();
+            assert_eq!(success_text(&id, &result).unwrap(), before);
+            assert_eq!(raw(&before).unwrap().get(), before);
+        }
     }
 
     // =========================================================================

@@ -20,6 +20,7 @@ pub mod entities;
 pub mod error;
 pub mod health;
 pub mod json_rpc;
+pub mod json_text;
 pub mod monitor;
 pub mod r2;
 pub mod services;
@@ -703,8 +704,9 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
     .await;
 
     // Return signed JSON-RPC response, within the response bound (#22): 413 -32005 beyond 8 MiB.
-    let (status, result) = door::bounds::bound_response(result, &rpc_id);
-    sign_json_response(&result, status, &[], &session).map_err(|e| Error::from(e.to_string()))
+    let (status, text) = door::bounds::bound_response(result, &rpc_id);
+    let body = json_rpc::raw(&text).map_err(|e| Error::from(e.to_string()))?;
+    sign_json_response(&body, status, &[], &session).map_err(|e| Error::from(e.to_string()))
 }
 
 #[event(scheduled)]
