@@ -4,7 +4,7 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.0, unreleased: bsv-rs 0.9.8 and bsv-middleware-cloudflare 0.8.1
+## 0.8.0, 2026-12-12: bsv-rs 0.9.8 and bsv-middleware-cloudflare 0.8.1
 
 ### Changed
 
@@ -38,12 +38,17 @@ are named by their program and their date, and the manifest then read 0.1.0.
   of its own is taken as unproven, as before. The words after "Failed to
   parse AtomicBEEF: " and the names in an at-rest refusal's message are the
   library's 0.9 words; the code is `-32602` as before.
-- **The estimate's BUMP leaf constants are measured against bsv-rs 0.9.8's
-  reader** (`door::beef_measure`): the least that hold the estimate a fifth
-  over every measured parse of 0.9.8, rounded up (70, 40, 210 and 320 heap
-  bytes, from 85, 40, 510 and 355). A BEEF made mostly of BUMP leaves is
-  admitted at a larger size than before; the budget (24 MiB), the payment
-  figure and the refusals' wire shapes are unchanged.
+- **The estimate's BUMP constants pay for what bsv-rs 0.9.8's reader
+  keeps** (`door::beef_measure`), each from the size of the structures it
+  pays for at their worst, as a table grows: over every BUMP, 110 heap
+  bytes a BUMP, 230 a level, 70 a leaf and 80 a hash; in the BUMP that
+  carries the most, 210 a leaf and 320 a hash (from 64, 230, 85, 40, 510
+  and 355). The reader keeps an entry for every hash of every BUMP until
+  the parse ends. A BEEF of one BUMP of many leaves, or of leaves that are
+  duplicates, is admitted at a larger size than before; one of many BUMPs
+  whose leaves carry hashes, at a size about 11% smaller. The budget
+  (24 MiB), the payment figure and the refusals' wire shapes are
+  unchanged.
 - **The measure reads what the library's decoder reads.** Every varint is
   read at the decoder's full 64 bits, on every target alike.
 - **The measure admits only what it read to the end.** An inline AtomicBEEF
@@ -78,7 +83,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   for a subject of 64 bytes, named and positional. `src/dispatch.rs`:
   `createAction`'s txid lists in both forms and `inputBEEF` unread, named
   and positional. `tests/beef_measure.rs` holds the estimate over 0.9.8's
-  measured parse on every family. On the compiled Worker,
+  measured parse on every family, and just past each growth of the
+  reader's tables on BEEFs of many BUMPs and of one (their leaves hashes,
+  txids or duplicates) and of many minimal transactions, with the largest
+  of each shape the door admits: the estimate at least 1.19 times the
+  parse. On the compiled Worker,
   `tests/worker_beef_at_rest.mjs` holds both answers for a subject of 64
   bytes at rest and inline, and the route fixture of a BEEF cut short
   carries the measure's words. `tests/beef_measure.rs` holds the measure to
