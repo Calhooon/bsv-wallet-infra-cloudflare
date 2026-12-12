@@ -43,9 +43,9 @@ array inside the decoder. No copy of the whole BEEF is made.
 | A1 | `beef_stream.rs:279`; grown at `decoder.rs:410`, `:428`; moved out unshrunk at `:792` | a raw transaction's body | under 2 a byte (grown by doubling, never shrunk); 3 a byte for the moment of a growth | retained (becomes C1) | `PER_BYTE` + `PER_TX_BYTE`, 2 of their 5 a byte; the growth's old block: `TX_PER_BYTE`, the largest transaction | L (every shape; capacity twice the bytes measured: 4.0 a byte held over K = 1 to 100); P 22 to 25 |
 | A2 | `beef_stream.rs:281`; `decoder.rs:684` | an input's reference | 64, a `Vec` under twice its length | transient, one transaction | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 4, 5 |
 | A3 | `beef_stream.rs:282`; `decoder.rs:229` | an output's reference | 32, likewise | transient, one transaction | `TX_PER_OUTPUT`, with what `PER_OUTPUT` pays over C5 | P 3 |
-| A4 | `content.rs:57` | the set of outpoints spent | 36 + 1, sized once | transient, one transaction | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 4, 5 |
+| A4 | `content.rs:57` to `:58` | the set of outpoints spent | 36 + 1, sized once | transient, one transaction | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 4, 5 |
 | A5 | `beef_stream.rs:251`; `decoder.rs:630` | a BUMP level's leaves as read | 56, a `Vec` under twice its length | transient, one BUMP | `BUMP_PER_LEAF` (largest BUMP) | P 7, 17; G all in one BUMP |
-| A6 | `beef_stream.rs:250`; `decoder.rs:645` | a BUMP's levels | 24 | transient, one BUMP | `PER_BUMP_LEVEL` | P 8, 18 |
+| A6 | `beef_stream.rs:250`; `decoder.rs:645` | a BUMP's levels | 24, a `Vec` under twice its length | transient, one BUMP | `PER_BUMP_LEVEL` | P 8, 18 |
 | A7 | `beef_stream.rs:256`; `decoder.rs:612` | every (level, offset) seen in a BUMP | 16 + 1, grown | transient, one BUMP | `BUMP_PER_LEAF` | P 7, 18; G all in one BUMP |
 | A8 | `decoder.rs:650` | the decoder's root walk (rows E) | | transient, one BUMP | as E | as E |
 
@@ -59,10 +59,10 @@ array inside the decoder. No copy of the whole BEEF is made.
 | B4 | `index.rs:192` | every level-0 hash or txid of every BUMP, and its BUMP | 40 + 1, grown | parse-long | `PER_BUMP_HASH` (with the hash's `PER_BYTE`) | G txid and hash leaves, every grouping, just past each growth |
 | B5 | `index.rs:195` | a level-0 hash an earlier BUMP proved | 40 + 1, grown | parse-long | `PER_BUMP_HASH` | P 19, 21 |
 | B6 | `index.rs:341`, `:510` | every entry's txid and its index entry | 104 + 1, grown | parse-long | `PER_ENTRY`; a txid-only entry's `PER_TXID_ONLY` | P 0, 16; G minimal transactions |
-| B7 | `collect.rs:75` | the leading root of each block height | 40 + 1, grown | parse-long | `PER_BUMP` | P 6 |
-| B8 | `index.rs:315` | the judge's own set of outpoints spent | 36 + 1, sized once | transient, one transaction | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 4, 5 |
-| B9 | `deferred.rs:342` | the parents a transaction waits for | 32 + 1, grown | transient | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 5, 13 |
-| B10 | `deferred.rs:85`, `:259` | a transaction held for a parent, its inputs | 48 an input; a tree node an entry | parse-long when the parent never comes | `PER_INPUT`, `PER_ENTRY` | P 5, 13 |
+| B7 | `collect.rs:76` to `:77` | the leading root of each block height | 40 + 1, grown | parse-long | `PER_BUMP` | P 6 |
+| B8 | `index.rs:315`; its set at `content.rs:57` to `:58` | the judge's own set of outpoints spent | 36 + 1, sized once | transient, one transaction | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 4, 5 |
+| B9 | `deferred.rs:342` to `:347` | the parents a transaction waits for | 32 + 1, grown | transient | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 5, 13 |
+| B10 | `deferred.rs:85` to `:94`, `:259` | a transaction held for a parent, its inputs | 48 an input; a tree node an entry | parse-long when the parent never comes | `PER_INPUT`, `PER_ENTRY` | P 5, 13 |
 | B11 | `deferred.rs:254` | who waits on each missing parent | 56 + 1, and 32 at least a list | parse-long | `PER_INPUT` | P 5, 13 |
 | B12 | `deferred.rs:251`, `:256`, `:273` | the held transactions' counts and readiness | 16 + 1; a tree node | parse-long | `PER_ENTRY` | P 13 |
 | B13 | `index.rs:184` | the judge's root walk (rows E) | | transient, one BUMP | as E | as E |
@@ -76,30 +76,30 @@ The atomic subject is 32 bytes inside the `Beef` (`collect.rs:143`): `PER_PARSE`
 | C1 | `collect.rs:235`, `beef_tx.rs:156` | the body (A1), moved in | under 2 a byte | retained | `PER_BYTE` + `PER_TX_BYTE` | L every shape |
 | C2 | `transaction/reader.rs:33`; kept at `transaction/fields.rs:482` | the transaction's serialization cache, a second copy of its bytes | 1 a byte, exact | retained | `PER_BYTE` + `PER_TX_BYTE` | L every shape |
 | C3 | `reader.rs:142` | the inputs | 288, exact | retained | `PER_INPUT` | P 4, 13 |
-| C4 | `reader.rs:154`; `script/script.rs:92`; `script/script_cache.rs:51` | each unlocking script's bytes | 1 a byte, exact | retained | `PER_BYTE` + `PER_TX_BYTE` | L unlocks, chained and each its own parent |
+| C4 | `reader.rs:154`; `script/script.rs:92`; `script/script_cache.rs:58` | each unlocking script's bytes | 1 a byte, exact | retained | `PER_BYTE` + `PER_TX_BYTE` | L unlocks, chained and each its own parent |
 | C5 | `reader.rs:172` | the outputs | 120, exact | retained | `PER_OUTPUT` | P 3, 12 |
 | C6 | `reader.rs:178`; `script.rs:92` | each locking script's bytes | 1 a byte, exact | retained | `PER_BYTE` + `PER_TX_BYTE` | L locks, chained and each its own parent |
 | C7 | `beef_tx.rs:509` | the distinct parents, while they are listed | 32 + 1, grown | transient, one transaction | `TX_PER_INPUT`, with what `PER_INPUT` pays over C3 | P 5 |
 | C8 | `beef_tx.rs:510`, `:516` | the parents' txids | 32, under twice the count, 4 at least | retained | `PER_INPUT`; the least, `PER_ENTRY` | P 1, 5, 13 |
 
-Scripts are not cut into chunks on this path (`script_cache.rs:56`).
+Scripts are not cut into chunks on this path (`script_cache.rs:57`).
 
 ## A BUMP in its in-memory form (`src/transaction/beef/in_memory.rs`)
 
 | row | v0.9.8 | holds | bytes an element at worst | life | term | family |
 |---|---|---|---|---|---|---|
-| D1 | `in_memory.rs:29` | a path's levels | 24, exact | retained | `PER_BUMP_LEVEL` | P 8, 19 |
-| D2 | `in_memory.rs:33` | a level's leaves | 48, exact | retained | `PER_BUMP_LEAF` | P 7, 14, 18; G every leaf shape |
+| D1 | `in_memory.rs:29` to `:46` | a path's levels | 24, exact | retained | `PER_BUMP_LEVEL` | P 8, 19 |
+| D2 | `in_memory.rs:33` to `:44` | a level's leaves | 48, exact | retained | `PER_BUMP_LEAF` | P 7, 14, 18; G every leaf shape |
 | D3 | `in_memory.rs:94` | the sort of a level's leaves by offset | 48 a leaf, past 85 leaves | transient, one level | `BUMP_PER_LEAF` | P 7, 17; G all in one BUMP |
 
 ## The root walk (`src/transaction/beef_stream/bump_root.rs`), twice a BUMP, one at a time
 
 | row | v0.9.8 | holds | bytes an element at worst | life | term | family |
 |---|---|---|---|---|---|---|
-| E1 | `bump_root.rs:56` | the path nodes needed | 56, under twice the hashes | transient, one walk | `BUMP_PER_HASH` | P 17, 20; G hash and txid leaves, all in one BUMP |
-| E2 | `bump_root.rs:91` | a level's leaves by offset | 48 + 1, sized once | transient, one level | `BUMP_PER_LEAF`; per level `PER_BUMP_LEVEL` | P 7, 18 |
-| E3 | `bump_root.rs:97` | a level's computed nodes | 48 + 1, sized once | transient, one level | `BUMP_PER_HASH` | P 17, 20 |
-| E4 | `bump_root.rs:102` | a level's parents | 40 + 1, sized once | transient, one level | `BUMP_PER_HASH` | P 17, 20 |
+| E1 | `bump_root.rs:56` to `:67` | the path nodes needed | 56, under twice the hashes | transient, one walk | `BUMP_PER_HASH` | P 17, 20; G hash and txid leaves, all in one BUMP |
+| E2 | `bump_root.rs:91` to `:92` | a level's leaves by offset | 48 + 1, sized once | transient, one level | `BUMP_PER_LEAF`; per level `PER_BUMP_LEVEL` | P 7, 18 |
+| E3 | `bump_root.rs:97` to `:98` | a level's computed nodes | 48 + 1, sized once | transient, one level | `BUMP_PER_HASH` | P 17, 20 |
+| E4 | `bump_root.rs:102` to `:103` | a level's parents | 40 + 1, sized once | transient, one level | `BUMP_PER_HASH` | P 17, 20 |
 | E5 | `bump_root.rs:104`, `:177` | the next level's path nodes | 56, exact | transient, one level | `BUMP_PER_HASH` | P 17, 20 |
 
 ## The rows and the sort (`src/transaction/beef/rows.rs`, `inherent.rs:559`, `src/transaction/beef.rs:226`)
@@ -112,17 +112,17 @@ transaction and no byte of one.
 |---|---|---|---|---|---|---|
 | G1 | `inherent.rs:561` | each entry's parents, lent | 16, exact | transient, the sort | `PER_ENTRY` | P 1, 2 |
 | G2 | `beef.rs:232` | every entry's txid, copied | 32, exact | transient, the sort | `PER_ENTRY` | P 1, 2 |
-| G3 | `beef.rs:231` | the txids found valid | 33 + 1, grown | transient, the sort | `PER_ENTRY` | P 1, 6 |
+| G3 | `beef.rs:231`; grown at `:261`, `:324`, `:327` | the txids found valid | 33 + 1, grown | transient, the sort | `PER_ENTRY` | P 1, 6 |
 | G4 | `beef.rs:311` | every txid held | 32 + 1, sized once | transient, the sort | `PER_ENTRY` | P 0, 1 |
-| G5 | `beef.rs:314` to `:316`, `:336` | the entries by kind | 8, under twice the count | transient, the sort | `PER_ENTRY` | P 1, 11 |
+| G5 | `beef.rs:314` to `:316`, `:336`, `:337`; grown at `:325`, `:328`, `:331`, `:348`, `:351` | the entries by kind | 8, under twice the count | transient, the sort | `PER_ENTRY` | P 1, 11 |
 | G6 | `beef.rs:238`, `:249`, `:250` | each entry's wait, scan and acceptance | 17, exact | transient, the sort | `PER_ENTRY` | P 1 |
-| G7 | `beef.rs:239` | the entries waiting on each parent | 56 + 1, and 32 at least a list | transient, the sort | `PER_INPUT` | P 2, 15 |
-| G8 | `beef.rs:251` to `:257` | the work list and the pending order | 16, 8, grown | transient, the sort | `PER_ENTRY` | P 1, 10 |
-| G9 | `inherent.rs:579` | the entries in their new order | 352, under twice the count; with its old block at a growth | retained (replaces B1) | `PER_ENTRY` | P 1, 2; G minimal transactions |
+| G7 | `beef.rs:239`; grown at `:375` | the entries waiting on each parent | 56 + 1, and 32 at least a list | transient, the sort | `PER_INPUT` | P 2, 15 |
+| G8 | `beef.rs:251` to `:257`; grown at `:260`, `:269` | the work list and the pending order | 16, 8, grown | transient, the sort | `PER_ENTRY` | P 1, 10 |
+| G9 | `inherent.rs:580` | the entries in their new order | 352, under twice the count; with its old block at a growth | retained (replaces B1) | `PER_ENTRY` | P 1, 2; G minimal transactions |
 | G10 | `beef.rs:391` | the entries not valid | in place, nothing new | | | |
 | G11 | `beef.rs:277` | the new order | 8, exact | transient, the sort | `PER_ENTRY` | P 1 |
-| G12 | `inherent.rs:570` | the entries taken out | 352, in B1's block (not verified: else an exact new block) | transient, the sort | `PER_ENTRY` | P 1, 2; G minimal transactions |
-| G13 | `beef.rs:320`, `:345`, `:349`, `:393`, `:397` | the sort's answer: missing, not valid, valid, with missing, txid-only | 32, under twice the count | returned to the caller | `PER_ENTRY`; the missing parents, `PER_INPUT` | P 5, 13 |
+| G12 | `inherent.rs:571` to `:579` | the entries taken out | 352, in B1's block (not verified: else an exact new block) | transient, the sort | `PER_ENTRY` | P 1, 2; G minimal transactions |
+| G13 | `beef.rs:329`, `:343`, `:349`, `:393`, `:397` | the sort's answer: missing, not valid, valid, with missing, txid-only | 32, under twice the count | returned to the caller | `PER_ENTRY`; the missing parents, `PER_INPUT` | P 5, 13 |
 
 ## The terms
 
