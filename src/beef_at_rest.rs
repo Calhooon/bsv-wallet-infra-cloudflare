@@ -11,13 +11,13 @@
 //!
 //! The inline door holds the BEEF many times over before its first D1 call
 //! (the body, the parsed argument, its clone, the decoded bytes, the parsed
-//! `Beef` and its clone): `tests/inline_beef_witness.rs` measures 342 MiB for a
+//! `Beef` and its clone): `tests/inline_beef_witness.rs` measures 275 MiB for a
 //! 100,000-link payment of 6.2 MB, so the relay holds a fee over 8 MiB in its
 //! ledger and never hands it over (rust-message-box `src/handoff.rs:350-356`).
 //! Here the object is held to the reference (bucket, etag, size), read as its
 //! body stream (`object.body().stream()`, never `bytes()`), and verified by
-//! bsv-rs 0.4.1's `AsyncStreamVerifier` with the scripts, one element in hand
-//! (`src/transaction/beef_stream.rs:2804-2890`). Beside it a second decoder
+//! bsv-rs's `AsyncStreamVerifier` with the scripts, one element in hand
+//! (`src/transaction/beef_stream/`). Beside it a second decoder
 //! sees the same chunks and keeps the one thing the storage needs, the
 //! subject transaction, and the place of each BUMP. Each root the reading
 //! returns is then asked of the header service, as the inline path asks it
@@ -83,6 +83,97 @@ pub enum InternalizeParams {
     },
 }
 
+/// A byte field as a caller writes it on the wire, read in both forms: an
+/// array of numbers (the reference's portable JSON, as every BRC-100 wallet
+/// writes it) or a hex text (this server's older callers). An element that
+/// is not an integer from 0 to 255 is refused, never cut to a byte or left
+/// out.
+pub fn wire_bytes(field: &str, value: &Value) -> Result<Vec<u8>, Error> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(at, item)| {
+                item.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        Error::ValidationError(format!(
+                            "{field}: element {at} is not a byte (an integer from 0 to 255)"
+                        ))
+                    })
+            })
+            .collect(),
+        // The hex reader's own words, as the typed read said them.
+        Value::String(text) => hex::decode(text).map_err(|e| Error::ValidationError(e.to_string())),
+        _ => Err(Error::ValidationError(format!(
+            "{field}: expected an array of bytes or a hex text"
+        ))),
+    }
+}
+
+/// A member of a call's arguments, which a caller writes named (an object's
+/// member) or positional (an array in the type's field order, `at` its
+/// place).
+pub(crate) fn member_mut<'a>(args: &'a mut Value, name: &str, at: usize) -> Option<&'a mut Value> {
+    match args {
+        Value::Object(members) => members.get_mut(name),
+        Value::Array(places) => places.get_mut(at),
+        _ => None,
+    }
+}
+
+/// The members of one of `internalizeAction`'s outputs, in the type's field order.
+const OUTPUT_MEMBERS: [&str; 4] = [
+    "outputIndex",
+    "protocol",
+    "paymentRemittance",
+    "insertionRemittance",
+];
+
+/// The typed arguments of what is left once the BEEF is taken out: the
+/// library's type reads `tx` as an array alone, so it is handed an empty one
+/// and the bytes read by [`wire_bytes`] are put in after.
+///
+/// A remittance member written as `null` is read as an absent one, as this
+/// server has always read it (`docs/DIVERGENCES.md`): the library's type
+/// refuses it, as the reference's validation does.
+fn typed_args(mut args_val: Value, tx: Vec<u8>) -> Result<InternalizeActionArgs, Error> {
+    match &mut args_val {
+        Value::Object(args) => {
+            args.insert("tx".to_string(), Value::Array(Vec::new()));
+        }
+        Value::Array(places) => {
+            if let Some(place) = places.first_mut() {
+                *place = Value::Array(Vec::new());
+            }
+        }
+        _ => {}
+    }
+    let outputs = member_mut(&mut args_val, "outputs", 1).and_then(Value::as_array_mut);
+    for output in outputs.into_iter().flatten() {
+        // An output written positional, whole (its four places in the type's
+        // field order), is read as the named one it says.
+        if let Value::Array(places) = output {
+            if places.len() == OUTPUT_MEMBERS.len() {
+                let named = OUTPUT_MEMBERS
+                    .iter()
+                    .map(|name| name.to_string())
+                    .zip(places.drain(..))
+                    .collect();
+                *output = Value::Object(named);
+            }
+        }
+        if let Some(output) = output.as_object_mut() {
+            output.retain(|name, value| {
+                !(value.is_null() && (name == "paymentRemittance" || name == "insertionRemittance"))
+            });
+        }
+    }
+    let mut args: InternalizeActionArgs = serde_json::from_value(args_val)?;
+    args.tx = tx;
+    Ok(args)
+}
+
 /// Read `internalizeAction`'s params, positional (`[auth, args]`) or named.
 /// `tx` and `beefAtRest` are each the BEEF: exactly one of them is given.
 pub fn parse_internalize_params(params: &Value) -> Result<InternalizeParams, Error> {
@@ -91,19 +182,19 @@ pub fn parse_internalize_params(params: &Value) -> Result<InternalizeParams, Err
         .as_object_mut()
         .and_then(|args| args.remove("beefAtRest"));
     let Some(reference) = reference else {
-        // The bsv-sdk InternalizeActionArgs expects `tx` as a hex string (via
-        // #[serde(with = "hex_bytes")]). The payment middleware sends `tx` as a
-        // JSON array of byte values: convert array to hex so both decode.
-        if let Some(tx_val) = args_val.get("tx") {
-            if let Some(items) = tx_val.as_array() {
-                let bytes: Vec<u8> = items
-                    .iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as u8))
-                    .collect();
-                args_val["tx"] = Value::String(hex::encode(&bytes));
-            }
-        }
-        return Ok(InternalizeParams::Inline(serde_json::from_value(args_val)?));
+        // The member is taken out, so its JSON form is let go before the
+        // typed read; an absent `tx` is the typed read's own refusal.
+        let tx = match &mut args_val {
+            Value::Object(args) => args.remove("tx"),
+            Value::Array(places) => places.first_mut().map(Value::take),
+            _ => None,
+        };
+        let Some(tx) = tx else {
+            return Ok(InternalizeParams::Inline(serde_json::from_value(args_val)?));
+        };
+        let bytes = wire_bytes("tx", &tx)?;
+        drop(tx);
+        return Ok(InternalizeParams::Inline(typed_args(args_val, bytes)?));
     };
     if args_val.get("tx").is_some() {
         return Err(Error::ValidationError(
@@ -123,8 +214,7 @@ pub fn parse_internalize_params(params: &Value) -> Result<InternalizeParams, Err
             )));
         }
     }
-    args_val["tx"] = Value::String(String::new());
-    let args = serde_json::from_value(args_val)?;
+    let args = typed_args(args_val, Vec::new())?;
     Ok(InternalizeParams::AtRest { reference, args })
 }
 
@@ -173,6 +263,15 @@ pub enum AtRestError {
         txid: String,
         input: Option<u32>,
         check: String,
+    },
+    /// The library declines to judge a spend (its work budget spent, a coin
+    /// or a spend before Genesis, a verdict this build does not name). Never
+    /// a verdict on the bytes; nothing is written.
+    NotJudged {
+        offset: u64,
+        txid: String,
+        input: Option<u32>,
+        cause: String,
     },
     /// No BRC-95 prefix names a subject.
     NotAtomic,
@@ -235,6 +334,21 @@ impl std::fmt::Display for AtRestError {
                 None => write!(
                     f,
                     "the BEEF at rest is declined at offset {offset}: {txid} cannot be judged without the mining tip ({check}); not judged invalid"
+                ),
+            },
+            AtRestError::NotJudged {
+                offset,
+                txid,
+                input,
+                cause,
+            } => match input {
+                Some(i) => write!(
+                    f,
+                    "the BEEF at rest is declined at offset {offset}: input {i} of {txid} is not judged ({cause}); not judged invalid"
+                ),
+                None => write!(
+                    f,
+                    "the BEEF at rest is declined at offset {offset}: not judged ({cause}); not judged invalid"
                 ),
             },
             AtRestError::NotAtomic => {
@@ -353,6 +467,8 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         }
         Err(AsyncVerifyError::Source(e)) => return Err(AtRestError::Source(e.to_string())),
         Err(AsyncVerifyError::Headers(e)) => return Err(AtRestError::Headers(e.to_string())),
+        // An error this build does not name is no verdict on the bytes.
+        Err(e) => return Err(AtRestError::Source(e.to_string())),
     };
     if tee.read != named {
         return Err(AtRestError::Size {
@@ -401,6 +517,28 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
                 txid: display_hex(&txid),
                 input,
                 why: format!("{why:?}"),
+            })
+        }
+        Verdict::NotJudged {
+            offset,
+            txid,
+            input,
+            cause,
+        } => {
+            return Err(AtRestError::NotJudged {
+                offset,
+                txid: display_hex(&txid),
+                input: Some(input),
+                cause: cause.to_string(),
+            })
+        }
+        // A verdict a later release adds is not an acceptance.
+        other => {
+            return Err(AtRestError::NotJudged {
+                offset: tee.read,
+                txid: String::new(),
+                input: None,
+                cause: format!("{other:?}"),
             })
         }
     };

@@ -770,7 +770,7 @@ fn parse_tx_outputs(raw_tx: &[u8]) -> std::result::Result<Vec<i64>, String> {
     let tx =
         bsv_sdk::Transaction::from_binary(raw_tx).map_err(|e| format!("TX parse error: {}", e))?;
     Ok(tx
-        .outputs
+        .outputs()
         .iter()
         .map(|o| o.satoshis.unwrap_or(0) as i64)
         .collect())

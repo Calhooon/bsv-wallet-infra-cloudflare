@@ -21,7 +21,9 @@
     "body": {
       "error": {
         "code": -32001,
-        "message": "transaction not found for caller"
+        "isError": true,
+        "message": "transaction not found for caller",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 22,
       "jsonrpc": "2.0"

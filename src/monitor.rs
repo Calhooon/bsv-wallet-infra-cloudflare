@@ -933,11 +933,11 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                 let merged_beef_hex: Option<String> = match (beef_bytes, raw_tx_hex) {
                     (Some(beef_bytes), Some(raw_hex)) => {
                         hex::decode(raw_hex).ok().and_then(|raw_bytes| {
-                            match Beef::from_binary(&beef_bytes) {
-                                Ok(mut beef) => {
-                                    beef.merge_raw_tx(raw_bytes, None);
-                                    Some(hex::encode(beef.to_binary()))
-                                }
+                            match Beef::from_binary(&beef_bytes).and_then(|mut beef| {
+                                beef.merge_raw_tx(raw_bytes, None)?;
+                                beef.to_binary()
+                            }) {
+                                Ok(bytes) => Some(hex::encode(bytes)),
                                 Err(e) => {
                                     console_error!(
                             "send_waiting: BEEF rebuild failed for {} (falling back to raw_tx): {}",
@@ -2175,10 +2175,10 @@ async fn compact_beef(db: &D1Database, blobs: &worker::Bucket) -> Result<u32> {
 
         // Find unproven txids in this BEEF (have raw tx but no BUMP)
         let unproven_txids: Vec<String> = beef
-            .txs
+            .txs()
             .iter()
             .filter(|tx: &&BeefTx| tx.bump_index().is_none() && !tx.is_txid_only())
-            .map(|tx: &BeefTx| tx.txid())
+            .map(|tx: &BeefTx| tx.txid().to_string())
             .collect();
 
         if unproven_txids.is_empty() {
@@ -2217,9 +2217,11 @@ async fn compact_beef(db: &D1Database, blobs: &worker::Bucket) -> Result<u32> {
 
             match MerklePath::from_binary(&mp_bytes) {
                 Ok(merkle_path) => {
+                    let Ok(id) = bsv_sdk::Txid::from_hex(txid) else {
+                        continue;
+                    };
                     let bump_index = beef.merge_bump(merkle_path);
-                    if let Some(tx) = beef.find_txid_mut(txid) {
-                        tx.set_bump_index(Some(bump_index));
+                    if beef.set_bump_index(id, Some(bump_index)).is_ok() {
                         upgraded += 1;
                     }
                 }
@@ -2242,7 +2244,9 @@ async fn compact_beef(db: &D1Database, blobs: &worker::Bucket) -> Result<u32> {
         // upgrades above — unproven txs with raw_tx get re-represented as
         // BUMP + txid-only refs inside merge_bump → set_bump_index.
 
-        let new_bytes = beef.to_binary();
+        let Ok(new_bytes) = beef.to_binary() else {
+            continue;
+        };
         let new_size = new_bytes.len();
 
         // Safety: only write back if we actually saved space
@@ -3611,11 +3615,19 @@ fn tsc_proof_to_binary(proof: &WocTscProof, block_height: u32) -> Result<Vec<u8>
         let sibling_leaf = if is_duplicate {
             MerklePathLeaf::new_duplicate(sibling_offset)
         } else {
-            MerklePathLeaf::new(sibling_offset, node.clone())
+            MerklePathLeaf::new(
+                sibling_offset,
+                bsv_sdk::transaction::MerkleHash::from_hex(node)
+                    .map_err(|e| Error::from(format!("MerklePath::new: {}", e)))?,
+            )
         };
 
         if level == 0 {
-            let txid_leaf = MerklePathLeaf::new_txid(proof.index as u64, txid.clone());
+            let txid_leaf = MerklePathLeaf::new_txid(
+                proof.index as u64,
+                bsv_sdk::Txid::from_hex(txid)
+                    .map_err(|e| Error::from(format!("MerklePath::new: {}", e)))?,
+            );
             if is_odd {
                 path.push(vec![sibling_leaf, txid_leaf]);
             } else {
@@ -3630,7 +3642,9 @@ fn tsc_proof_to_binary(proof: &WocTscProof, block_height: u32) -> Result<Vec<u8>
 
     let merkle_path = MerklePath::new(block_height, path)
         .map_err(|e| Error::from(format!("MerklePath::new: {}", e)))?;
-    Ok(merkle_path.to_binary())
+    merkle_path
+        .to_binary()
+        .map_err(|e| Error::from(format!("MerklePath::new: {}", e)))
 }
 
 // =============================================================================
@@ -4039,8 +4053,12 @@ mod tests {
         );
 
         let mut beef = Beef::from_binary(&bytes).expect("Beef::from_binary failed");
-        println!("PARSED: {} txs, {} bumps", beef.txs.len(), beef.bumps.len());
-        for (i, tx) in beef.txs.iter().enumerate() {
+        println!(
+            "PARSED: {} txs, {} bumps",
+            beef.txs().len(),
+            beef.bumps().len()
+        );
+        for (i, tx) in beef.txs().iter().enumerate() {
             println!(
                 "  tx[{}] txid={} bump_idx={:?} is_txid_only={}",
                 i,
@@ -4050,7 +4068,7 @@ mod tests {
             );
         }
 
-        let canonical = beef.to_binary();
+        let canonical = beef.to_binary().expect("Beef::to_binary failed");
         println!("CANONICAL_LEN: {} bytes", canonical.len());
         println!(
             "CANONICAL_PREFIX: {}",
@@ -6524,26 +6542,20 @@ mod reorg_gate_tests {
 
     /// A two-leaf BRC-74 path: `leaf` at `offset` (txid flag), `SIBLING` beside it.
     fn two_leaf(height: u32, leaf: &str, offset: u64) -> (Vec<u8>, String) {
-        let ours = MerklePathLeaf {
-            offset,
-            hash: Some(leaf.to_string()),
-            txid: true,
-            duplicate: false,
-        };
-        let sib = MerklePathLeaf {
-            offset: offset ^ 1,
-            hash: Some(SIBLING.to_string()),
-            txid: false,
-            duplicate: false,
-        };
+        let leaf = bsv_sdk::Txid::from_hex(leaf).unwrap();
+        let ours = MerklePathLeaf::new_txid(offset, leaf);
+        let sib = MerklePathLeaf::new(
+            offset ^ 1,
+            bsv_sdk::transaction::MerkleHash::from_hex(SIBLING).unwrap(),
+        );
         let level = if offset.is_multiple_of(2) {
             vec![ours, sib]
         } else {
             vec![sib, ours]
         };
         let mp = MerklePath::new(height, vec![level]).unwrap();
-        let root = mp.compute_root(Some(leaf)).unwrap();
-        (mp.to_binary(), root)
+        let root = mp.compute_root(Some(leaf)).unwrap().to_string();
+        (mp.to_binary().unwrap(), root)
     }
 
     fn answer(path: Vec<u8>, height: u32, provider: &'static str) -> ProofResult {

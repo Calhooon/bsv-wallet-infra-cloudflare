@@ -26,9 +26,7 @@
     "body": {
       "id": 27,
       "jsonrpc": "2.0",
-      "result": {
-        "relinquished": true
-      }
+      "result": 1
     }
   }
 }

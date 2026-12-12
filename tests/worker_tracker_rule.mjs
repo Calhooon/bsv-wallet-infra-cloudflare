@@ -477,7 +477,7 @@ try {
   const refused = async (what, atomic, outputs, message = UNIQUE) => {
     const before = await stored(), posts = zeroPosts, held = await balance(zero.rpc)
     const r = await named(atomic, outputs)
-    assert.deepEqual(r.error, { code: -32602, message }, `${what}: ${JSON.stringify(r)}`)
+    assert.deepEqual(r.error, { code: -32602, message, isError: true, name: 'WERR_INVALID_PARAMETER' }, `${what}: ${JSON.stringify(r)}`)
     assert.deepEqual(await stored(), before, `${what}: the storage is not as it was`)
     assert.equal(zeroPosts, posts, `${what}: announced`)
     assert.equal(await balance(zero.rpc), held, `${what}: the balance`)
@@ -552,7 +552,7 @@ try {
     const { atomic } = payment(4050)
     const before = await stored(), posts = zeroPosts
     const r = await named(atomic, [pay(0, 'one'), pay(0, 'one')], rpc)
-    assert.deepEqual(r.error, { code: -32602, message: UNIQUE }, JSON.stringify(r))
+    assert.deepEqual(r.error, { code: -32602, message: UNIQUE, isError: true, name: 'WERR_INVALID_PARAMETER' }, JSON.stringify(r))
     const after = await stored()
     assert.deepEqual(Object.keys(after).filter(name => after[name] !== before[name]), ['output_baskets'])
     const baskets = await zero.db.prepare('SELECT name FROM output_baskets WHERE user_id = ?').bind(user).all()
@@ -642,7 +642,7 @@ try {
     const c = await coin(201); const subject = spendOf(c, 202)
     const posts = markPosts
     const r = await unchanged('mk1', () => take(bare(subject), 201))
-    assert.deepEqual(r.error, { code: -32602, message: 'The tx parameter must be valid AtomicBEEF' }, JSON.stringify(r))
+    assert.deepEqual(r.error, { code: -32602, message: 'The tx parameter must be valid AtomicBEEF', isError: true, name: 'WERR_INVALID_PARAMETER' }, JSON.stringify(r))
     assert.equal(await callerTx(txid(subject)), null); assert.equal(markPosts, posts)
   })
   for (const [label, arcadeAnswer] of [['invalid', 'invalid'], ['double-spend', 'double']]) {
@@ -710,7 +710,7 @@ try {
     let r
     try { r = await unchanged('mk8', () => take(withParent(own, subject), 281)) } finally { await marks.exec('DROP TRIGGER fixture_restore_errs') }
     // The restore's storage error is the answer (the server does not echo its text).
-    assert.deepEqual(r.error, { code: -32603, message: 'An internal error has occurred.' }, JSON.stringify(r))
+    assert.deepEqual(r.error, { code: -32603, message: 'An internal error has occurred.', isError: true, name: 'WERR_INTERNAL' }, JSON.stringify(r))
     // The restore did not run: the caller's coin stays marked by its own call.
     assert.equal((await coinRow(own)).spendable, 0)
     // The refused transaction's credit is taken back all the same.
@@ -832,7 +832,7 @@ try {
       await marks.exec(`CREATE TRIGGER fixture_restore_errs BEFORE UPDATE OF spendable ON outputs WHEN OLD.output_id = ${Number(own.output)} AND NEW.spendable = 1 BEGIN SELECT RAISE(ABORT, 'fixture: the restore errs'); END`)
       let r
       try { r = await unchanged(`mk13 ${arcade}`, () => take(withParent(own, subject), n)) } finally { await marks.exec('DROP TRIGGER fixture_restore_errs') }
-      assert.deepEqual(r.error, { code: -32603, message: 'An internal error has occurred.' }, JSON.stringify(r))
+      assert.deepEqual(r.error, { code: -32603, message: 'An internal error has occurred.', isError: true, name: 'WERR_INTERNAL' }, JSON.stringify(r))
       assert.equal((await coinRow(own)).spendable, 0)
       const rows = await heldRows(txid(subject))
       assert.deepEqual([rows.tx, rows.spendable, rows.req], [tx, 0, req])

@@ -259,6 +259,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(chain)
     }
 
+    /// This store's identity key as the settings row holds it; empty when
+    /// the operator has not initialized the store (README).
+    pub async fn store_identity_key(&self) -> Result<String> {
+        if let Some(settings) = &self.settings {
+            return Ok(settings.storage_identity_key.clone());
+        }
+        #[derive(serde::Deserialize)]
+        struct Row {
+            storage_identity_key: Option<String>,
+        }
+        let row: Option<Row> =
+            Query::new("SELECT storage_identity_key FROM settings WHERE settings_id = 1")
+                .fetch_optional(self.db)
+                .await?;
+        Ok(row.and_then(|r| r.storage_identity_key).unwrap_or_default())
+    }
+
     /// Find or insert a user by identity key. Returns (user, was_inserted).
     pub async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
         // Try to find existing
@@ -277,12 +294,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // device identity_key near-simultaneously, and the loser of that race previously
         // hit `UNIQUE constraint failed: users.identity_key` (surfaced in the 100cash app
         // as "Refresh failed: getBalance failed: ... SQLITE_CONSTRAINT_UNIQUE").
+        // The new user names this store as its active one, as the reference
+        // writes it (`storage/StorageReaderWriter.ts:198` at ts-stack 57c5f13).
+        let active_storage = self.store_identity_key().await?;
         let now = Utc::now();
         let meta = Query::new(
             "INSERT INTO users (identity_key, active_storage, created_at, updated_at) \
-             VALUES (?, '', ?, ?) ON CONFLICT(identity_key) DO NOTHING",
+             VALUES (?, ?, ?, ?) ON CONFLICT(identity_key) DO NOTHING",
         )
         .bind(identity_key)
+        .bind(active_storage.as_str())
         .bind(now)
         .bind(now)
         .execute(self.db)
@@ -293,7 +314,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             let user = TableUser {
                 user_id: meta.last_row_id,
                 identity_key: identity_key.to_string(),
-                active_storage: Some(String::new()),
+                active_storage: Some(active_storage),
                 created_at: now,
                 updated_at: now,
             };

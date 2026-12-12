@@ -39,7 +39,7 @@ pub async fn verify_beef(
 
     let log_only = matches!(mode, BeefVerificationMode::LogOnly);
 
-    if !beef.bumps.is_empty() {
+    if !beef.bumps().is_empty() {
         let validation = beef.verify_valid(false);
         if !validation.valid {
             let msg = "BEEF structure is invalid: missing inputs or broken proof chain";
@@ -92,7 +92,7 @@ pub async fn verify_beef(
                 // real block header.
                 let msg = format!(
                     "BEEF contains {} BUMP(s) but no header provider is configured — cannot verify merkle roots",
-                    beef.bumps.len()
+                    beef.bumps().len()
                 );
                 if log_only {
                     worker::console_log!("BEEF verification warning (log_only): {}", msg);
@@ -138,7 +138,7 @@ mod tests {
     fn test_real_beef_has_correct_txid() {
         let bytes = hex::decode(REAL_BEEF_HEX).expect("valid hex");
         let beef = Beef::from_binary(&bytes).expect("valid BEEF");
-        assert!(!beef.txs.is_empty(), "Should contain transactions");
+        assert!(!beef.txs().is_empty(), "Should contain transactions");
     }
 
     #[test]
@@ -166,7 +166,10 @@ mod tests {
         eprintln!("BUMP block_height: {}", bump.block_height);
         assert_eq!(bump.block_height, 943061);
 
-        let computed_root = bump.compute_root(Some(txid)).expect("compute_root");
+        let computed_root = bump
+            .compute_root(Some(bsv_sdk::Txid::from_hex(txid).unwrap()))
+            .expect("compute_root")
+            .to_string();
         eprintln!("Computed root: {}", computed_root);
         eprintln!("Expected root: {}", expected_root);
         assert_eq!(
@@ -180,7 +183,7 @@ mod tests {
     fn test_real_beef_bumps_present() {
         let bytes = hex::decode(REAL_BEEF_HEX).expect("valid hex");
         let beef = Beef::from_binary(&bytes).expect("valid BEEF");
-        assert!(!beef.bumps.is_empty(), "Should have BUMPs");
+        assert!(!beef.bumps().is_empty(), "Should have BUMPs");
     }
 
     #[test]

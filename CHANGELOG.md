@@ -4,6 +4,200 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.0, 2026-12-12: bsv-rs 0.9.8 and bsv-middleware-cloudflare 0.8.1
+
+### Changed
+
+- **bsv-rs `0.9.8`** (the caret, from `0.8.15`) and
+  **bsv-middleware-cloudflare `=0.8.1`** (core `0.5.0`, from `=0.7.2` and
+  `0.4.1`); the lock holds one bsv-rs. The server's code moves to the 0.9
+  types (`Txid`, `MerkleHash`, a BEEF's rows changed through its doors, a
+  transaction's members through its accessors); what a call answers is the
+  same except in the rows below.
+- **A byte field of an argument is read in both wire forms.**
+  `internalizeAction`'s `tx` is read as an array of numbers (the reference's
+  form, the form bsv-rs 0.9 writes) and as a hex text, and the BEEF is built
+  from the decoded bytes. An array element that is not an integer from 0 to
+  255 is refused `-32602`, "tx: element N is not a byte (an integer from 0 to
+  255)"; a `tx` of any other JSON type is refused `-32602`, "tx: expected an
+  array of bytes or a hex text". A remittance member sent as `null` is read
+  as an absent one, as before. The arguments are read the same way named
+  and positional. `createAction`'s `options.knownTxids` and
+  `options.sendWith` are read as hex texts of 64 digits (the reference's
+  form) and as arrays of 32 numbers, and `options.returnTXIDOnly` (the
+  reference's name) is the member the typed arguments hold, a value of it
+  that is not a boolean refused `-32602`; the storage acts on none of the
+  three. `inputBEEF` is not read by this server, in either form and under
+  either name. What the server writes is unchanged: a
+  byte field of an answer (`inputBeef`, `sourceTransaction`, `competingBeef`,
+  `beef`) is an array of numbers, a script and a txid are hex texts.
+- **A BEEF is read by bsv-rs 0.9's rules.** An entry under a format byte
+  other than 0, 1 or 2 is refused; an entry of exactly 64 bytes that names a
+  BUMP which does not carry its txid is refused like an entry of any other
+  length (at rest: "TxidNotInBump"); an entry of 64 bytes carried by a BUMP
+  of its own is taken as unproven, as before. The words after "Failed to
+  parse AtomicBEEF: " and the names in an at-rest refusal's message are the
+  library's 0.9 words; the code is `-32602` as before.
+- **The estimate's BUMP constants pay for what bsv-rs 0.9.8's reader
+  keeps** (`door::beef_measure`), each from the size of the structures it
+  pays for at their worst, as a table grows: over every BUMP, 110 heap
+  bytes a BUMP, 230 a level, 70 a leaf and 80 a hash; in the BUMP that
+  carries the most, 210 a leaf and 320 a hash (from 64, 230, 85, 40, 510
+  and 355). The reader keeps an entry for every hash of every BUMP until
+  the parse ends. A BEEF of one BUMP of many leaves, or of leaves that are
+  duplicates, is admitted at a larger size than before; one of many BUMPs
+  whose leaves carry hashes, at a size about 11% smaller.
+- **The estimate pays for every transaction's bytes as 0.9.8's reader
+  keeps them** (`door::beef_measure`): an entry's body (up to twice its
+  bytes), its transaction's serialization cache and its scripts, held
+  until the parse ends. Every transaction's bytes are charged 5 heap bytes
+  a byte (2 on every byte of the BEEF, as before, and 3 more on a
+  transaction's, new); the transaction whose own read costs the most is
+  charged 1 a byte for its read (from 7). A BEEF of one large transaction
+  is admitted up to about 4.19 MB (from about 2.80 MB); one of 3 to 100
+  transactions carrying large scripts, up to about 4.7 to 5.0 MB (from
+  5.8 to 12.0 MB). Each allocation of the reader, the term that pays for it
+  and the family that measures it: `docs/beef-measure-audit.md`. The
+  budget (24 MiB), the payment figure and the refusals' wire shapes are
+  unchanged.
+- **The measure reads what the library's decoder reads.** Every varint is
+  read at the decoder's full 64 bits, on every target alike.
+- **The measure admits only what it read to the end.** An inline AtomicBEEF
+  it cannot read whole is refused `-32602`, "Failed to parse AtomicBEEF: the
+  BEEF cannot be read to its end" (a BEEF cut short among them), without
+  reaching the parser; `processAction`'s signed transaction, "Failed to parse
+  the transaction: it cannot be read to its end"; a signed transaction whose
+  stored input BEEF it cannot read whole, "the transaction is too large to
+  process".
+- **`processAction` reads a signed transaction's outputs the same way.**
+  Every count and length is read at 64 bits on every target, a script or
+  input that runs past the bytes is refused as above, and no more outputs
+  are set aside than the bytes can hold; a transaction read before is read
+  the same.
+- **The authentication door is bsv-middleware-cloudflare 0.8.1's.** A
+  sign-in session held across the move is read as before (the stored
+  session's form and key are the same in both). An identity key that is not
+  a compressed public key (02 or 03 and 64 hex digits) is refused 401
+  `ERR_INVALID_AUTH`. A body that declares no length and passes 8 MiB is
+  refused by the middleware as it arrives, 413 `ERR_AUTH_BODY_TOO_LARGE`
+  with the bound in `budget`; unsigned bodies past the isolate's bound are
+  answered 503 `ERR_AUTH_BODIES_FULL` with `Retry-After`; a body that does
+  not arrive in 30 seconds is answered 408 `ERR_AUTH_BODY_TIMEOUT`. A body
+  that declares more than 8 MiB is refused as before, 413
+  `ERR_BODY_TOO_LARGE`.
+- **`docs/DIVERGENCES.md`** gains two rows kept on purpose: `createAction`
+  takes an input that names one of the wallet's own change outputs (row 18,
+  `tests/worker_answers.mjs` n5), and `internalizeAction` reads a `null`
+  remittance member as absent (row 19).
+- **Tests.** `tests/beef_at_rest.rs`: `tx` in both forms, an element that is
+  no byte, a `tx` of neither form, a `null` remittance, and the two answers
+  for a subject of 64 bytes, named and positional. `src/dispatch.rs`:
+  `createAction`'s txid lists in both forms and `inputBEEF` unread, named
+  and positional. `tests/beef_measure.rs` holds the estimate over 0.9.8's
+  measured parse on every family, and just past each growth of the
+  reader's tables on BEEFs of many BUMPs and of one (their leaves hashes,
+  txids or duplicates) and of many minimal transactions, and on BEEFs of
+  1 to 100 transactions each carrying a lock or an unlock of 8,000 to
+  285,000 bytes, chained or not, with the largest of each shape the door
+  admits: the estimate at least 1.19 times the parse, every admitted parse
+  within the budget. The generated BEEFs carry scripts up to 20,000
+  bytes. On the compiled Worker,
+  `tests/worker_beef_at_rest.mjs` holds both answers for a subject of 64
+  bytes at rest and inline, and the route fixture of a BEEF cut short
+  carries the measure's words. `tests/beef_measure.rs` holds the measure to
+  64-bit varints and, over generated and mutated BEEFs, to reading whole
+  every BEEF the library reads; `tests/worker_door_policies.mjs` sends a BUMP
+  with a 64-bit leaf offset to the compiled Worker.
+- **The reference's storage client can use this server (#23).** The
+  settings are answered by a mapping, with no write: `makeAvailable`, the new
+  `getSettings` and `migrate` answer a stored `mainnet` as `main` and a
+  stored `D1` as `SQLite`; every other stored value as stored; the row is not
+  rewritten. The dates stay `createdAt` and `updatedAt` (the snake-case
+  names are not added beside them: this estate's toolbox reads either name,
+  and both at once are refused there). `getCapabilities` answers `{}` (no
+  scheduled concurrent access, no BRC-177 no-send expiry, no action
+  batches). `destroy` answers `null` and destroys nothing.
+  `insertCertificateAuth(auth, certificate)` inserts as `insertCertificate`
+  does and answers the new certificate's id.
+- **An error carries the reference's `WalletError` members beside its own.**
+  Every JSON-RPC error keeps its `code`, `message` and `data` byte for byte
+  and adds `isError: true` and `name`: `WERR_INVALID_PARAMETER` for -32602
+  and -32001, `WERR_INTERNAL` for -32603, `WERR_UNAUTHORIZED` for -32003,
+  `WERR_NOT_IMPLEMENTED` for -32601, `WERR_BAD_REQUEST` for -32700 and
+  -32600; `parameter` where the refusal names one (the outpoint of
+  `ERR_INPUT_UNAVAILABLE`, `tx` for `ERR_TX_REFUSED` and `ERR_PAYMENT_SIZE`).
+  The response bound's 413 -32005 is unchanged.
+- **`findOrInsertUser` with an identity other than the session's** is
+  answered as the reference answers it: HTTP 200 (was 401), its `code`
+  -32003, `message` and `data` as before, with `name: "WERR_UNAUTHORIZED"`.
+  It is the one method that takes an identity from its arguments; every
+  other acts for the session's identity.
+- **`createAction`'s inputs carry `type`** beside `inputType` (the
+  reference's signer reads `type`), and **a new action's `reference` is
+  twelve random bytes in base64**, as the reference writes it and as the
+  reference's wallet requires it back; a reference written before is read as
+  any text.
+- **The reference's wallet can use this server as its only store.** A new
+  user is stored with `activeStorage` set to this store's identity key, as
+  the reference writes it; a user stored before with an empty one is
+  answered with the key by `findOrInsertUser`, the row not rewritten (the
+  reference's `WalletStorageManager` takes a store as active only when the
+  two are equal). `relinquishOutput` and `relinquishCertificate` answer the
+  number of rows relinquished, `1` or `0`, as the reference does (they
+  answered `{"relinquished": bool}`). `listOutputs` still answers each
+  `outpoint` as the object `{txid, vout}`.
+- **A wallet can sign later.** A `createAction` that sends both
+  `isSignAction` and `includeAllSourceTransactions` as `true` is answered
+  with every input's `sourceTransaction`, the raw transaction it spends, as
+  an array of bytes like `inputBeef`, as the reference's storage answers it
+  and as the reference's signer needs it. When the filled response would
+  pass 2 MiB, the fill's own bound within the response bound of 8 MiB,
+  every one is `null`, as before, and the call still succeeds. The filled
+  length is decided by arithmetic before anything is filled, and the answer
+  is filled in place: the whole answer path stays under the request ceiling
+  of `tests/beef_measure.rs` (96 MiB). Any other `createAction` is answered
+  as before.
+- **`tests/worker_reference_client.mjs`**, the CI job `reference-client`:
+  the reference's `StorageClient` (`@bsv/wallet-toolbox-client` 2.18.1)
+  completes `makeAvailable`, `findOrInsertUser`, `internalizeAction`,
+  `listOutputs`, `listActions`, `createAction`, `abortAction`,
+  `processAction`, `relinquishCertificate` and `destroy` against the
+  compiled Worker; and the reference's `Wallet` over a
+  `WalletStorageManager` holding that one store receives a payment
+  (`internalizeAction`), lists it, spends it signed and processed by its
+  own signer, lists its actions, takes back an action left to sign later
+  with `abortAction`, signs another later with `signAction` and has it
+  processed, and relinquishes an output.
+  `tests/stored_beef_readers.rs` reads an export of stored transactions
+  (`STORED_TX_ROWS`, skipped without it) through the readers `createAction`
+  and `listOutputs` use. `docs/DIVERGENCES.md` gains rows 20 to 22, 25
+  to 30, 32 and 33; row 24 is mended and gone, and the numbers 23 and 31
+  are not used.
+- No migration, no `wrangler.toml` change.
+
+### Migration
+
+A caller that sends `tx` as hex or as an array of bytes, txid lists in either
+form, and its optional members absent or `null`, changes nothing. A caller of
+`makeAvailable` or `migrate` that compares `chain` with `mainnet`, or `dbtype`
+with `D1`, compares with `main` and `SQLite` (or accepts both). A caller that
+reads an error by `code`, `message` or `data` meets them unchanged, beside the
+added `isError`, `name` and `parameter`. A caller that calls
+`findOrInsertUser` with another identity meets HTTP 200 where it met 401.
+`getSettings`, `getCapabilities`, `destroy` and `insertCertificateAuth` are
+answered where they were -32601. A new action's `reference` is a base64 text.
+A caller of `createAction` that sends both `isSignAction` and
+`includeAllSourceTransactions` as `true` meets each input's
+`sourceTransaction` as an array of bytes where it met `null`, unless the
+filled response would pass 2 MiB. A caller that sends an inline AtomicBEEF cut
+short meets "Failed to parse AtomicBEEF: the BEEF cannot be read to its end". A reader of `findOrInsertUser` meets `activeStorage` as
+this store's key where it met an empty text. A reader of `relinquishOutput`
+or `relinquishCertificate` meets `1` or `0` where it met
+`{"relinquished": bool}`. A caller
+whose identity key is sent uncompressed sends the compressed form. A client
+that holds a sign-in session keeps it across the deploy; a client that is
+answered 401 signs in again, as it does today.
+
 ## 0.7.12, 2026-12-09: the at-rest scripts pass runs under a memory budget of 8,000,000 bytes
 
 ### Changed

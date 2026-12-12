@@ -14,7 +14,9 @@
       "jsonrpc": "2.0",
       "error": {
         "code": -32700,
-        "message": "Parse error"
+        "message": "Parse error",
+        "isError": true,
+        "name": "WERR_BAD_REQUEST"
       },
       "id": null
     }

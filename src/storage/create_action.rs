@@ -13,12 +13,12 @@
 
 use crate::d1::Query;
 use crate::error::{Error, Result};
-use crate::storage::internalize_action::generate_uuid;
+use crate::storage::internalize_action::generate_reference;
 use crate::types::{
     StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
     StorageProvidedBy,
 };
-use bsv_sdk::transaction::{Beef, MerklePath};
+use bsv_sdk::transaction::{Beef, MerklePath, Txid};
 use bsv_sdk::wallet::CreateActionArgs;
 use chrono::Utc;
 use serde::Deserialize;
@@ -226,7 +226,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // =====================================================================
         // Step 3: Generate reference and derivation prefix
         // =====================================================================
-        let reference = generate_uuid();
+        let reference = generate_reference();
         let derivation_prefix = generate_base64_random();
 
         // =====================================================================
@@ -933,7 +933,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let mut bench = crate::bench::BenchTimer::new("build_input_beef");
         self.beef_bfs_walk(&mut beef, &mut pending_txids, &mut processed_txids)
             .await?;
-        bench.lap_with("bfs_walk", beef.txs.len());
+        bench.lap_with("bfs_walk", beef.txs().len());
 
         // Post-walk bump-index repair. The bsv-sdk `try_to_validate_bump_index`
         // has a second-pass `contains_and_mark` fallback that matches ANY leaf
@@ -953,49 +953,36 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // re-discover the correct bump.
         let mut repair_cleared = 0u32;
         let mut repair_reassigned = 0u32;
-        for tx_idx in 0..beef.txs.len() {
-            if let Some(bump_idx) = beef.txs[tx_idx].bump_index() {
-                let txid = beef.txs[tx_idx].txid();
-                let correct = bump_idx < beef.bumps.len()
-                    && beef.bumps[bump_idx]
-                        .path
-                        .first()
-                        .map(|level0| {
-                            level0
-                                .iter()
-                                .any(|l| l.txid && l.hash.as_deref() == Some(&txid))
-                        })
-                        .unwrap_or(false);
+        // A leaf flagged as a txid that is this transaction's, at level 0.
+        let names = |bump: &MerklePath, txid: Txid| {
+            bump.path
+                .first()
+                .map(|level0| level0.iter().any(|l| l.txid() == Some(txid)))
+                .unwrap_or(false)
+        };
+        for tx_idx in 0..beef.txs().len() {
+            if let Some(bump_idx) = beef.txs()[tx_idx].bump_index() {
+                let txid = beef.txs()[tx_idx].txid();
+                let correct = bump_idx < beef.bumps().len() && names(&beef.bumps()[bump_idx], txid);
                 if !correct {
                     repair_cleared += 1;
-                    beef.txs[tx_idx].set_bump_index(None);
                     // Re-run strict first pass only: look for a bump where the
                     // leaf has txid=true AND hash matches. If none, leave None.
-                    for (i, bump) in beef.bumps.iter().enumerate() {
-                        let hit = bump
-                            .path
-                            .first()
-                            .map(|level0| {
-                                level0
-                                    .iter()
-                                    .any(|l| l.txid && l.hash.as_deref() == Some(&txid))
-                            })
-                            .unwrap_or(false);
-                        if hit {
-                            beef.txs[tx_idx].set_bump_index(Some(i));
-                            repair_reassigned += 1;
-                            break;
-                        }
+                    let found = beef.bumps().iter().position(|bump| names(bump, txid));
+                    if found.is_some() {
+                        repair_reassigned += 1;
                     }
+                    beef.set_bump_index(txid, found)
+                        .map_err(|e| Error::InternalError(format!("BEEF repair: {e}")))?;
                 }
             }
         }
         worker::console_log!(
             "BEEF repair: scanned {} txs, cleared {}, reassigned {} (bumps={})",
-            beef.txs.len(),
+            beef.txs().len(),
             repair_cleared,
             repair_reassigned,
-            beef.bumps.len()
+            beef.bumps().len()
         );
         bench.lap("bump_repair");
 
@@ -1015,11 +1002,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let mode = self.beef_verification_mode;
         if matches!(mode, BeefVerificationMode::Skip) {
             // Skip verification entirely — sort for dep order if non-empty.
-            if !beef.bumps.is_empty() || !beef.txs.is_empty() {
+            if !beef.bumps().is_empty() || !beef.txs().is_empty() {
                 beef.sort_txs();
             }
         } else if let Some(provider) = self.header_provider {
-            if !beef.bumps.is_empty() {
+            if !beef.bumps().is_empty() {
                 // Run sort_txs separately so we can surface the exact reason
                 // when verify_valid rejects. Previously we bubbled up a generic
                 // "BEEF structure is invalid" which masked missing ancestors.
@@ -1031,75 +1018,69 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     let mut reason = String::from("unknown");
                     'check: {
                         if !sr.missing_inputs.is_empty() {
-                            reason = format!(
-                                "missing_inputs={:?}",
-                                &sr.missing_inputs[..sr.missing_inputs.len().min(3)]
-                            );
+                            reason =
+                                format!("missing_inputs={:?}", first_three(&sr.missing_inputs));
                             break 'check;
                         }
                         if !sr.not_valid.is_empty() {
-                            reason = format!(
-                                "not_valid={:?}",
-                                &sr.not_valid[..sr.not_valid.len().min(3)]
-                            );
+                            reason = format!("not_valid={:?}", first_three(&sr.not_valid));
                             break 'check;
                         }
                         if !sr.with_missing_inputs.is_empty() {
                             reason = format!(
                                 "with_missing_inputs={:?}",
-                                &sr.with_missing_inputs[..sr.with_missing_inputs.len().min(3)]
+                                first_three(&sr.with_missing_inputs)
                             );
                             break 'check;
                         }
                         // Check 1: duplicate root at same height across bumps
                         let mut roots_by_height: std::collections::HashMap<u32, String> =
                             std::collections::HashMap::new();
-                        for bump in &beef.bumps {
+                        for bump in beef.bumps() {
                             for leaf in &bump.path[0] {
-                                if leaf.txid {
-                                    if let Some(ref hash) = leaf.hash {
-                                        if let Ok(r) = bump.compute_root(Some(hash)) {
-                                            if let Some(existing) =
-                                                roots_by_height.get(&bump.block_height)
-                                            {
-                                                if existing != &r {
-                                                    reason = format!("bump_root_conflict height={} existing={} new={}", bump.block_height, existing, r);
-                                                    break 'check;
-                                                }
-                                            } else {
-                                                roots_by_height.insert(bump.block_height, r);
+                                if let Some(txid) = leaf.txid() {
+                                    if let Ok(r) = bump.compute_root(Some(txid)) {
+                                        let r = r.to_string();
+                                        if let Some(existing) =
+                                            roots_by_height.get(&bump.block_height)
+                                        {
+                                            if existing != &r {
+                                                reason = format!("bump_root_conflict height={} existing={} new={}", bump.block_height, existing, r);
+                                                break 'check;
                                             }
+                                        } else {
+                                            roots_by_height.insert(bump.block_height, r);
                                         }
                                     }
                                 }
                             }
                         }
                         // Check 2: txs with bump_index where bump doesn't contain txid
-                        for tx in &beef.txs {
+                        for tx in beef.txs() {
                             if let Some(bump_idx) = tx.bump_index() {
-                                if bump_idx >= beef.bumps.len() {
+                                if bump_idx >= beef.bumps().len() {
                                     reason = format!(
                                         "bump_index_oob tx={} idx={} bumps={}",
                                         tx.txid(),
                                         bump_idx,
-                                        beef.bumps.len()
+                                        beef.bumps().len()
                                     );
                                     break 'check;
                                 }
-                                if !beef.bumps[bump_idx].contains(&tx.txid()) {
+                                if !beef.bumps()[bump_idx].contains(tx.txid()) {
                                     let txid_str = tx.txid();
                                     let bump_heights: Vec<u32> =
-                                        beef.bumps.iter().map(|b| b.block_height).collect();
+                                        beef.bumps().iter().map(|b| b.block_height).collect();
                                     let actual_idx: Option<usize> =
-                                        beef.bumps.iter().position(|b| b.contains(&txid_str));
-                                    let claimed_leaves: Vec<String> = beef.bumps[bump_idx]
+                                        beef.bumps().iter().position(|b| b.contains(txid_str));
+                                    let claimed_leaves: Vec<String> = beef.bumps()[bump_idx]
                                         .path
                                         .first()
                                         .map(|level0| {
                                             level0
                                                 .iter()
-                                                .filter(|l| l.txid)
-                                                .filter_map(|l| l.hash.clone())
+                                                .filter_map(|l| l.txid())
+                                                .map(|t| t.to_string())
                                                 .take(3)
                                                 .collect()
                                         })
@@ -1108,7 +1089,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                                         "bump_missing_txid tx={} claimed_bump_idx={} claimed_bump_height={} actual_bump_idx={:?} bump_heights={:?} claimed_leaves_sample={:?}",
                                         txid_str,
                                         bump_idx,
-                                        beef.bumps[bump_idx].block_height,
+                                        beef.bumps()[bump_idx].block_height,
                                         actual_idx,
                                         bump_heights,
                                         claimed_leaves
@@ -1118,19 +1099,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             }
                         }
                         // Check 3: dependency order (input not yet seen)
-                        let mut seen: std::collections::HashSet<String> =
+                        let mut seen: std::collections::HashSet<Txid> =
                             std::collections::HashSet::new();
-                        for bump in &beef.bumps {
+                        for bump in beef.bumps() {
                             for leaf in &bump.path[0] {
-                                if leaf.txid {
-                                    if let Some(ref hash) = leaf.hash {
-                                        seen.insert(hash.clone());
-                                    }
+                                if let Some(txid) = leaf.txid() {
+                                    seen.insert(txid);
                                 }
                             }
                         }
-                        for tx in &beef.txs {
-                            for input_txid in &tx.input_txids {
+                        for tx in beef.txs() {
+                            for input_txid in tx.input_txids() {
                                 if !seen.contains(input_txid) {
                                     reason = format!(
                                         "dep_order tx={} missing_input={} position=?",
@@ -1145,8 +1124,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     }
                     let summary = format!(
                         "bumps={} txs={} reason={}",
-                        beef.bumps.len(),
-                        beef.txs.len(),
+                        beef.bumps().len(),
+                        beef.txs().len(),
                         reason
                     );
                     if matches!(mode, BeefVerificationMode::LogOnly) {
@@ -1214,16 +1193,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // double-count the chaintracker loop we just emitted.
                 bench.lap("verify_chaintracker_done");
             }
-        } else if !beef.bumps.is_empty() || !beef.txs.is_empty() {
+        } else if !beef.bumps().is_empty() || !beef.txs().is_empty() {
             // No tracker configured — at minimum sort for dependency order.
             beef.sort_txs();
         }
 
-        let beef_bytes = beef.to_binary();
+        let beef_bytes = beef
+            .to_binary()
+            .map_err(|e| Error::InternalError(format!("BEEF: could not be written: {e}")))?;
         worker::console_log!(
             "BEEF: built {} bumps, {} txs, {} bytes",
-            beef.bumps.len(),
-            beef.txs.len(),
+            beef.bumps().len(),
+            beef.txs().len(),
             beef_bytes.len()
         );
         bench.done();
@@ -1267,7 +1248,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
             processed_txids.insert(txid.clone());
 
-            if beef.find_txid(&txid).is_some() {
+            if held(beef, &txid) {
                 continue;
             }
 
@@ -1291,11 +1272,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         .await;
 
                     if stored_valid {
-                        beef.merge_beef(&stored_beef);
-                        for beef_tx in &stored_beef.txs {
-                            processed_txids.insert(beef_tx.txid());
+                        // A stored BEEF the library will not merge is left
+                        // out whole (the BEEF in hand is untouched); the
+                        // lookup below goes on as if none were stored.
+                        match beef.merge_beef(&stored_beef) {
+                            Ok(()) => {
+                                for beef_tx in stored_beef.txs() {
+                                    processed_txids.insert(beef_tx.txid().to_string());
+                                }
+                            }
+                            Err(e) => worker::console_log!(
+                                "BEEF: stored BEEF of {} was not merged: {}",
+                                txid,
+                                e
+                            ),
                         }
-                        if beef.find_txid(&txid).is_some() {
+                        if held(beef, &txid) {
                             continue;
                         }
                     }
@@ -1326,7 +1318,25 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     None
                 };
 
-                beef.merge_raw_tx(tx_data.raw_tx.clone(), bump_index);
+                // Bytes that are not one transaction are no entry: a direct
+                // input's is the call's refusal, under the code and the
+                // opening words the structure check gives it, and an
+                // ancestor's is left out as a missing one is.
+                if let Err(e) = beef.merge_raw_tx(tx_data.raw_tx.clone(), bump_index) {
+                    if depth == 0 {
+                        return Err(Error::ValidationError(format!(
+                            "inputBEEF: BEEF structure is invalid (direct input {} is not a transaction as stored: {})",
+                            txid, e
+                        )));
+                    }
+                    worker::console_log!(
+                        "BEEF: ancestor {} at depth {} is not a transaction as stored ({}) — BEEF may be incomplete",
+                        txid,
+                        depth,
+                        e
+                    );
+                    continue;
+                }
 
                 if bump_index.is_none() {
                     // No proof — recurse into input ancestors.
@@ -1431,25 +1441,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .await?;
 
             if let Some(beef_bytes) = &input_beef {
-                if let Ok(stored) = Beef::from_binary(beef_bytes) {
-                    if let Some(bump) = stored.find_bump(txid) {
-                        if let Some(beef_tx) = stored.find_txid(txid) {
-                            if let Some(raw) = beef_tx.raw_tx() {
-                                return Ok(Some(BeefTxData {
-                                    raw_tx: raw.to_vec(),
-                                    merkle_path: Some(bump.to_binary()),
-                                }));
-                            }
-                        }
-                    }
-                    if let Some(beef_tx) = stored.find_txid(txid) {
-                        if let Some(raw) = beef_tx.raw_tx() {
-                            return Ok(Some(BeefTxData {
-                                raw_tx: raw.to_vec(),
-                                merkle_path: None,
-                            }));
-                        }
-                    }
+                if let Some(found) = entry_of_stored_beef(beef_bytes, txid) {
+                    return Ok(Some(found));
                 }
             }
 
@@ -1492,25 +1485,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .await?;
 
             if let Some(beef_bytes) = &input_beef {
-                if let Ok(stored) = Beef::from_binary(beef_bytes) {
-                    if let Some(bump) = stored.find_bump(txid) {
-                        if let Some(beef_tx) = stored.find_txid(txid) {
-                            if let Some(raw) = beef_tx.raw_tx() {
-                                return Ok(Some(BeefTxData {
-                                    raw_tx: raw.to_vec(),
-                                    merkle_path: Some(bump.to_binary()),
-                                }));
-                            }
-                        }
-                    }
-                    if let Some(beef_tx) = stored.find_txid(txid) {
-                        if let Some(raw) = beef_tx.raw_tx() {
-                            return Ok(Some(BeefTxData {
-                                raw_tx: raw.to_vec(),
-                                merkle_path: None,
-                            }));
-                        }
-                    }
+                if let Some(found) = entry_of_stored_beef(beef_bytes, txid) {
+                    return Ok(Some(found));
                 }
             }
 
@@ -1593,11 +1569,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// new bump index.
     async fn compact_stored_beef(&self, beef: &mut Beef) -> Result<()> {
         let unproven_txids: Vec<String> = beef
-            .txs
+            .txs()
             .iter()
             .filter(|t| t.bump_index().is_none() && !t.is_txid_only())
-            .map(|t| t.txid())
-            .filter(|s| !s.is_empty())
+            .map(|t| t.txid().to_string())
             .collect();
 
         if unproven_txids.is_empty() {
@@ -1623,10 +1598,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
             if let (Some(txid_str), Some(bytes)) = (row.txid.as_deref(), mp_bytes) {
                 if let Ok(path) = MerklePath::from_binary(&bytes) {
+                    let Ok(id) = Txid::from_hex(txid_str) else {
+                        continue;
+                    };
                     let bump_index = beef.merge_bump(path);
-                    if let Some(tx) = beef.find_txid_mut(txid_str) {
-                        tx.set_bump_index(Some(bump_index));
-                    }
+                    // An entry the BEEF does not hold is no entry to point.
+                    let _ = beef.set_bump_index(id, Some(bump_index));
                 }
             }
         }
@@ -1642,7 +1619,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// to individual lookup + network fallback). Never hard-errors — stored BEEFs
     /// can be stale across reorgs and we want graceful degradation.
     async fn validate_stored_beef_against_tracker(&self, beef: &mut Beef, txid: &str) -> bool {
-        if beef.bumps.is_empty() {
+        if beef.bumps().is_empty() {
             return true;
         }
 
@@ -1867,6 +1844,32 @@ fn named_inputs_short(named: u64, outputs: u64, fee: u64) -> Error {
     ))
 }
 
+/// The first three ids as text, for a refusal's words.
+fn first_three(ids: &[Txid]) -> Vec<String> {
+    ids.iter().take(3).map(|t| t.to_string()).collect()
+}
+
+/// Whether the BEEF holds an entry under `txid`; a text that is no txid names none.
+fn held(beef: &Beef, txid: &str) -> bool {
+    Txid::from_hex(txid)
+        .ok()
+        .and_then(|t| beef.find_txid(t))
+        .is_some()
+}
+
+/// The transaction `txid` as a stored BEEF holds it in full, with the BUMP
+/// that BEEF carries for it, if any.
+fn entry_of_stored_beef(beef_bytes: &[u8], txid: &str) -> Option<BeefTxData> {
+    let stored = Beef::from_binary(beef_bytes).ok()?;
+    let id = Txid::from_hex(txid).ok()?;
+    let raw_tx = stored.find_txid(id)?.raw_tx()?.to_vec();
+    let merkle_path = stored.find_bump(id).and_then(|bump| bump.to_binary().ok());
+    Some(BeefTxData {
+        raw_tx,
+        merkle_path,
+    })
+}
+
 fn parse_input_txids(raw_tx: &[u8]) -> Vec<String> {
     let mut result = Vec::new();
     if raw_tx.len() < 5 {
@@ -2024,6 +2027,7 @@ fn generate_base64_random() -> String {
 #[allow(clippy::assertions_on_constants, clippy::identity_op)]
 mod tests {
     use super::*;
+    use crate::storage::internalize_action::generate_uuid;
     use bsv_sdk::wallet::CreateActionOutput;
 
     // =========================================================================
@@ -3301,8 +3305,8 @@ mod tests {
         // the stored BEEF has no bumps. A no-bump BEEF has no merkle roots
         // to verify, so there's nothing to check.
         let beef = Beef::new();
-        // Mirror: if beef.bumps.is_empty() { return true; }
-        assert!(beef.bumps.is_empty());
+        // Mirror: if beef.bumps().is_empty() { return true; }
+        assert!(beef.bumps().is_empty());
     }
 
     #[tokio::test]

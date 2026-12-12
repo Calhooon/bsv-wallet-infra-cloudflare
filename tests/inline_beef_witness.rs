@@ -5,8 +5,9 @@
 //! 1. the BRC-31 layer reads the body whole (`src/lib.rs`, `process_auth`,
 //!    `AuthResult::Authenticated { body, .. }`), and it lives to the response;
 //! 2. `serde_json::from_slice::<JsonRpcRequest>` (`src/lib.rs`);
-//! 3. `extract_args` clones the argument (`src/dispatch.rs:42`);
-//! 4. `InternalizeActionArgs` decodes `tx` (`src/dispatch.rs:246`);
+//! 3. `extract_args` clones the argument (`src/dispatch.rs`);
+//! 4. `parse_internalize_params` reads `tx` and the typed arguments
+//!    (`src/beef_at_rest.rs`);
 //! 5. `Beef::from_binary`, a clone, `verify_valid`
 //!    (`src/storage/internalize_action.rs:265-284`).
 //!
@@ -16,7 +17,7 @@
 mod support;
 
 use bsv_sdk::transaction::Beef;
-use bsv_sdk::wallet::InternalizeActionArgs;
+use rust_wallet_infra::beef_at_rest::{parse_internalize_params, InternalizeParams};
 use rust_wallet_infra::json_rpc::JsonRpcRequest;
 use std::io::Read;
 use support::beef_chain::{heap, links_over, mib, ChainSource, DRAIN_INLINE_BYTES, ISOLATE_BYTES};
@@ -25,7 +26,7 @@ use support::beef_chain::{heap, links_over, mib, ChainSource, DRAIN_INLINE_BYTES
 static ALLOC: heap::Counting = heap::Counting;
 
 /// The JSON-RPC body a caller sends for the AtomicBEEF `beef`, `tx` in hex
-/// (the shape `InternalizeActionArgs` decodes), positional as the toolbox's
+/// (one of the two shapes the door reads), positional as the toolbox's
 /// StorageClient and the relay's WorkerStorageClient send it.
 fn body_for(beef: &[u8]) -> Vec<u8> {
     let mut body = String::with_capacity(beef.len() * 2 + 512);
@@ -41,8 +42,12 @@ fn inline_peak(beef: &[u8]) -> (usize, bool) {
     let start = heap::start();
     let request_body = body_bytes.clone(); // the body as the BRC-31 layer hands it over
     let rpc: JsonRpcRequest = serde_json::from_slice(&request_body).expect("the body parses");
-    let args_val = rpc.params[1].clone(); // extract_args
-    let args: InternalizeActionArgs = serde_json::from_value(args_val).expect("the args parse");
+    // extract_args, then the bytes and the typed arguments
+    let InternalizeParams::Inline(args) =
+        parse_internalize_params(&rpc.params).expect("the args parse")
+    else {
+        panic!("an inline BEEF")
+    };
     let beef_parsed = Beef::from_binary(&args.tx).expect("the BEEF parses");
     let mut beef_clone = beef_parsed.clone();
     let valid = beef_clone.verify_valid(false).valid;

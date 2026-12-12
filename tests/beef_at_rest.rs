@@ -363,14 +363,9 @@ fn a_beef_that_is_not_atomic_is_refused() {
     assert_eq!(err, AtRestError::NotAtomic);
 }
 
-/// A subject of exactly 64 bytes whose entry names a BUMP (the parent's, which
-/// does not carry it): the library takes it as unproven, and so does the
-/// reading: no proof is handed over.
-#[test]
-fn a_64_byte_subject_is_handed_over_without_a_proof() {
+/// A transaction of exactly 64 bytes spending the funding output, and its id.
+fn subject_of_64_bytes() -> (Vec<u8>, [u8; 32]) {
     use bsv_sdk::primitives::sha256d;
-    use support::beef_chain::{funding, varint};
-    let parent = funding();
     let mut subject = 1u32.to_le_bytes().to_vec();
     subject.push(1);
     subject.extend_from_slice(&funding_root());
@@ -378,7 +373,28 @@ fn a_64_byte_subject_is_handed_over_without_a_proof() {
     subject.extend_from_slice(&1000u64.to_le_bytes());
     subject.extend_from_slice(&[4, 0x51, 0x61, 0x61, 0x61, 0, 0, 0, 0]);
     assert_eq!(subject.len(), 64);
-    let subject_id = sha256d(&subject);
+    let id = sha256d(&subject);
+    (subject, id)
+}
+
+/// The header service that carries every root.
+struct EveryRoot;
+
+impl HeaderService for EveryRoot {
+    async fn is_valid_root_for_height(&self, _root: &str, _height: u32) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+/// A subject of exactly 64 bytes whose entry names a BUMP that does not carry
+/// it (the parent's): the entry's claim is false, and the reading refuses it
+/// as it refuses the claim of an entry of any other length (the rule of
+/// bsv-rs 0.9 for an entry of 64 bytes).
+#[test]
+fn a_64_byte_subject_naming_a_bump_that_does_not_carry_it_is_refused() {
+    use support::beef_chain::{funding, varint};
+    let parent = funding();
+    let (subject, subject_id) = subject_of_64_bytes();
     let mut beef = 0x0101_0101u32.to_le_bytes().to_vec();
     beef.extend_from_slice(&subject_id);
     beef.extend_from_slice(&0xefbe_0002u32.to_le_bytes());
@@ -396,8 +412,229 @@ fn a_64_byte_subject_is_handed_over_without_a_proof() {
         inner: std::io::Cursor::new(beef),
         size: 7,
     };
-    let read = block_on(read_at_rest(&mut source, &ChainHeaders::honest(), size)).unwrap();
+    match block_on(read_at_rest(&mut source, &ChainHeaders::honest(), size)).unwrap_err() {
+        AtRestError::Refused { kind, .. } => assert_eq!(kind, "TxidNotInBump"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A subject of exactly 64 bytes carried by a BUMP of its own: the library
+/// judges it as an unproven transaction (its scripts run against its parent),
+/// and the reading hands it over without a proof.
+#[test]
+fn a_64_byte_subject_is_handed_over_without_a_proof() {
+    use support::beef_chain::{funding, varint};
+    let parent = funding();
+    let (subject, subject_id) = subject_of_64_bytes();
+    let mut beef = 0x0101_0101u32.to_le_bytes().to_vec();
+    beef.extend_from_slice(&subject_id);
+    beef.extend_from_slice(&0xefbe_0002u32.to_le_bytes());
+    beef.push(2);
+    beef.extend(varint(HEIGHT));
+    beef.extend_from_slice(&[1, 1, 0, 2]);
+    beef.extend_from_slice(&funding_root());
+    beef.extend(varint(HEIGHT + 2));
+    beef.extend_from_slice(&[1, 2, 0, 2]);
+    beef.extend_from_slice(&subject_id);
+    beef.extend_from_slice(&[1, 0]);
+    beef.extend_from_slice(&[0x5a; 32]);
+    beef.push(2);
+    beef.extend_from_slice(&[1, 0]);
+    beef.extend_from_slice(&parent);
+    beef.extend_from_slice(&[1, 1]);
+    beef.extend_from_slice(&subject);
+    let size = beef.len() as u64;
+    let mut source = Chunked {
+        inner: std::io::Cursor::new(beef),
+        size: 7,
+    };
+    let read = block_on(read_at_rest(&mut source, &EveryRoot, size)).unwrap();
     assert_eq!(read.txid, display(&subject_id));
     assert_eq!(read.raw_tx, subject);
     assert!(!read.has_proof);
+}
+
+// ---------------------------------------------------------------------------
+// The byte field on the wire
+// ---------------------------------------------------------------------------
+
+fn inline_args(tx: serde_json::Value) -> serde_json::Value {
+    let mut args = args_with(json!(null));
+    args.as_object_mut().unwrap().remove("beefAtRest");
+    args["tx"] = tx;
+    args
+}
+
+/// `tx` is read as an array of numbers and as a hex text, in either case of
+/// the hex digits, and an empty one of either form is an empty BEEF.
+#[test]
+fn the_inline_bytes_are_read_in_both_wire_forms() {
+    for (tx, bytes) in [
+        (json!([1, 0, 190, 239]), vec![1u8, 0, 190, 239]),
+        (json!("0100beef"), vec![1, 0, 190, 239]),
+        (json!("0100BEEF"), vec![1, 0, 190, 239]),
+        (json!([0, 255]), vec![0, 255]),
+        (json!([]), vec![]),
+        (json!(""), vec![]),
+    ] {
+        match parse_internalize_params(&inline_args(tx.clone())).expect("inline parses") {
+            InternalizeParams::Inline(args) => assert_eq!(args.tx, bytes, "{tx}"),
+            InternalizeParams::AtRest { .. } => panic!("inline bytes read as a reference"),
+        }
+    }
+}
+
+/// The same when the arguments are positional (`[auth, args]`, the args an
+/// array in the type's field order, `tx` first): both forms are read, a `null` remittance member of a
+/// named output is read as absent, and an element that is no byte is refused.
+#[test]
+fn the_inline_bytes_are_read_in_both_wire_forms_when_the_arguments_are_positional() {
+    let named = inline_args(json!([]));
+    let positional = |tx: serde_json::Value| {
+        let mut outputs = named["outputs"].clone();
+        outputs[0]["paymentRemittance"] = json!(null);
+        json!([{ "identityKey": "02aa" }, [tx, outputs, named["description"], null, null]])
+    };
+    for (tx, bytes) in [
+        (json!([1, 0, 190, 239]), vec![1u8, 0, 190, 239]),
+        (json!("0100beef"), vec![1, 0, 190, 239]),
+    ] {
+        match parse_internalize_params(&positional(tx.clone())).expect("positional parses") {
+            InternalizeParams::Inline(args) => {
+                assert_eq!(args.tx, bytes, "{tx}");
+                assert_eq!(args.outputs.len(), 1);
+            }
+            InternalizeParams::AtRest { .. } => panic!("inline bytes read as a reference"),
+        }
+    }
+    // An output written positional too, its unused remittance place `null`.
+    let all_positional = json!([
+        { "identityKey": "02aa" },
+        [
+            "0100beef",
+            [[0, "basket insertion", null, { "basket": "nl7" }]],
+            named["description"],
+            null,
+            null
+        ]
+    ]);
+    match parse_internalize_params(&all_positional).expect("a positional output parses") {
+        InternalizeParams::Inline(args) => {
+            assert_eq!(args.tx, [1, 0, 190, 239]);
+            assert!(args.outputs[0].payment_remittance.is_none());
+            assert!(args.outputs[0].insertion_remittance.is_some());
+        }
+        InternalizeParams::AtRest { .. } => panic!("inline bytes read as a reference"),
+    }
+    let err = parse_internalize_params(&positional(json!([1, 256])))
+        .err()
+        .unwrap_or_else(|| panic!("[1,256]: accepted"));
+    assert_eq!(
+        err.to_string(),
+        "Validation error: tx: element 1 is not a byte (an integer from 0 to 255)"
+    );
+}
+
+/// An element that is no byte is refused: 256 is not cut to 0 and a number
+/// that is no integer, a negative one or a text is not left out.
+#[test]
+fn an_element_that_is_no_byte_is_refused_never_wrapped() {
+    for tx in [
+        json!([1, 256]),
+        json!([1, 65536]),
+        json!([1, -1]),
+        json!([1, 1.5]),
+        json!([1, 1.0]),
+        json!([1, "2"]),
+        json!([1, null]),
+        json!([[1]]),
+    ] {
+        let err = parse_internalize_params(&inline_args(tx.clone()))
+            .err()
+            .unwrap_or_else(|| panic!("{tx}: accepted"));
+        assert_eq!(
+            err.to_string(),
+            "Validation error: tx: element 1 is not a byte (an integer from 0 to 255)".replace(
+                "element 1",
+                if tx == json!([[1]]) {
+                    "element 0"
+                } else {
+                    "element 1"
+                }
+            ),
+            "{tx}"
+        );
+    }
+}
+
+/// A text that is not hex is refused in the hex reader's words, and a `tx`
+/// that is neither form by its type.
+#[test]
+fn a_tx_that_is_neither_form_is_refused() {
+    for (tx, words) in [
+        (
+            json!("zz"),
+            "Validation error: Invalid character 'z' at position 0",
+        ),
+        (json!("010"), "Validation error: Odd number of digits"),
+        (
+            json!(null),
+            "Validation error: tx: expected an array of bytes or a hex text",
+        ),
+        (
+            json!({"0": 1}),
+            "Validation error: tx: expected an array of bytes or a hex text",
+        ),
+        (
+            json!(7),
+            "Validation error: tx: expected an array of bytes or a hex text",
+        ),
+    ] {
+        let err = parse_internalize_params(&inline_args(tx.clone()))
+            .err()
+            .unwrap_or_else(|| panic!("{tx}: accepted"));
+        assert_eq!(err.to_string(), words, "{tx}");
+    }
+    let mut absent = inline_args(json!([]));
+    absent.as_object_mut().unwrap().remove("tx");
+    let err = parse_internalize_params(&absent)
+        .err()
+        .unwrap_or_else(|| panic!("no tx: accepted"));
+    assert_eq!(err.to_string(), "Validation error: missing field `tx`");
+}
+
+/// A remittance member written as `null` is read as an absent one, in both
+/// forms of the call (`docs/DIVERGENCES.md`): the reference's validation
+/// refuses it.
+#[test]
+fn a_null_remittance_is_read_as_absent() {
+    let payment = json!({ "derivationPrefix": "cHJlZml4", "derivationSuffix": "c3VmZml4",
+        "senderIdentityKey": "02".to_string() + &"aa".repeat(32) });
+    let outputs = json!([
+        { "outputIndex": 0, "protocol": "wallet payment",
+          "paymentRemittance": payment, "insertionRemittance": null },
+        { "outputIndex": 1, "protocol": "basket insertion",
+          "paymentRemittance": null, "insertionRemittance": { "basket": "nl7" } },
+    ]);
+    let mut inline = inline_args(json!([1, 0, 190, 239]));
+    inline["outputs"] = outputs.clone();
+    let mut at_rest = args_with(reference(10));
+    at_rest["outputs"] = outputs;
+    for params in [inline, at_rest] {
+        let args = match parse_internalize_params(&params).expect("a null remittance parses") {
+            InternalizeParams::Inline(args) => args,
+            InternalizeParams::AtRest { args, .. } => args,
+        };
+        assert_eq!(args.outputs.len(), 2);
+        assert!(args.outputs[0].payment_remittance.is_some());
+        assert!(args.outputs[0].insertion_remittance.is_none());
+        assert!(args.outputs[1].payment_remittance.is_none());
+        assert_eq!(
+            args.outputs[1]
+                .insertion_remittance
+                .as_ref()
+                .map(|i| i.basket.as_str()),
+            Some("nl7")
+        );
+    }
 }

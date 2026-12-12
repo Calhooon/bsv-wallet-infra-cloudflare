@@ -205,54 +205,60 @@ impl<R: Read> AsyncByteSource for Chunked<R> {
 }
 
 /// A global allocator that counts the bytes live and their peak, so a test can
-/// say what a reading held.
+/// say what a reading held. Each thread keeps its own counts, so a window
+/// counts its own thread's blocks alone, never the harness's or another test's.
 pub mod heap {
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
 
     pub struct Counting;
 
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
-    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        // Signed: a thread may free a block another allocated.
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    /// Charge `delta` bytes to this thread's live heap and raise its peak.
+    fn charge(delta: isize) {
+        let _ = LIVE.try_with(|live| {
+            let now = live.get() + delta;
+            live.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
 
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let p = System.alloc(layout);
             if !p.is_null() {
-                let live = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
-                PEAK.fetch_max(live, Ordering::SeqCst);
+                charge(layout.size() as isize);
             }
             p
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             System.dealloc(ptr, layout);
-            LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+            charge(-(layout.size() as isize));
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
             let p = System.realloc(ptr, layout, new);
             if !p.is_null() {
-                if new >= layout.size() {
-                    let live =
-                        LIVE.fetch_add(new - layout.size(), Ordering::SeqCst) + new - layout.size();
-                    PEAK.fetch_max(live, Ordering::SeqCst);
-                } else {
-                    LIVE.fetch_sub(layout.size() - new, Ordering::SeqCst);
-                }
+                charge(new as isize - layout.size() as isize);
             }
             p
         }
     }
 
-    /// Start a window: the peak is reset to what is live now.
-    pub fn start() -> usize {
-        let live = LIVE.load(Ordering::SeqCst);
-        PEAK.store(live, Ordering::SeqCst);
+    /// Start a window on this thread: the peak is reset to what it holds now.
+    pub fn start() -> isize {
+        let live = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(live));
         live
     }
 
-    /// The peak over the window, above what was live at its start.
-    pub fn peak_since(start: usize) -> usize {
-        PEAK.load(Ordering::SeqCst).saturating_sub(start)
+    /// This thread's peak over the window, above what it held at its start.
+    pub fn peak_since(start: isize) -> usize {
+        (PEAK.with(Cell::get) - start) as usize
     }
 }
 

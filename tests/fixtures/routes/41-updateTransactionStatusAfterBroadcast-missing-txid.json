@@ -18,7 +18,9 @@
     "body": {
       "error": {
         "code": -32602,
-        "message": "missing txid"
+        "isError": true,
+        "message": "missing txid",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 23,
       "jsonrpc": "2.0"

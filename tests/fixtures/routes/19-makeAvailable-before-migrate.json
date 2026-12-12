@@ -18,7 +18,9 @@
     "body": {
       "error": {
         "code": -32001,
-        "message": "Settings not found: the operator initializes the store (README)."
+        "isError": true,
+        "message": "Settings not found: the operator initializes the store (README).",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 1,
       "jsonrpc": "2.0"

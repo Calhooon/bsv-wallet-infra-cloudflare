@@ -77,6 +77,7 @@ fn the_response_signature_is_over_one_sha256_of_the_payload() {
                 protocol_id: auth_protocol(),
                 key_id: key_id.clone(),
                 counterparty: Some(Counterparty::Other(client_key.clone())),
+                ..Default::default()
             })
             .unwrap()
             .signature
@@ -94,6 +95,7 @@ fn the_response_signature_is_over_one_sha256_of_the_payload() {
             key_id,
             counterparty: Some(Counterparty::Other(server_key)),
             for_self: None,
+            ..Default::default()
         })
         .unwrap();
     assert!(verified.valid);

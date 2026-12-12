@@ -18,6 +18,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import http from 'node:http'
 import assert from 'node:assert/strict'
 
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
@@ -218,11 +219,11 @@ print(json.dumps(statements))
     await db.prepare("INSERT INTO settings (storage_identity_key, storage_name, chain, dbtype, max_output_script) VALUES ('02' || hex(randomblob(32)), 'wallet-infra', 'mainnet', 'D1', 10000)").run()
     const before = await db.prepare('SELECT * FROM settings').all()
     const r = await rpc('migrate', ['a-stranger-store'])
-    assert.equal(r.result, 'mainnet', JSON.stringify(r))
+    assert.equal(r.result, 'main', JSON.stringify(r))
     const named = await rpc('migrate', { storageName: 'another', storageIdentityKey: another })
-    assert.equal(named.result, 'mainnet', JSON.stringify(named))
+    assert.equal(named.result, 'main', JSON.stringify(named))
     assert.deepEqual((await db.prepare('SELECT * FROM settings').all()).results, before.results)
-    say(`migrate: no settings row written on an uninitialized store (${empty.error.message}); on an initialized one, answered "mainnet", the row unchanged`)
+    say(`migrate: no settings row written on an uninitialized store (${empty.error.message}); on an initialized one, a stored "mainnet" answered "main", the row unchanged`)
   }
 
   // 4. findOrInsertUser for the session's key only.
@@ -231,12 +232,15 @@ print(json.dumps(statements))
     assert.equal(mine.result.user.identityKey, caller, JSON.stringify(mine))
     for (const params of [[another], { identityKey: another }]) {
       const r = await call(client, 'findOrInsertUser', params)
-      assert.equal(r.status, 401, JSON.stringify(r.body))
+      assert.equal(r.status, 200, JSON.stringify(r.body))
+      assert.equal(r.body.error.code, -32003)
       assert.equal(r.body.error.message, 'function may only access authenticated user.')
       assert.equal(r.body.error.data.name, 'WERR_UNAUTHORIZED')
+      assert.equal(r.body.error.name, 'WERR_UNAUTHORIZED')
+      assert.equal(r.body.error.isError, true)
     }
     assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM users WHERE identity_key = ?').bind(another).first('n'), 0)
-    say('findOrInsertUser: the session\'s key 200; another key 401 WERR_UNAUTHORIZED, no row for it')
+    say('findOrInsertUser: the session\'s key 200; another key 200 WERR_UNAUTHORIZED as the reference answers it, no row for it')
   }
 
   // 5. The list budgets: a limit of 1,001 is refused, 1,000 is served.
@@ -259,13 +263,32 @@ print(json.dumps(statements))
     say('list budgets: limit 1001 refused on listOutputs, listActions, findProvenTxReqs (paged), listCertificates; 1000 served')
   }
 
-  // 6. A body of 9 MiB is refused unread, 413.
+  // 6. A body of 9 MiB is refused unread, 413. The client declares the body and
+  // waits to be asked for it (`Expect: 100-continue`, as curl sends a large one):
+  // the door answers on the declared length before a byte of the body is sent.
+  // A client that writes the body regardless races the local runtime, which
+  // closes the socket under the unread bytes (ECONNRESET in place of the answer).
   {
     const body = JSON.stringify({ jsonrpc: '2.0', method: 'listOutputs', id: 1, params: ['x'.repeat(9 * 1024 * 1024)] })
-    const response = await fetch(new URL('/', base), { method: 'POST', headers: { 'content-type': 'application/json' }, body })
-    assert.equal(response.status, 413)
-    assert.deepEqual(await response.json(), { status: 'error', code: 'ERR_BODY_TOO_LARGE', description: 'The request body exceeds the endpoint limit.' })
-    say(`body of ${body.length} bytes: 413 ERR_BODY_TOO_LARGE`)
+    const answer = await new Promise((done, fail) => {
+      let sent = false
+      const request = http.request(new URL('/', base), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), expect: '100-continue' },
+      })
+      request.on('continue', () => { sent = true; request.end(body) })
+      request.on('response', response => {
+        const chunks = []
+        response.on('data', chunk => chunks.push(chunk))
+        response.on('end', () => { done({ status: response.statusCode, sent, text: Buffer.concat(chunks).toString() }); request.destroy() })
+        response.on('error', fail)
+      })
+      request.on('error', fail)
+    })
+    assert.equal(answer.status, 413)
+    assert.equal(answer.sent, false, 'the door asked for the body it refuses')
+    assert.deepEqual(JSON.parse(answer.text), { status: 'error', code: 'ERR_BODY_TOO_LARGE', description: 'The request body exceeds the endpoint limit.' })
+    say(`body of ${body.length} bytes declared: 413 ERR_BODY_TOO_LARGE before a byte of it was sent`)
   }
 
   // 7. A D1 fault answers WERR_INTERNAL's text, never the database's.
@@ -330,7 +353,7 @@ print(json.dumps(statements))
     }])
     const before = await counts()
     const refused = await internalize(Buffer.from(beef).toString('hex'))
-    assert.deepEqual(refused.error, { code: -32602, message: 'the BEEF is too large to process' }, JSON.stringify(refused))
+    assert.deepEqual(refused.error, { code: -32602, message: 'the BEEF is too large to process', isError: true, name: 'WERR_INVALID_PARAMETER' }, JSON.stringify(refused))
     assert.deepEqual(Object.keys(refused).sort(), ['error', 'id', 'jsonrpc'])
     const asArray = await internalize(beef)
     assert.deepEqual(asArray.error, refused.error)
@@ -339,6 +362,38 @@ print(json.dumps(statements))
     assert.match(malformed.error.message, /^Failed to parse AtomicBEEF/)
     assert.deepEqual(Object.keys(malformed).sort(), Object.keys(refused).sort())
     assert.deepEqual(await counts(), before)
+
+    // The measure reads every varint at the decoder's 64 bits on this 32-bit
+    // target: an AtomicBEEF within the payment figure whose one BUMP is 33
+    // levels tall, its txid at a level-0 offset past 32 bits and 153,604
+    // leaves in all, is measured whole and refused by size; the Worker goes
+    // on answering.
+    const varint64 = n => n < 0xfd ? [n] : n <= 0xffff ? [0xfd, n & 0xff, n >> 8]
+      : n <= 0xffffffff ? [0xfe, ...le32(n)]
+      : [0xff, ...[...Array(8)].map((_, k) => Number((BigInt(n) >> BigInt(8 * k)) & 0xffn))]
+    const tall = [...le32(0x01010101), ...new Array(32).fill(0x11), ...le32(0xefbe0002), 1, ...varint64(1), 33]
+    const level = (lead, count) => {
+      tall.push(...varint64(lead.length + count))
+      for (const [offset, flag] of lead) {
+        tall.push(...varint64(offset), flag)
+        if (flag !== 1) tall.push(...new Array(32).fill(0x44))
+      }
+      for (let k = 0; k < count; k++) tall.push(...varint64(k), 1)
+    }
+    level([[2 ** 32, 2], [2 ** 32 + 1, 1]], 65535)
+    level([[0x80000001, 1]], 65536)
+    level([[0x40000001, 1]], 22499)
+    for (let l = 3; l < 32; l++) level([[(2 ** 32 / 2 ** l) ^ 1, 1]], 0)
+    level([[0, 0]], 0)
+    tall.push(0)
+    assert.equal(tall.length, 613077)
+    const tallRefused = await internalize(Buffer.from(tall).toString('hex'))
+    assert.deepEqual(tallRefused.error, refused.error, JSON.stringify(tallRefused).slice(0, 600))
+    assert.deepEqual(await counts(), before)
+    const next = await rpc('findOrInsertUser', [caller])
+    assert.equal(next.result.user.identityKey, caller, JSON.stringify(next).slice(0, 300))
+    assert.equal((await fetch(new URL('/healthz', base))).status, 200)
+    say(`measure: an AtomicBEEF of ${tall.length} bytes, one BUMP 33 levels tall with a 64-bit leaf offset, -32602 "${tallRefused.error.message}"; the next request answered`)
 
     // processAction: a signed transaction merged with its action's stored
     // input BEEF (the 10,000 entries above, as the action keeps one), the pair
@@ -354,7 +409,7 @@ print(json.dumps(statements))
     const processRefused = await rpc('processAction', [{ identityKey: caller }, {
       isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference, txid, rawTx: raw, sendWith: [],
     }])
-    assert.deepEqual(processRefused.error, { code: -32602, message: 'the transaction is too large to process' }, JSON.stringify(processRefused))
+    assert.deepEqual(processRefused.error, { code: -32602, message: 'the transaction is too large to process', isError: true, name: 'WERR_INVALID_PARAMETER' }, JSON.stringify(processRefused))
     assert.deepEqual(await counts(), beforeProcess)
     const row = await db.prepare('SELECT status, txid, raw_tx FROM transactions WHERE reference = ?').bind(reference).first()
     assert.deepEqual(row, { status: 'unsigned', txid: null, raw_tx: null })
@@ -392,16 +447,16 @@ print(json.dumps(statements))
     const over = signed(CAP + 1)
     assert.equal(over.length, CAP + 1)
     const overRefused = await processOf(over)
-    assert.deepEqual(overRefused.error, { code: -32602, message: pinnedMore(), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP } }, JSON.stringify(overRefused).slice(0, 600))
+    assert.deepEqual(overRefused.error, { code: -32602, message: pinnedMore(), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP }, isError: true, name: 'WERR_INVALID_PARAMETER', parameter: 'tx' }, JSON.stringify(overRefused).slice(0, 600))
     assert.deepEqual(Object.keys(overRefused).sort(), ['error', 'id', 'jsonrpc'])
     // internalizeAction's AtomicBEEF one byte over, as hex: its size known.
     const overBeef = Buffer.concat([Buffer.from(beef.slice(0, 44)), Buffer.alloc(CAP + 1 - 44, 0x22)])
     const beefRefused = await internalize(overBeef.toString('hex'))
-    assert.deepEqual(beefRefused.error, { code: -32602, message: pinnedIs(CAP + 1), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP, size: CAP + 1 } }, JSON.stringify(beefRefused).slice(0, 600))
+    assert.deepEqual(beefRefused.error, { code: -32602, message: pinnedIs(CAP + 1), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP, size: CAP + 1 }, isError: true, name: 'WERR_INVALID_PARAMETER', parameter: 'tx' }, JSON.stringify(beefRefused).slice(0, 600))
     // An array of 800,000 bytes: under the request's array budget, over the figure.
     const between = signed(800000)
     const betweenRefused = await processOf(between)
-    assert.deepEqual(betweenRefused.error, { code: -32602, message: pinnedMore(), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP } }, JSON.stringify(betweenRefused).slice(0, 600))
+    assert.deepEqual(betweenRefused.error, { code: -32602, message: pinnedMore(), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP }, isError: true, name: 'WERR_INVALID_PARAMETER', parameter: 'tx' }, JSON.stringify(betweenRefused).slice(0, 600))
     assert.deepEqual(await counts(), beforeBudget)
     assert.deepEqual(await db.prepare('SELECT status, txid, raw_tx FROM transactions WHERE reference = ?').bind(budgetRef).first(), { status: 'unsigned', txid: null, raw_tx: null })
     const expected = [
@@ -444,9 +499,9 @@ print(json.dumps(statements))
     assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM users WHERE identity_key = ?').bind(fresh).first('n'), 0)
     const positionalLogs = logs.length
     const positionalBeef = await positionalInternalize(overBeef.toString('hex'))
-    assert.deepEqual(positionalBeef.error, { code: -32602, message: pinnedIs(CAP + 1), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP, size: CAP + 1 } }, JSON.stringify(positionalBeef).slice(0, 600))
+    assert.deepEqual(positionalBeef.error, { code: -32602, message: pinnedIs(CAP + 1), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP, size: CAP + 1 }, isError: true, name: 'WERR_INVALID_PARAMETER', parameter: 'tx' }, JSON.stringify(positionalBeef).slice(0, 600))
     const positionalRaw = await positionalProcess(over)
-    assert.deepEqual(positionalRaw.error, { code: -32602, message: pinnedMore(), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP } }, JSON.stringify(positionalRaw).slice(0, 600))
+    assert.deepEqual(positionalRaw.error, { code: -32602, message: pinnedMore(), data: { code: 'ERR_PAYMENT_SIZE', budget: CAP }, isError: true, name: 'WERR_INVALID_PARAMETER', parameter: 'tx' }, JSON.stringify(positionalRaw).slice(0, 600))
     assert.deepEqual(await counts(), beforePositional)
     assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM users WHERE identity_key = ?').bind(fresh).first('n'), 0)
     const positionalExpected = [
@@ -495,7 +550,7 @@ print(json.dumps(statements))
         outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket: 'measure' } }], description: 'another figure' })
       const figuredLogs = logs.length
       const overFigure = await send('internalizeAction', [{ identityKey: caller }, payment(FIGURE + 1)])
-      assert.deepEqual(overFigure.error, { code: -32602, message: pinnedIs(FIGURE + 1, FIGURE), data: { code: 'ERR_PAYMENT_SIZE', budget: FIGURE, size: FIGURE + 1 } }, JSON.stringify(overFigure).slice(0, 600))
+      assert.deepEqual(overFigure.error, { code: -32602, message: pinnedIs(FIGURE + 1, FIGURE), data: { code: 'ERR_PAYMENT_SIZE', budget: FIGURE, size: FIGURE + 1 }, isError: true, name: 'WERR_INVALID_PARAMETER', parameter: 'tx' }, JSON.stringify(overFigure).slice(0, 600))
       const atFigure = await send('internalizeAction', [{ identityKey: caller }, payment(FIGURE)])
       assert.match(atFigure.error?.message ?? '', /^Failed to parse AtomicBEEF/, JSON.stringify(atFigure).slice(0, 600))
       const atDefault = await internalize(payment(FIGURE + 1).tx)

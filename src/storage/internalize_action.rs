@@ -17,7 +17,7 @@ use crate::types::{
     merge_noop, MergeResult, ReviewActionResult, ReviewActionResultStatus, SendWithResult,
     StorageInternalizeActionResult,
 };
-use bsv_sdk::transaction::Beef;
+use bsv_sdk::transaction::{Beef, Txid};
 use bsv_sdk::wallet::{BasketInsertion, InternalizeActionArgs, WalletPayment};
 use chrono::Utc;
 use serde::Deserialize;
@@ -245,17 +245,17 @@ fn written_after_take<T>(txid: &str, what: &str, written: Result<T>) -> Option<T
 /// A subject with no proof of its own whose input names a parent the BEEF
 /// does not hold (no entry, or a txid alone with no BUMP): the reference's
 /// BEEF validity refuses it (`Beef.verifyValid`, missing inputs).
-fn unproven_subject_lacks_a_parent(beef: &Beef, txid: &str, inputs: &[String]) -> bool {
+fn unproven_subject_lacks_a_parent(beef: &Beef, txid: Txid, inputs: &[Txid]) -> bool {
     if beef.find_bump(txid).is_some() {
         return false;
     }
     inputs.iter().any(|parent| {
-        if parent.chars().all(|c| c == '0') {
+        if parent.is_null() {
             return false; // a coinbase input names no parent
         }
-        match beef.find_txid(parent) {
+        match beef.find_txid(*parent) {
             None => true,
-            Some(entry) => entry.tx().is_none() && beef.find_bump(parent).is_none(),
+            Some(entry) => entry.tx().is_none() && beef.find_bump(*parent).is_none(),
         }
     })
 }
@@ -616,8 +616,8 @@ impl OutputData {
 
 /// The inline door's parse of a caller's AtomicBEEF: measured before it is
 /// parsed (`crate::door::beef_measure`), so a BEEF whose parse would pass the
-/// budget is refused as too large; one the measure cannot read meets the
-/// parser's own refusal.
+/// budget is refused as too large, and one the measure cannot read to its end
+/// is refused as unparsable without reaching the parser.
 pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
     crate::door::beef_measure::admit_beef(tx)?;
     Beef::from_binary(tx)
@@ -640,9 +640,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         crate::door::payment::admit(args.tx.len() as u64, self.payment_budget())?;
         let beef = parse_inline_beef(&args.tx)?;
 
-        let txid = beef.atomic_txid.clone().ok_or_else(|| {
+        let subject_id = beef.atomic_txid.ok_or_else(|| {
             Error::ValidationError("BEEF is not AtomicBEEF (missing atomic_txid)".to_string())
         })?;
+        let txid = subject_id.to_string();
 
         // Step 1b: BEEF verification (Phase 3)
         // Mode is controlled by the BEEF_VERIFICATION env var:
@@ -660,7 +661,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
 
         // Find the target transaction in the BEEF
-        let beef_tx = beef.find_txid(&txid).ok_or_else(|| {
+        let beef_tx = beef.find_txid(subject_id).ok_or_else(|| {
             Error::ValidationError(format!("Could not find transaction {} in AtomicBEEF", txid))
         })?;
 
@@ -675,12 +676,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // with the parent of each of its inputs: the reference's BEEF
             // validity (`validateAtomicBeef`) refuses one that lacks a parent,
             // before any write and any broadcast.
-            let parents: Vec<String> = tx
-                .inputs
+            let parents: Vec<Txid> = tx
+                .inputs()
                 .iter()
                 .filter_map(|i| i.get_source_txid().ok())
                 .collect();
-            if unproven_subject_lacks_a_parent(&beef, &txid, &parents) {
+            if unproven_subject_lacks_a_parent(&beef, subject_id, &parents) {
                 return Err(Error::ValidationError(VALID_ATOMIC_BEEF_TEXT.to_string()));
             }
 
@@ -689,11 +690,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // before any write and any broadcast; a missing parent is no verdict.
             // The at-rest form checks the scripts as it streams.
             let sources: Vec<_> = tx
-                .inputs
+                .inputs()
                 .iter()
                 .map_while(|i| {
-                    let parent = beef.find_txid(&i.get_source_txid().ok()?)?.tx()?;
-                    parent.outputs.get(i.source_output_index as usize).cloned()
+                    let parent = beef.find_txid(i.get_source_txid().ok()?)?.tx()?;
+                    parent
+                        .outputs()
+                        .get(i.source_output_index as usize)
+                        .cloned()
                 })
                 .collect();
             if let Some(reason) = super::tracker_rule::script_refusal(tx, &sources) {
@@ -705,15 +709,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             let raw_tx = tx.to_binary();
             Subject {
                 outputs: tx
-                    .outputs
+                    .outputs()
                     .iter()
                     .map(|o| (o.satoshis.unwrap_or(0), o.locking_script.to_binary()))
                     .collect(),
-                version: tx.version,
-                lock_time: tx.lock_time,
+                version: tx.version(),
+                lock_time: tx.lock_time(),
                 has_proof: crate::beef_at_rest::bump_proves_subject(
                     &raw_tx,
-                    beef.find_bump(&txid).is_some(),
+                    beef.find_bump(subject_id).is_some(),
                 ),
                 raw_tx,
                 txid,
@@ -1029,7 +1033,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // route large AtomicBEEFs (which are regularly >4 KB on refund /
             // cross-wallet internalize flows) to R2 instead of hitting the D1
             // 1 MB row limit.
-            let reference = generate_uuid();
+            let reference = generate_reference();
 
             // The insert carries the step-3 read's predicate: it writes the
             // row only when that read would still find none.
@@ -2403,6 +2407,20 @@ fn validate_merge_status(status: &TransactionStatus) -> Result<()> {
 }
 
 /// Generate a simple UUID v4 without pulling in the uuid crate.
+/// A new action's `reference`: twelve random bytes in base64, as the
+/// reference's storage writes it (`randomBytesBase64(12)`,
+/// `createAction.ts:802` at ts-stack 57c5f13) and as the reference's wallet
+/// requires it back (`validateAbortActionArgs`, a base64 text). A reference
+/// written before 0.8.0 is a UUID text and is still read as any text.
+pub(crate) fn generate_reference() -> String {
+    use base64::Engine;
+    let mut bytes = [0u8; 12];
+    getrandom::getrandom(&mut bytes)
+        .expect("getrandom failed — cannot generate secure random bytes");
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[cfg(test)]
 pub(crate) fn generate_uuid() -> String {
     use getrandom::getrandom;
     let mut bytes = [0u8; 16];
@@ -2429,8 +2447,59 @@ mod tests {
     // =========================================================================
 
     /// A 64-byte subject carried by a BUMP of its own, its parent along (the
-    /// parent proven by a one-leaf BUMP): the BEEF finds the subject's BUMP,
-    /// and the inline form's word is still "no proof".
+    /// parent proven by a one-leaf BUMP): the inline form's word is "no
+    /// proof", whether or not a BUMP is found for the subject.
+    /// An inline BEEF entry under a format byte other than 0, 1 or 2 is
+    /// refused (docs/DIVERGENCES.md row 21); the same entry under 0 is read.
+    #[test]
+    fn an_inline_format_byte_other_than_0_1_2_is_refused() {
+        let raw: Vec<u8> = [
+            &1u32.to_le_bytes()[..],
+            &[1],
+            &[7u8; 32],
+            &0u32.to_le_bytes(),
+            &[0],
+            &u32::MAX.to_le_bytes(),
+            &[1],
+            &1000u64.to_le_bytes(),
+            &[1, 0x51],
+            &0u32.to_le_bytes(),
+        ]
+        .concat();
+        let id: Vec<u8> = bsv_sdk::sha256d(&raw).to_vec();
+        let atomic = |format: u8| -> Vec<u8> {
+            [
+                &0x0101_0101u32.to_le_bytes()[..],
+                &id,
+                &0xefbe_0002u32.to_le_bytes(),
+                &[0, 1, format],
+                &raw,
+            ]
+            .concat()
+        };
+        assert!(parse_inline_beef(&atomic(0)).is_ok());
+        for format in [3u8, 4, 0x7f, 0xff] {
+            let e = parse_inline_beef(&atomic(format)).expect_err("refused");
+            assert!(
+                e.to_string().contains("Failed to parse AtomicBEEF"),
+                "{format}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_is_twelve_random_bytes_in_base64() {
+        use base64::Engine;
+        let a = generate_reference();
+        let b = generate_reference();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 16);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&a)
+            .expect("base64");
+        assert_eq!(bytes.len(), 12);
+    }
+
     #[test]
     fn a_64_byte_subject_found_in_a_bump_has_no_proof_inline() {
         use bsv_sdk::primitives::sha256d;
@@ -2468,21 +2537,23 @@ mod tests {
         beef.extend_from_slice(&subject);
 
         let beef = parse_inline_beef(&beef).expect("parsed");
-        let txid = beef.atomic_txid.clone().expect("atomic");
+        let txid = beef.atomic_txid.expect("atomic");
         let raw_tx = beef
-            .find_txid(&txid)
+            .find_txid(txid)
             .and_then(|e| e.tx())
             .unwrap()
             .to_binary();
         assert_eq!(raw_tx, subject);
+        // The library answers a 64-byte entry's proof words through the
+        // rule itself (from bsv-rs 0.8.16): no BUMP is found for it.
         assert!(
-            beef.find_bump(&txid).is_some(),
-            "the subject's BUMP is found"
+            beef.find_bump(txid).is_none(),
+            "a 64-byte entry is answered as an unproven one"
         );
-        assert!(!crate::beef_at_rest::bump_proves_subject(
-            &raw_tx,
-            beef.find_bump(&txid).is_some()
-        ));
+        // And this door's word does not rest on that answer.
+        for found in [false, true] {
+            assert!(!crate::beef_at_rest::bump_proves_subject(&raw_tx, found));
+        }
     }
 
     // =========================================================================
@@ -4470,23 +4541,17 @@ mod tests {
             }
             Beef::from_binary(&b).unwrap()
         };
+        let subject = Txid::from_hex(&subject).unwrap();
+        let parent = Txid::from_hex(&parent).unwrap();
         let lone = beef(&[(0, &subject_hex)]);
-        assert!(unproven_subject_lacks_a_parent(
-            &lone,
-            &subject,
-            std::slice::from_ref(&parent)
-        ));
+        assert!(unproven_subject_lacks_a_parent(&lone, subject, &[parent]));
         let whole = beef(&[(0, &parent_hex), (0, &subject_hex)]);
-        assert!(!unproven_subject_lacks_a_parent(
-            &whole,
-            &subject,
-            std::slice::from_ref(&parent)
-        ));
+        assert!(!unproven_subject_lacks_a_parent(&whole, subject, &[parent]));
         // A coinbase input names no parent.
         assert!(!unproven_subject_lacks_a_parent(
             &lone,
-            &subject,
-            &["00".repeat(32)]
+            subject,
+            &[Txid::from_hex(&"00".repeat(32)).unwrap()]
         ));
         assert_eq!(
             VALID_ATOMIC_BEEF_TEXT,

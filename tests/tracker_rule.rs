@@ -7,12 +7,11 @@ fn subject(unlock: &str) -> Transaction {
     Transaction::with_params(
         1,
         vec![TransactionInput {
-            source_transaction: None,
-            source_txid: Some("ab".repeat(32)),
+            source_txid: Some(bsv_sdk::Txid::from_hex(&"ab".repeat(32)).unwrap()),
             source_output_index: 0,
             unlocking_script: Some(UnlockingScript::from_hex(unlock).unwrap()),
-            unlocking_script_template: None,
             sequence: u32::MAX,
+            ..Default::default()
         }],
         vec![output("51")],
         0,

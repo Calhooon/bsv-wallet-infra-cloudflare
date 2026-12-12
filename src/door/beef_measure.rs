@@ -1,8 +1,8 @@
 //! A BEEF is measured before it is parsed.
 //!
 //! bsv-rs's `Beef::from_binary` holds every element it reads as owned Rust
-//! values (each txid as a hex `String`, each script as its own `Vec`, an index
-//! entry and a sort entry per transaction), so the heap a parse reaches
+//! values (each txid, each script as its own `Vec`, an index entry and a sort
+//! entry per transaction), so the heap a parse reaches
 //! follows the number of elements as much as the number of bytes. Before a
 //! caller's bytes are parsed, [`measure`] walks them once in the BEEF layout
 //! (the version and the AtomicBEEF prefix, each BUMP with its levels and
@@ -13,11 +13,13 @@
 //! followed by `Beef::sort_txs` reaches, and [`admit_beef`] refuses a BEEF
 //! whose estimate is over [`PARSE_BUDGET`].
 //!
-//! The constants are measured, not derived: bsv-rs 0.8.15's parse and sort
-//! under a counting allocator that charges every block its size plus 16 bytes
-//! (`tests/beef_measure.rs`, which holds the estimate over the measured peak on
-//! every shape it builds). A native build's types are at least as large as a
-//! wasm32 build's, so the native measure bounds the Worker's.
+//! The BUMP constants and the byte terms are derived from what bsv-rs
+//! 0.9.8's reader keeps (the notes beside them); the others are measured.
+//! Every one is held by bsv-rs 0.9.8's parse and sort under a counting
+//! allocator that charges every block its size plus 16 bytes (`tests/beef_measure.rs`, which holds the estimate
+//! over the measured peak on every shape it builds). A native build's types
+//! are at least as large as a wasm32 build's, so the native measure bounds the
+//! Worker's.
 
 use crate::error::Error;
 
@@ -29,6 +31,13 @@ pub const BEEF_TOO_LARGE: &str = "the BEEF is too large to process";
 
 /// What a caller is told when its transaction is refused by measure.
 pub const TX_TOO_LARGE: &str = "the transaction is too large to process";
+
+/// What a caller is told when the measure cannot read its BEEF to the end:
+/// the inline door's refusal of a BEEF it cannot parse.
+pub const BEEF_UNREADABLE: &str = "Failed to parse AtomicBEEF: the BEEF cannot be read to its end";
+
+/// What a caller is told when the measure cannot read its transaction to the end.
+pub const TX_UNREADABLE: &str = "Failed to parse the transaction: it cannot be read to its end";
 
 const ATOMIC_BEEF: u32 = 0x0101_0101;
 const BEEF_V1: u32 = 0xEFBE_0001;
@@ -109,32 +118,71 @@ pub struct Measure {
     pub readable: bool,
 }
 
-// The cost per element, in heap bytes (see the module's note on how they are found).
+// The cost per element, in heap bytes (see the module's note on how they are
+// found). Each allocation of bsv-rs's reader, the term that pays for it and
+// the test family that measures it at its worst: `docs/beef-measure-audit.md`.
 const PER_PARSE: u64 = 4 * 1024;
+// Every byte: a BUMP's structures (below), a txid-only entry's txid.
 const PER_BYTE: u64 = 2;
+// Every transaction's bytes, over every transaction, on top of `PER_BYTE`:
+// the reader keeps each raw transaction's bytes until the parse returns in
+// its entry (the decoder's body, grown by doubling and kept unshrunk: up to
+// twice its bytes), in its transaction's serialization cache (once) and in
+// its scripts (each script's own bytes, at most once): four times at worst,
+// and one more so that the estimate stays over the measured parse by a
+// margin where the bytes are all there is (five with `PER_BYTE`).
+const PER_TX_BYTE: u64 = 3;
 const PER_ENTRY: u64 = 2_700;
 const PER_TXID_ONLY: u64 = 300;
 const PER_INPUT: u64 = 950;
 const PER_OUTPUT: u64 = 175;
-const PER_BUMP: u64 = 64;
+// The BUMP constants pay for what bsv-rs 0.9.8's reader (`Beef::collect`)
+// holds for every BUMP read so far (sizes native; a block charged 16 bytes
+// over its size; a hash table's bucket its entry and one control byte, at
+// most 16/7 of a bucket an entry when it has just grown and 24/7 while it
+// grows, the old and the new buckets live at once; a `Vec` at most twice
+// its length, three times while it grows). The reader keeps no copy of a
+// BUMP's bytes, so their `PER_BYTE` charge (each leaf's offset and flag, a
+// hash's 32 bytes, each level's leaf count, the height and tree height)
+// pays for the BUMP's structures too.
+//
+// A BUMP: its `MerklePath` (32 bytes) in the BEEF's BUMPs, its (height,
+// root) (40) in the structure check's list of roots, its height's root (40)
+// in the check's table of leading roots, one of them growing (285 at
+// worst), and its path's block (16): 301, less what one level and the four
+// bytes every BUMP has pay over their own (196): 105, rounded up.
+const PER_BUMP: u64 = 110;
+// A level: its slot in the path (24) and its leaves' block (16), and the
+// transient of the root's walk over one level of the BUMP being read (a
+// table of the level's leaves, of the path nodes and of their parents);
+// measured with the other measured constants.
 const PER_BUMP_LEVEL: u64 = 230;
-// The four BUMP leaf constants (the two below, `BUMP_PER_LEAF` and
-// `BUMP_PER_HASH`) are measured against bsv-rs 0.8.15's reader: the least that
-// hold the estimate a fifth over every measured parse, rounded up. They are
-// measured again at each bsv-rs pin: `tests/beef_measure.rs`,
-// `the_estimate_bounds_the_parse`, prints each shape's estimate over its
-// measured parse.
-const PER_BUMP_LEAF: u64 = 85;
-const PER_BUMP_HASH: u64 = 40;
-// The transient of one transaction's own parse (bsv-rs reads a raw entry twice).
+// A leaf: its `MerklePathLeaf` (48) in its level; 70 since 0.8.0.
+const PER_BUMP_LEAF: u64 = 70;
+// A hash: at level 0, one entry (a txid and a BUMP's position, 40) in the
+// check's table of the txids the BUMPs prove, kept for the whole parse over
+// every BUMP: 141 while the table grows, of which its 32 bytes' `PER_BYTE`
+// charge pays 64: 77, rounded up. Hashes above level 0 are charged alike.
+const PER_BUMP_HASH: u64 = 80;
+// The transient of one transaction's own parse, freed before the next
+// transaction is read, so paid for the largest alone: the decoder's body at
+// its last growth, the old block (at most the bytes read) live beside the
+// new one `PER_TX_BYTE` pays for, and the inputs and outputs as they grow.
+// The copies the parse keeps are every transaction's, paid by `PER_BYTE`
+// and `PER_TX_BYTE` over every one, not here.
 const TX_PER_PARSE: u64 = 256;
-const TX_PER_BYTE: u64 = 7;
+const TX_PER_BYTE: u64 = 1;
 const TX_PER_INPUT: u64 = 32;
 const TX_PER_OUTPUT: u64 = 110;
-// The transient of one BUMP's own parse (its leaves sorted and indexed, its
-// root computed from every txid it carries).
-const BUMP_PER_LEAF: u64 = 510;
-const BUMP_PER_HASH: u64 = 355;
+// The transient of the largest BUMP's own parse, freed before the next
+// BUMP is read: per leaf, the decoder's `Leaf` (56) in a `Vec` grown by
+// pushes, the set of offsets seen (16 an entry), and the root's walk's table
+// of level 0 by offset (48 an entry): 263 at once at worst, which this and
+// `PER_BUMP_LEAF` pay; per hash, the walk's path nodes (56) twice, its
+// table of them (48 an entry) and of their parents (40 an entry): 318.
+// Measured, and held by that derivation.
+const BUMP_PER_LEAF: u64 = 210;
+const BUMP_PER_HASH: u64 = 320;
 
 fn tx_cost(tx: &TxCounts) -> u64 {
     TX_PER_PARSE
@@ -149,6 +197,7 @@ pub fn estimate(c: &BeefCounts) -> u64 {
     let terms = [
         PER_PARSE,
         PER_BYTE.saturating_mul(c.bytes),
+        PER_TX_BYTE.saturating_mul(c.tx_bytes),
         PER_ENTRY.saturating_mul(c.entries),
         PER_TXID_ONLY.saturating_mul(c.txid_only),
         PER_INPUT.saturating_mul(c.inputs),
@@ -193,7 +242,9 @@ impl Cursor<'_> {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// A varint as bsv-rs reads one: canonical, and within a `usize`.
+    /// A varint as bsv-rs's decoder reads one: canonical, at its full 64
+    /// bits on every target. A value is narrowed only where it is a length
+    /// into the bytes ([`Cursor::take`]).
     fn varint(&mut self) -> Option<u64> {
         let (value, width) = match self.u8()? {
             n @ 0..=0xFC => (u64::from(n), 1),
@@ -215,7 +266,7 @@ impl Cursor<'_> {
             0x1_0000..=0xFFFF_FFFF => 5,
             _ => 9,
         };
-        if width != canonical || usize::try_from(value).is_err() {
+        if width != canonical {
             return None;
         }
         Some(value)
@@ -354,24 +405,33 @@ fn refused(message: &str) -> Error {
     Error::ValidationError(message.to_string())
 }
 
-/// Admit a caller's BEEF to the parse, or refuse it as too large. A BEEF the
-/// walk cannot read is left to the parser's own refusal unless what was read
-/// of it is already over the budget.
+/// Admit a caller's BEEF to the parse, or refuse it: as too large when what
+/// was read is over the budget, else, when the walk could not read it to the
+/// end, as a BEEF that cannot be parsed. Only bytes the walk read whole, and
+/// so counted whole, reach the parser.
 pub fn admit_beef(bytes: &[u8]) -> Result<BeefCounts, Error> {
     let m = measure(bytes);
     if estimate(&m.counts) > PARSE_BUDGET {
         return Err(refused(BEEF_TOO_LARGE));
     }
+    if !m.readable {
+        return Err(refused(BEEF_UNREADABLE));
+    }
     Ok(m.counts)
 }
 
 /// Admit a caller's raw transaction, merged into `stored` (the counts of the
-/// BEEF it joins, when there is one), or refuse it as too large.
+/// BEEF it joins, when there is one), or refuse it: as too large when the
+/// pair is over the budget, else, when the walk could not read the
+/// transaction to the end, as a transaction that cannot be parsed.
 pub fn admit_tx(raw: &[u8], stored: Option<&BeefCounts>) -> Result<(), Error> {
-    let (tx, _) = measure_tx(raw);
+    let (tx, readable) = measure_tx(raw);
     let merged = stored.copied().unwrap_or_default().with_tx(tx);
     if estimate(&merged) > PARSE_BUDGET {
         return Err(refused(TX_TOO_LARGE));
+    }
+    if !readable {
+        return Err(refused(TX_UNREADABLE));
     }
     Ok(())
 }
@@ -466,24 +526,24 @@ mod tests {
         let beef = Beef::from_binary(&bytes).expect("the BEEF parses");
         let c = m.counts;
         assert_eq!(c.bytes, bytes.len() as u64);
-        assert_eq!(c.entries, beef.txs.len() as u64);
+        assert_eq!(c.entries, beef.txs().len() as u64);
         assert_eq!(
             c.txid_only,
-            beef.txs.iter().filter(|t| t.is_txid_only()).count() as u64
+            beef.txs().iter().filter(|t| t.is_txid_only()).count() as u64
         );
-        let txs: Vec<_> = beef.txs.iter().filter_map(|t| t.tx()).collect();
+        let txs: Vec<_> = beef.txs().iter().filter_map(|t| t.tx()).collect();
         assert_eq!(
             c.inputs,
-            txs.iter().map(|t| t.inputs.len() as u64).sum::<u64>()
+            txs.iter().map(|t| t.inputs().len() as u64).sum::<u64>()
         );
         assert_eq!(
             c.outputs,
-            txs.iter().map(|t| t.outputs.len() as u64).sum::<u64>()
+            txs.iter().map(|t| t.outputs().len() as u64).sum::<u64>()
         );
-        assert_eq!(c.bumps, beef.bumps.len() as u64);
+        assert_eq!(c.bumps, beef.bumps().len() as u64);
         // Four leaves at level 0 (offsets 0 to 3, two levels) and the sibling at level 1.
         let leaves: u64 = beef
-            .bumps
+            .bumps()
             .iter()
             .map(|b| b.path.iter().map(|l| l.len() as u64).sum::<u64>())
             .sum();
@@ -492,15 +552,24 @@ mod tests {
         assert_eq!(c.max_bump_leaves, 5);
         // The leaves that carry a hash: the txid alone.
         let hashes: u64 = beef
-            .bumps
+            .bumps()
             .iter()
-            .map(|b| b.path.iter().flatten().filter(|l| l.hash.is_some()).count() as u64)
+            .map(|b| {
+                b.path
+                    .iter()
+                    .flatten()
+                    .filter(|l| l.hash().is_some())
+                    .count() as u64
+            })
             .sum();
         assert_eq!(c.bump_hashes, hashes);
         assert_eq!((c.bump_hashes, c.max_bump_hashes), (1, 1));
         assert_eq!(
             c.bump_levels,
-            beef.bumps.iter().map(|b| b.path.len() as u64).sum::<u64>()
+            beef.bumps()
+                .iter()
+                .map(|b| b.path.len() as u64)
+                .sum::<u64>()
         );
         assert_eq!(c.bump_levels, 2);
         assert_eq!(
@@ -546,14 +615,18 @@ mod tests {
         );
     }
 
+    /// The walk counts an entry under a format byte BRC-62 does not name as
+    /// a raw transaction (the most an entry can cost), and the parser, which
+    /// read it so under bsv-rs 0.8, refuses it from 0.9.
     #[test]
-    fn a_format_byte_the_parser_does_not_name_is_a_raw_transaction() {
+    fn a_format_byte_the_parser_does_not_name_is_counted_as_a_raw_transaction() {
         let mut bytes = BEEF_V2.to_le_bytes().to_vec();
         bytes.extend_from_slice(&[0, 1, 7]);
         bytes.extend(tx(1, 1, 0, 0));
         let m = measure(&bytes);
-        assert!(m.readable && Beef::from_binary(&bytes).is_ok());
+        assert!(m.readable);
         assert_eq!((m.counts.entries, m.counts.inputs), (1, 1));
+        assert!(Beef::from_binary(&bytes).is_err());
     }
 
     #[test]
@@ -621,9 +694,20 @@ mod tests {
             Err(Error::ValidationError(m)) => assert_eq!(m, BEEF_TOO_LARGE),
             other => panic!("{other:?}"),
         }
-        // A measure that cannot read stays with the parser, unless what it read is over.
-        assert!(admit_beef(&[0xEF, 0xBE]).is_ok());
-        assert!(admit_beef(&many[..many.len() - 1]).is_err());
+        // A measure that cannot read to the end refuses: as unparsable, or
+        // as too large where what it read is over.
+        match admit_beef(&[0xEF, 0xBE]) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, BEEF_UNREADABLE),
+            other => panic!("{other:?}"),
+        }
+        match admit_beef(&many[..many.len() - 1]) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, BEEF_TOO_LARGE),
+            other => panic!("{other:?}"),
+        }
+        match admit_tx(&tx(1, 2, 25, 0)[..40], None) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, TX_UNREADABLE),
+            other => panic!("{other:?}"),
+        }
         // processAction's pair: a transaction of 200,000 outputs.
         let wide = tx(1, 200_000, 0, 0);
         match admit_tx(&wide, None) {

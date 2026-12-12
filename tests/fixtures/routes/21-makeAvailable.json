@@ -19,9 +19,9 @@
       "id": 3,
       "jsonrpc": "2.0",
       "result": {
-        "chain": "mainnet",
+        "chain": "main",
         "createdAt": "<time>",
-        "dbtype": "D1",
+        "dbtype": "SQLite",
         "maxOutputScript": 10000,
         "settingsId": 1,
         "storageIdentityKey": "03c4b940dc64343eedf6495c82ea4afef26e0bdcbd00e509457d3dc2de07040ebd",

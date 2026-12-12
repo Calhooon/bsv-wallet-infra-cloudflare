@@ -28,7 +28,9 @@
     "body": {
       "error": {
         "code": -32602,
-        "message": "Failed to parse AtomicBEEF: reader underflow: need 4 bytes, only 1 available"
+        "isError": true,
+        "message": "Failed to parse AtomicBEEF: the BEEF cannot be read to its end",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 18,
       "jsonrpc": "2.0"

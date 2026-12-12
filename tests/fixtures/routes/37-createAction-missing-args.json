@@ -23,7 +23,9 @@
     "body": {
       "error": {
         "code": -32602,
-        "message": "missing field `description`"
+        "isError": true,
+        "message": "missing field `description`",
+        "name": "WERR_INVALID_PARAMETER"
       },
       "id": 19,
       "jsonrpc": "2.0"
