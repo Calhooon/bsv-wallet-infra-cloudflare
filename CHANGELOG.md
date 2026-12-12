@@ -22,7 +22,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
   text, "rawTx output locking script for vout N not equal to expected
   output script.", before anything is written; and the same when the
   signed transaction lacks an output the action stored. Change, whose
-  script the caller derives, is not compared.
+  script the caller derives, is not compared. A stored script the server
+  cannot read back is answered `WERR_INTERNAL`, nothing written; the
+  action can be processed again or aborted.
 
 ## 0.8.1, 2026-12-12: answers written from their types
 

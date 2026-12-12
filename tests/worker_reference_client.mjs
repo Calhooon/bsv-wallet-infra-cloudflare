@@ -221,8 +221,10 @@ const notEqual = vout => `rawTx output locking script for vout ${vout} not equal
 const shown = v => JSON.stringify(v, (k, x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x) ? 'TXID' : x)
 // outputs: [{ script, description }]; tamper: the description of the output whose signed
 // script differs from the stored one by one byte; forget: the description of an output whose
-// stored script is set NULL before the call (a row with no script recorded).
-const scriptCase = async ({ outputs, tamper, forget }) => {
+// stored script is set NULL before the call (a row with no script recorded); drop: the
+// description of an output whose bucket object is removed before the call (its row still
+// records the length the bucket holds).
+const scriptCase = async ({ outputs, tamper, forget, drop }) => {
   const vargs = Validation.validateCreateActionArgs({ description: 'the script check', outputs: outputs.map(o => ({ lockingScript: o.script.toString('hex'), satoshis: 1000, outputDescription: o.description })) })
   const dcr = await client.createAction(state.auth, vargs)
   assert.ok(dcr.outputs.some(o => o.providedBy === 'storage' && o.purpose === 'change'), 'the action has the storage\'s change')
@@ -241,6 +243,7 @@ const scriptCase = async ({ outputs, tamper, forget }) => {
       assert.equal(row.no_script, 0); assert.equal(blob, null)
     }
     if (o.description === forget) await db.prepare('UPDATE outputs SET locking_script = NULL WHERE output_id = ?').bind(row.output_id).run()
+    if (o.description === drop) { await blobs.delete(`outputs/${row.output_id}/locking_script`); assert.equal(await blobs.get(`outputs/${row.output_id}/locking_script`), null) }
   }
   const tx = sign(dcr)
   if (tamper) {
@@ -278,6 +281,22 @@ const refused = async (r, vout) => {
   assert.equal(a.aborted, true)
   return `refused ${r.error.name} "${r.error.message}"; after the call: the action ${r.after.transaction.status}, txid ${r.after.transaction.txid}, ${held} input(s) still held, no request written (${r.after.requests} before and after), every row as before; aborted`
 }
+// The server's internal error, the answer a failed bucket read gives: nothing written, the
+// action left to be called again or aborted; aborted here, and its inputs free after.
+const internal = async r => {
+  assert.ok(r.error, `taken: answer ${shown(r.answer)}, the action ${r.after.transaction.status}`)
+  assert.deepEqual(r.error, { name: 'WERR_INTERNAL', message: 'An internal error has occurred.' })
+  assert.deepEqual(r.after, r.before, 'nothing written')
+  assert.equal(r.after.transaction.status, 'unsigned')
+  const t = r.after.transaction.transaction_id
+  const held = r.after.outputs.filter(o => o.spent_by === t).map(o => o.output_id)
+  assert.ok(held.length >= 1, 'its inputs still held')
+  const a = await client.abortAction(state.auth, Validation.validateAbortActionArgs({ reference: r.dcr.reference }))
+  assert.equal(a.aborted, true)
+  const freed = (await db.prepare(`SELECT output_id, spendable, spent_by FROM outputs WHERE output_id IN (${held.join(',')}) ORDER BY output_id`).all()).results.map(o => ({ ...o }))
+  assert.deepEqual(freed, held.map(output_id => ({ output_id, spendable: 1, spent_by: null })), 'its inputs free after the abort')
+  return `answered ${r.error.name} "${r.error.message}"; after the call: the action ${r.after.transaction.status}, txid ${r.after.transaction.txid}, ${held.length} input(s) still held, no request written (${r.after.requests} before and after), every row as before; aborted, inputs ${held.join(',')} free (spendable 1, spent_by null); rows before ${shown(r.before)}; after ${shown(r.after)}`
+}
 const big = n => ({ script: dataScript(n), description: `a ${n}-byte data output` })
 const small = () => ({ script: Buffer.from(p2pkhHex(), 'hex'), description: 'a 25-byte P2PKH' })
 
@@ -295,6 +314,8 @@ for (const n of [5000, 100000]) {
   await check(`processAction, a ${n}-byte script (in the bucket) and a 25-byte one, signed as created, with the storage's change: taken`, async () => taken(await scriptCase({ outputs: [big(n), small()] })))
 }
 await check('processAction, a 25-byte script alone, signed as created, with the storage\'s change: taken', async () => taken(await scriptCase({ outputs: [small()] })))
+await check('processAction, a 5000-byte script whose bucket object is not there, signed as created: the internal error, nothing written; then aborted, its inputs free', async () => internal(await scriptCase({ outputs: [big(5000), small()], drop: big(5000).description })))
+await check('processAction, a 5000-byte script whose bucket object is not there, one byte of it changed in the signed transaction: the internal error, nothing written; then aborted, its inputs free', async () => internal(await scriptCase({ outputs: [big(5000), small()], drop: big(5000).description, tamper: big(5000).description })))
 await check('processAction, an output whose row holds no script (set NULL before the call), signed as created: taken', async () => taken(await scriptCase({ outputs: [big(5000), small()], forget: 'a 25-byte P2PKH' })))
 
 await check('listActions: both actions after the spend', async () => {

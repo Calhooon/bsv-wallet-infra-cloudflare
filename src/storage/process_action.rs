@@ -200,6 +200,38 @@ pub fn check_signed_output(
     }
 }
 
+/// Where `createAction` kept an output's script, read from its row: in the
+/// row; in the bucket (the row's column NULL and the length it records over
+/// the bucket's threshold, `crate::r2::BlobStore::put`); or nowhere (change,
+/// whose row records length 0, or a row recording no length).
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoredScriptAt {
+    Row,
+    Bucket,
+    Nowhere,
+}
+
+pub fn stored_script_at(script_absent: Option<f64>, script_length: Option<f64>) -> StoredScriptAt {
+    if script_absent.unwrap_or(1.0) == 0.0 {
+        StoredScriptAt::Row
+    } else if script_length.unwrap_or(0.0) as usize > crate::r2::THRESHOLD {
+        StoredScriptAt::Bucket
+    } else {
+        StoredScriptAt::Nowhere
+    }
+}
+
+/// A script the row says the bucket holds is compared only once read: no
+/// object there is the server's internal error, as a failed read is, before
+/// anything is written, never an output with nothing to compare.
+pub fn script_from_bucket(output_id: i64, read: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    read.ok_or_else(|| {
+        Error::InternalError(format!(
+            "R2 object outputs/{output_id}/locking_script not found"
+        ))
+    })
+}
+
 /// Compute txid from raw transaction bytes: SHA256d, reversed.
 fn compute_txid(raw_tx: &[u8]) -> String {
     use bsv_sdk::sha256d;
@@ -375,17 +407,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         for row in &output_rows {
             let output_id = row.output_id.map(|v| v as i64).unwrap_or(0);
             let vout = row.vout.map(|v| v as usize).unwrap_or(0);
-            let stored = if row.script_absent.unwrap_or(1.0) == 0.0 {
-                Some(
+            let stored = match stored_script_at(row.script_absent, row.script_length) {
+                StoredScriptAt::Row => Some(
                     hex::decode(row.locking_script.as_deref().unwrap_or_default())
                         .map_err(|e| Error::DatabaseError(e.to_string()))?,
-                )
-            } else if row.script_length.unwrap_or(0.0) as usize > crate::r2::THRESHOLD {
-                blobs
-                    .get("outputs", output_id, "locking_script", None)
-                    .await?
-            } else {
-                None
+                ),
+                StoredScriptAt::Bucket => Some(script_from_bucket(
+                    output_id,
+                    blobs
+                        .get("outputs", output_id, "locking_script", None)
+                        .await?,
+                )?),
+                StoredScriptAt::Nowhere => None,
             };
             check_signed_output(raw_tx, &output_scripts, vout, stored.as_deref())?;
         }
@@ -1125,6 +1158,42 @@ mod tests {
                 other => panic!("expected a refusal, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_script_the_row_says_the_bucket_holds_is_never_passed_unread() {
+        // A 5,000-byte script: its row's column NULL, its length recorded.
+        assert_eq!(
+            stored_script_at(Some(1.0), Some(5000.0)),
+            StoredScriptAt::Bucket
+        );
+        match script_from_bucket(7, None) {
+            Err(Error::InternalError(_)) => {}
+            other => panic!("expected the internal error, got {other:?}"),
+        }
+        assert_eq!(script_from_bucket(7, Some(vec![0x6a])).unwrap(), vec![0x6a]);
+        // At the threshold the script is kept in the row, never the bucket.
+        assert_eq!(
+            stored_script_at(Some(1.0), Some(crate::r2::THRESHOLD as f64)),
+            StoredScriptAt::Nowhere
+        );
+    }
+
+    #[test]
+    fn a_row_with_no_script_and_no_recorded_length_is_not_compared() {
+        // Change (length 0) and a row recording no length: nothing to read.
+        assert_eq!(
+            stored_script_at(Some(1.0), Some(0.0)),
+            StoredScriptAt::Nowhere
+        );
+        assert_eq!(stored_script_at(Some(1.0), None), StoredScriptAt::Nowhere);
+        assert_eq!(stored_script_at(None, None), StoredScriptAt::Nowhere);
+        // A script in the row is read from the row, whatever its length.
+        assert_eq!(stored_script_at(Some(0.0), Some(0.0)), StoredScriptAt::Row);
+        assert_eq!(stored_script_at(Some(0.0), Some(25.0)), StoredScriptAt::Row);
+        let raw_tx = build_raw_tx(&[(1000, &[0x51])]);
+        let scripts = parse_output_scripts(&raw_tx).unwrap();
+        check_signed_output(&raw_tx, &scripts, 0, None).unwrap();
     }
 
     #[test]
