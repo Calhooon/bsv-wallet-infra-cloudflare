@@ -31,11 +31,11 @@
 //! 7. processAction's reading of a signed transaction's outputs reserves no
 //!    more than its bytes back, and reads every stored transaction.
 //!
-//! The tests share the allocator's counters, so each holds one lock.
+//! Each thread keeps its own counters, so a measurement counts its own
+//! thread's blocks alone, never the harness's or another test's.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::cell::Cell;
 
 use bsv_sdk::transaction::{Beef, Transaction};
 use rust_wallet_infra::beef_at_rest::{parse_internalize_params, InternalizeParams};
@@ -60,9 +60,21 @@ use serde_json::json;
 mod shapes;
 use shapes::*;
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+thread_local! {
+    // This thread's live heap and its peak (signed: a thread may free a block
+    // another allocated).
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Charge `delta` bytes to this thread's live heap and raise its peak.
+fn charge(delta: isize) {
+    let _ = LIVE.try_with(|live| {
+        let now = live.get() + delta;
+        live.set(now);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+    });
+}
 
 /// What each block is charged over its size.
 const BLOCK_OVERHEAD: usize = 16;
@@ -76,32 +88,27 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded as is.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            let size = layout.size() + BLOCK_OVERHEAD;
-            let live = LIVE.fetch_add(size, Ordering::SeqCst) + size;
-            PEAK.fetch_max(live, Ordering::SeqCst);
+            charge((layout.size() + BLOCK_OVERHEAD) as isize);
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         // SAFETY: forwarded as is.
         unsafe { System.dealloc(p, layout) };
-        LIVE.fetch_sub(layout.size() + BLOCK_OVERHEAD, Ordering::SeqCst);
+        charge(-((layout.size() + BLOCK_OVERHEAD) as isize));
     }
 }
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The peak growth of the live heap while `f` runs, over the level at its entry.
+/// The peak growth of this thread's live heap while `f` runs, over the level
+/// at its entry.
 fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let base = LIVE.load(Ordering::SeqCst);
-    PEAK.store(base, Ordering::SeqCst);
+    let base = LIVE.with(Cell::get);
+    PEAK.with(|peak| peak.set(base));
     let out = f();
-    (out, PEAK.load(Ordering::SeqCst).saturating_sub(base))
-}
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+    (out, (PEAK.with(Cell::get) - base) as usize)
 }
 
 fn mib(n: impl Into<u64>) -> f64 {
@@ -160,7 +167,6 @@ fn bounded(name: &str, bytes: &[u8]) -> f64 {
 /// The estimate is at or over the parse's heap on every family and size.
 #[test]
 fn the_estimate_bounds_the_parse() {
-    let _one = lock();
     let mut worst = f64::MAX;
     let mut target = 10_000f64;
     while target < 1_600_000.0 {
@@ -378,7 +384,6 @@ fn atomic_of(beef: &[u8]) -> Vec<u8> {
 /// admits is parsed, all under the ceiling.
 #[test]
 fn the_inline_door_holds_its_request_under_the_ceiling() {
-    let _one = lock();
     let at_bound = (MAX_JSON_BODY_BYTES as usize - 1024) / 2;
     let mut worst_admitted = 0usize;
     for k in 0..FAMILIES {
@@ -444,7 +449,6 @@ fn the_inline_door_holds_its_request_under_the_ceiling() {
 /// steps, `tx` as hex and as an array of bytes, under the ceiling.
 #[test]
 fn the_largest_payment_the_doors_admit_stays_under_the_ceiling() {
-    let _one = lock();
     let figure = DEFAULT_MAX_PAYMENT_BYTES as usize;
     let (mut worst, mut worst_name) = (0usize, "");
     for k in 0..FAMILIES {
@@ -492,7 +496,6 @@ fn the_largest_payment_the_doors_admit_stays_under_the_ceiling() {
 /// refused before its parse; the largest admitted is parsed under the ceiling.
 #[test]
 fn the_process_door_holds_its_request_under_the_ceiling() {
-    let _one = lock();
     // The array form: a million items at most (`door::bounds::MAX_ARRAY_ITEMS`).
     let at_bound = 1_000_000 - 512;
     // The BEEF createAction stores for 1,000 inputs, each of its own parent
@@ -605,7 +608,6 @@ fn the_process_door_holds_its_request_under_the_ceiling() {
 /// JSON-RPC shape and code as a BEEF the parser refuses, its own message.
 #[test]
 fn the_refusal_is_the_storages_refusal_of_a_beef() {
-    let _one = lock();
     let over = atomic_of(&family(0, 400_000).1);
     let refused = rpc_error(json!(7), &parse_inline_beef(&over).unwrap_err());
     let malformed = rpc_error(
@@ -670,7 +672,6 @@ fn stored_requests_pass_the_measure() {
         println!("BEEF_MEASURE_ROWS is not set: skipped");
         return;
     };
-    let _one = lock();
     let text = std::fs::read_to_string(file).expect("the rows file reads");
     let (mut rows, mut with_beef, mut worst, mut worst_txid, mut least) =
         (0, 0, 0u64, String::new(), f64::MAX);
@@ -751,7 +752,6 @@ fn wide_beef(at: u64, more: u64, height: u64) -> Vec<u8> {
 /// reads before the library refuses it, is read to the end too.
 #[test]
 fn the_measure_reads_varints_at_the_decoders_width() {
-    let _one = lock();
     for (at, more) in [(0, 0), (0, 65_535), (77_777, 20_000)] {
         let bytes = wide_beef(at, more, 900_000);
         let (parsed, _) = parse_peak(&bytes);
@@ -795,7 +795,6 @@ fn mutate(rng: &mut Rng, bytes: &[u8]) -> Vec<u8> {
 /// on generated BEEFs, on BEEFs with 64-bit varints, and on mutations of each.
 #[test]
 fn the_measure_reads_whatever_the_library_reads() {
-    let _one = lock();
     let mut rng = Rng(0x0064_b175);
     let (mut tried, mut read, mut worst) = (0u64, 0u64, f64::MAX);
     for k in 0..400u64 {
@@ -923,7 +922,6 @@ fn answer_peak(result: StorageCreateActionResult) -> (bool, usize, usize) {
 /// and the largest filled response the bound admits, each byte of it a zero.
 #[test]
 fn the_sign_later_answer_stays_under_the_ceiling() {
-    let _one = lock();
     let mut worst = 0usize;
     let mut check = |name: &str, result: StorageCreateActionResult, want_filled: bool| {
         let (filled, len, peak) = answer_peak(result);
@@ -1000,7 +998,6 @@ fn the_sign_later_answer_stays_under_the_ceiling() {
 /// refusal's words and the harness's own blocks.
 #[test]
 fn an_output_count_reserves_no_more_than_the_bytes_hold() {
-    let _one = lock();
     for (count, pad) in [
         (4_000_000u32, 0usize),
         (4_000_000, 65_536),
@@ -1210,7 +1207,6 @@ fn most_admitted(hi: u64, make: impl Fn(u64) -> Vec<u8>) -> u64 {
 /// estimate is within the budget, so is the parse.
 #[test]
 fn the_estimate_bounds_the_parse_just_past_each_table_growth() {
-    let _one = lock();
     let mut totals: Vec<u64> = (12..=17u32).map(|k| (7u64 << (k - 3)) + 1).collect();
     totals.push(449 * 256);
     let mut cases = Vec::new();

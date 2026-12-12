@@ -11,15 +11,28 @@
 //! Native only: a wasm32 build's heap is not measured here.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use bsv_sdk::script::{LockingScript, UnlockingScript};
 use bsv_sdk::transaction::{Beef, MerklePath, MerklePathLeaf, Transaction};
 use bsv_sdk::transaction::{TransactionInput, TransactionOutput};
 use rust_wallet_infra::services::arcade::beef_to_ef_batch;
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // This thread's live heap and its peak, so a measurement counts its own
+    // thread's blocks alone (signed: a thread may free a block another allocated).
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Charge `delta` bytes to this thread's live heap and raise its peak.
+fn charge(delta: isize) {
+    let _ = LIVE.try_with(|live| {
+        let now = live.get() + delta;
+        live.set(now);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+    });
+}
 
 struct Counting;
 
@@ -30,27 +43,27 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded as is.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(live, Ordering::Relaxed);
+            charge(layout.size() as isize);
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         // SAFETY: forwarded as is.
         unsafe { System.dealloc(p, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        charge(-(layout.size() as isize));
     }
 }
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The peak growth of the live heap while `f` runs, over the level at its entry.
+/// The peak growth of this thread's live heap while `f` runs, over the level
+/// at its entry.
 fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
+    let base = LIVE.with(Cell::get);
+    PEAK.with(|peak| peak.set(base));
     let out = f();
-    (out, PEAK.load(Ordering::Relaxed).saturating_sub(base))
+    (out, (PEAK.with(Cell::get) - base) as usize)
 }
 
 /// The bound: at most this many times the BEEF's bytes, plus a floor for a small BEEF.
