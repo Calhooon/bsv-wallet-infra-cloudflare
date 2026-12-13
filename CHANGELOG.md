@@ -4,25 +4,9 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.3, unreleased: bsv-rs 0.9.10
+## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 
-### Changed
-
-- **A payment that spends an output whose script shifts by a count above
-  the signed 64-bit range is accepted**, as the node accepts it: an
-  `OP_LSHIFT` or `OP_RSHIFT` whose non-negative count is encoded wider
-  than 64 signed bits zeroes the element and the script runs on
-  (GHSA-wwvq-gqg2-v2pj). This holds at `internalizeAction`, inline and at
-  rest, and at `processAction`'s local script check; 0.8.2 refused such a
-  spend. A negative count is still refused. Pinned by
-  `tests/shift_count_doors.rs`.
-- **bsv-rs 0.9.10** (from 0.9.8). No other answer changes: the library's
-  other fixes in 0.9.9 and 0.9.10 (GHSA-cghw-ff4j-6h52 among them) reach
-  no path a call to this server takes, and a BEEF's parse now holds each
-  transaction's bytes once; the parse estimate is kept as it was
-  (`docs/beef-measure-audit.md`, brought to 0.9.10).
-
-## 0.8.2, unreleased: relinquish answers for the caller's own row
+0.8.2 was never tagged; its changes are released here.
 
 ### Changed
 
@@ -43,6 +27,24 @@ are named by their program and their date, and the manifest then read 0.1.0.
   script the caller derives, is not compared. A stored script the server
   cannot read back is answered `WERR_INTERNAL`, nothing written; the
   action can be processed again or aborted.
+- **A payment that spends an output whose script shifts by a count above
+  the signed 64-bit range is accepted**, as the node accepts it: an
+  `OP_LSHIFT` or `OP_RSHIFT` whose non-negative count is encoded wider
+  than 64 signed bits zeroes the element and the script runs on
+  (GHSA-wwvq-gqg2-v2pj). This holds at `internalizeAction`, inline and at
+  rest, and at `processAction`'s local script check; 0.8.1 refused such a
+  spend. A negative count is still refused. Pinned by
+  `tests/shift_count_doors.rs`, and through the doors on the Worker's
+  wasm32 build by `tests/worker_tracker_rule.mjs`.
+- **bsv-rs 0.9.10** (from 0.9.8). No other answer changes: the library's
+  other fixes in 0.9.9 and 0.9.10 (GHSA-cghw-ff4j-6h52 among them) reach
+  no path a call to this server takes, and a BEEF's parse now holds each
+  transaction's bytes once; the parse estimate is kept as it was
+  (`docs/beef-measure-audit.md`, brought to 0.9.10).
+- **The payment figure is kept** (`MAX_PAYMENT_BYTES`, 614,400 bytes where
+  unset): read again at this pin, it stays, because the request's own
+  decoding still holds one JSON value for each byte of a payment. It is
+  raised when a request's byte fields are read without that.
 
 ## 0.8.1, 2026-12-12: answers written from their types
 
@@ -573,7 +575,7 @@ answered 401 signs in again, as it does today.
   line. A Worker's isolate is memory-limited and a door bounds what it reads.
   The reference names no such figure (its storage server holds a request's
   bodies at 8 MiB and its arrays at 1,000,000 items); this host differs on
-  purpose. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+  purpose. The figure is provisional; its reading at the next bsv-rs pin is in 0.8.3.
 - **A provider's answer that carries a proof, a BEEF, a transaction, a
   transaction's status or a broadcast's outcome is read within a bound**: a
   merkle proof from ARC, WhatsOnChain or Bitails, a raw transaction from

@@ -80,8 +80,10 @@ looked up or anything is written. An array is decoded no further than the
 figure and a hex string is held on its length before it is decoded; a
 request's other arguments keep their own limits. The request's bound of
 1,000,000 array items is unchanged: an array between the figure and that
-bound is refused by the figure. The figure is provisional: it is read again
-at this crate's next bsv-rs pin and raised to the door's natural figure then.
+bound is refused by the figure. The figure was read again at the bsv-rs
+0.9.10 pin and kept: the request's own decoding still holds one JSON value
+for each byte of a payment. It is raised when a request's byte fields are
+read without that.
 
 The refusal is the JSON-RPC error of a refused argument, `-32602`, its
 `message` one of two sentences with the door's values, and its `data` the
