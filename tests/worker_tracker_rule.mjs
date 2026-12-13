@@ -15,6 +15,22 @@ const raw = (prev, script, marker, outputs = 1) => Buffer.concat([u32(1), Buffer
 // A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
 const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
 const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
+// The verdict bsv-rs 0.9.10 moves (the bytes of tests/shift_count_doors.rs): a funding output
+// `<ffff> <count> OP_LSHIFT|OP_RSHIFT <0000> OP_EQUAL`, one opcode a transaction. A count above the
+// signed 64-bit range (+2^63, nine bytes, the sign byte clear) shifts every bit out and the script
+// is true; a negative count is refused.
+const COUNT_ABOVE_I64_MAX = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0x80, 0])
+const NEGATIVE_ONE = Buffer.from([0x81])
+const OP_LSHIFT = 0x98, OP_RSHIFT = 0x99, OP_EQUAL = 0x87
+const shiftLock = (count, op) => Buffer.concat([Buffer.from([2, 0xff, 0xff, count.length]), count, Buffer.from([op, 2, 0, 0, OP_EQUAL])])
+// `raw` with one output of 1,000 satoshis locked by `lock` (under 253 bytes).
+const rawLock = (prev, lock, marker) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([1]), Buffer.from('e803000000000000', 'hex'), Buffer.from([lock.length]), lock, u32(marker)])
+const SHIFTS = [
+  ['OP_LSHIFT by +2^63', COUNT_ABOVE_I64_MAX, OP_LSHIFT, true],
+  ['OP_RSHIFT by +2^63', COUNT_ABOVE_I64_MAX, OP_RSHIFT, true],
+  ['OP_LSHIFT by -1', NEGATIVE_ONE, OP_LSHIFT, false],
+  ['OP_RSHIFT by -1', NEGATIVE_ONE, OP_RSHIFT, false],
+]
 let posts = 0
 const boot = async (bindings, outboundService) => {
   const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'),
@@ -51,14 +67,14 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
   await exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", user)
   const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
-  const seed = async (n, invalid = false, status = 'unsigned', beef = null) => {
-    const parent = raw(Buffer.alloc(32, n), invalid ? 0x00 : 0x51, n)
+  const seed = async (n, invalid = false, status = 'unsigned', beef = null, lock = null) => {
+    const parent = lock ? rawLock(Buffer.alloc(32, n), lock, n) : raw(Buffer.alloc(32, n), invalid ? 0x00 : 0x51, n)
     const child = raw(hash(parent), 0x51, n + 100)
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", user, `parent-${n}`, txid(parent), parent)
     const parentId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`parent-${n}`).first()).transaction_id
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, beef && provenBeef(parent, 800000 + n))
     const childId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`child-${n}`).first()).transaction_id
-    await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 0, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", user, parentId, basket, txid(parent), Buffer.from([invalid ? 0x00 : 0x51]), childId)
+    await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 0, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", user, parentId, basket, txid(parent), lock ?? Buffer.from([invalid ? 0x00 : 0x51]), childId)
     await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unprocessed')", txid(child), child)
     return { child, childId, txid: txid(child), reference: `child-${n}` }
   }
@@ -99,6 +115,21 @@ try {
     const r0 = await row(invalid); assert.match(r0.history, /localScriptVerdict/); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.equal(posts, before)
     assert.equal((await db.prepare('SELECT spendable FROM outputs WHERE transaction_id = (SELECT transaction_id FROM transactions WHERE reference = ?)').bind('parent-3').first()).spendable, 1)
   })
+  for (const [i, [label, count, op, accepted]] of SHIFTS.entries()) {
+    await check(`c2 processAction's local script check, a spend of ${label}: ${accepted ? 'not refused, sent; status and inputs kept on the server\'s policy refusal' : 'refused alone, nothing sent, the inputs released'}`, async () => {
+      const s = await seed(10 + i, false, 'unsigned', null, shiftLock(count, op))
+      const before = posts
+      const r = await rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
+      const r0 = await row(s)
+      if (accepted) {
+        assert.ok('result' in r, JSON.stringify(r)); assert.ok(posts > before, 'not sent')
+        assert.doesNotMatch(r0.history, /localScriptVerdict/); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'unsent'); await locked(s)
+      } else {
+        assert.match(r0.history, /localScriptVerdict/); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.equal(posts, before)
+        assert.equal((await db.prepare('SELECT spendable FROM outputs WHERE transaction_id = (SELECT transaction_id FROM transactions WHERE reference = ?)').bind(`parent-${10 + i}`).first()).spendable, 1)
+      }
+    })
+  }
   await check('d findProvenTxReqs returns the request by txid; its history records the policy refusal', async () => {
     const r = await rpc('findProvenTxReqs', [{}, { txids: [server.txid] }]); assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.length, 1); assert.equal(r.result[0].txid, server.txid); assert.match((await row(server)).history, /policy refusal/)
   })
@@ -1318,6 +1349,46 @@ try {
     assert.deepEqual(await spendableOf(t), [[0, 0], [1, 0], [2, 0], [3, 1]])
     assert.deepEqual(await listedAll(t), [`${t}.3`])
   })
+  // The shift-count payments (SHIFTS) through both doors, user B paid: inline, the AtomicBEEF in
+  // the call; at rest, past the D1 line, in the bucket. One funding output a payment, its lock the
+  // shift; the subject spends it with an empty unlock.
+  const shifted = (n, lock, large) => {
+    const funding = rawLock(Buffer.alloc(32, n), lock, n)
+    const carrier = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d]), u16(5000), Buffer.alloc(5000, 0x5a)])
+    const outs = large ? [Buffer.concat([Buffer.from('e803000000000000', 'hex'), Buffer.from([1, 0x51])]), Buffer.concat([Buffer.alloc(8), Buffer.from([0xfd]), u16(carrier.length), carrier])] : [Buffer.concat([Buffer.from('e803000000000000', 'hex'), Buffer.from([1, 0x51])])]
+    const subject = Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outs.length]), ...outs, u32(n + 1)])
+    roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
+    assert.equal(atomic.length > 4096, large)
+    return { atomic, t: txid(subject) }
+  }
+  for (const [i, [label, count, op, accepted]] of SHIFTS.entries()) {
+    await check(`st29 inline, a payment spending ${label}: ${accepted ? 'accepted, B credited, its output spendable' : 'refused by the local script check, nothing sent, no row'}`, async () => {
+      heldArcade = 'accept'
+      const n = 5400 + 10 * i, { atomic, t } = shifted(n, shiftLock(count, op), false)
+      const { r, posts } = await presentB(n, atomic)
+      if (accepted) {
+        creditedB(r, posts, 1)
+        assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 1 })
+      } else {
+        assert.ok(r.error, JSON.stringify(r)); assert.match(JSON.stringify(r.error), /local script check/); assert.equal(posts, 0, 'submissions in B\'s call')
+        assert.deepEqual(await rowOf(t, userB), { tx: null, spendable: null })
+      }
+    })
+    await check(`st30 at rest, a payment spending ${label}: ${accepted ? 'accepted, B credited, its output spendable' : 'refused as a spend that does not run, nothing sent, no row'}`, async () => {
+      heldArcade = 'accept'
+      const n = 5405 + 10 * i, { atomic, t } = shifted(n, shiftLock(count, op), true)
+      heldKnown.add(t)
+      const { r, posts } = await presentAtRestB(n, atomic)
+      if (accepted) {
+        creditedB(r, posts, 0)
+        assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 1 })
+      } else {
+        assert.ok(r.error, JSON.stringify(r)); assert.match(JSON.stringify(r.error), /input 0 of [0-9a-f]{64} does not spend/); assert.equal(posts, 0, 'submissions in B\'s call')
+        assert.deepEqual(await rowOf(t, userB), { tx: null, spendable: null })
+      }
+    })
+  }
 } finally { await held.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

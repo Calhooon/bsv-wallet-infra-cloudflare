@@ -15,6 +15,8 @@ pub mod writers;
 
 #[cfg(test)]
 mod list_binds;
+#[cfg(test)]
+mod relinquish_rows;
 
 use worker::{Bucket, D1Database};
 

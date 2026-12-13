@@ -112,6 +112,33 @@ struct OutputBasketRow {
     basket_name: Option<String>,
 }
 
+/// `relinquishOutput`'s read: the caller's output at the outpoint, while it
+/// is in a basket, with that basket's name.
+pub(crate) fn relinquish_output_lookup(user_id: i64, args: &RelinquishOutputArgs) -> Query {
+    Query::new(
+        "SELECT o.output_id, ob.name as basket_name \
+         FROM outputs o \
+         LEFT JOIN output_baskets ob ON o.basket_id = ob.basket_id \
+         WHERE o.user_id = ? AND o.txid = ? AND o.vout = ? AND o.basket_id IS NOT NULL",
+    )
+    .bind(user_id)
+    .bind(args.output.txid.as_str())
+    .bind(args.output.vout as i64)
+}
+
+/// `relinquishOutput`'s write, of an output still in a basket; its count of
+/// changed rows is the answer, so of two calls at once one answers 1, the
+/// other 0.
+pub(crate) fn relinquish_output_update(now: &str, output_id: i64, user_id: i64) -> Query {
+    Query::new(
+        "UPDATE outputs SET basket_id = NULL, spendable = 0, reserved_until = NULL, updated_at = ? \
+         WHERE output_id = ? AND user_id = ? AND basket_id IS NOT NULL",
+    )
+    .bind(now)
+    .bind(output_id)
+    .bind(user_id)
+}
+
 // =============================================================================
 // Storage method
 // =============================================================================
@@ -129,18 +156,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
 
-        // Look up the output and its basket name in one query
-        let row: Option<OutputBasketRow> = Query::new(
-            "SELECT o.output_id, ob.name as basket_name \
-             FROM outputs o \
-             LEFT JOIN output_baskets ob ON o.basket_id = ob.basket_id \
-             WHERE o.user_id = ? AND o.txid = ? AND o.vout = ? AND o.basket_id IS NOT NULL",
-        )
-        .bind(user_id)
-        .bind(args.output.txid.as_str())
-        .bind(args.output.vout as i64)
-        .fetch_optional(self.db())
-        .await?;
+        let row: Option<OutputBasketRow> = relinquish_output_lookup(user_id, &args)
+            .fetch_optional(self.db())
+            .await?;
 
         let row = match row {
             Some(r) => r,
@@ -164,14 +182,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // reservation: a relinquished output can never return to the free
         // pool, so its reservation is moot (this does NOT weaken the G4 rule —
         // expiry stays the only path back to FREE; this path goes to GONE).
-        let meta = Query::new(
-            "UPDATE outputs SET basket_id = NULL, spendable = 0, reserved_until = NULL, updated_at = ? WHERE output_id = ? AND user_id = ?",
-        )
-        .bind(now.as_str())
-        .bind(output_id)
-        .bind(user_id)
-        .execute(self.db())
-        .await?;
+        let meta = relinquish_output_update(&now, output_id, user_id)
+            .execute(self.db())
+            .await?;
 
         Ok(meta.changes > 0)
     }

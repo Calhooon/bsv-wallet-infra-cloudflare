@@ -127,6 +127,74 @@ pub struct ListCertificatesResult {
 pub struct RelinquishCertificateArgs {
     pub serial_number: Option<String>,
     pub certificate_id: Option<i64>,
+    /// The certificate's type; with `certifier`, the reference's other keys
+    /// beside the serial number. Matched when given.
+    #[serde(rename = "type", default)]
+    pub cert_type: Option<String>,
+    #[serde(default)]
+    pub certifier: Option<String>,
+}
+
+/// `relinquishCertificate`'s read: the certificate the arguments name, not
+/// yet relinquished.
+pub(crate) fn relinquish_certificate_lookup(
+    user_id: i64,
+    args: &RelinquishCertificateArgs,
+) -> Result<Query> {
+    if let Some(ref sn) = args.serial_number {
+        // The caller's own row, by the keys the reference matches on: user,
+        // serial number, type and certifier (the last two when given).
+        Ok(Query::new(
+            "SELECT * FROM certificates WHERE user_id = ? AND serial_number = ? \
+             AND (? IS NULL OR type = ?) AND (? IS NULL OR certifier = ?) AND is_deleted = 0",
+        )
+        .bind(user_id)
+        .bind(sn.as_str())
+        .bind(args.cert_type.as_deref())
+        .bind(args.cert_type.as_deref())
+        .bind(args.certifier.as_deref())
+        .bind(args.certifier.as_deref()))
+    } else if let Some(cid) = args.certificate_id {
+        Ok(
+            Query::new("SELECT * FROM certificates WHERE certificate_id = ? AND is_deleted = 0")
+                .bind(cid),
+        )
+    } else {
+        Err(Error::ValidationError(
+            "relinquishCertificate requires serialNumber or certificateId".to_string(),
+        ))
+    }
+}
+
+/// The certificate to relinquish from what the read found: none when it found
+/// none, a refusal when the row is another user's.
+pub(crate) fn relinquish_certificate_target(
+    found: Option<(i64, i64)>,
+    user_id: i64,
+) -> Result<Option<i64>> {
+    match found {
+        None => Ok(None),
+        Some((_, owner)) if owner != user_id => Err(Error::ValidationError(
+            "Certificate does not belong to this user".to_string(),
+        )),
+        Some((certificate_id, _)) => Ok(Some(certificate_id)),
+    }
+}
+
+/// `relinquishCertificate`'s write, of a row still held; its count of changed
+/// rows is the answer, so of two calls at once one answers 1, the other 0.
+pub(crate) fn relinquish_certificate_update(
+    now: chrono::DateTime<Utc>,
+    certificate_id: i64,
+    user_id: i64,
+) -> Query {
+    Query::new(
+        "UPDATE certificates SET is_deleted = 1, updated_at = ? \
+         WHERE certificate_id = ? AND user_id = ? AND is_deleted = 0",
+    )
+    .bind(now)
+    .bind(certificate_id)
+    .bind(user_id)
 }
 
 /// The fields of `n` certificates, a slice of a page's certificate ids.
@@ -370,44 +438,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         user_id: i64,
         args: RelinquishCertificateArgs,
     ) -> Result<bool> {
-        // Find the certificate first to verify ownership
-        let cert: Option<CertificateRow> = if let Some(ref sn) = args.serial_number {
-            Query::new("SELECT * FROM certificates WHERE serial_number = ? AND is_deleted = 0")
-                .bind(sn.as_str())
-                .fetch_optional(self.db)
-                .await?
-        } else if let Some(cid) = args.certificate_id {
-            Query::new("SELECT * FROM certificates WHERE certificate_id = ? AND is_deleted = 0")
-                .bind(cid)
-                .fetch_optional(self.db)
-                .await?
-        } else {
-            return Err(Error::ValidationError(
-                "relinquishCertificate requires serialNumber or certificateId".to_string(),
-            ));
+        let cert: Option<CertificateRow> = relinquish_certificate_lookup(user_id, &args)?
+            .fetch_optional(self.db)
+            .await?;
+        let found = cert
+            .map(|c| c.into_table())
+            .map(|c| (c.certificate_id, c.user_id));
+        let Some(certificate_id) = relinquish_certificate_target(found, user_id)? else {
+            return Ok(false);
         };
-
-        let cert = match cert {
-            Some(c) => c.into_table(),
-            None => return Ok(false),
-        };
-
-        // Verify ownership
-        if cert.user_id != user_id {
-            return Err(Error::ValidationError(
-                "Certificate does not belong to this user".to_string(),
-            ));
-        }
-
-        let now = Utc::now();
-        let meta = Query::new(
-            "UPDATE certificates SET is_deleted = 1, updated_at = ? WHERE certificate_id = ? AND user_id = ?",
-        )
-        .bind(now)
-        .bind(cert.certificate_id)
-        .bind(user_id)
-        .execute(self.db)
-        .await?;
+        let meta = relinquish_certificate_update(Utc::now(), certificate_id, user_id)
+            .execute(self.db)
+            .await?;
 
         Ok(meta.changes > 0)
     }
