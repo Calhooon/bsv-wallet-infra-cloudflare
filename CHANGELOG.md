@@ -4,6 +4,24 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.3, unreleased: bsv-rs 0.9.10
+
+### Changed
+
+- **A payment that spends an output whose script shifts by a count above
+  the signed 64-bit range is accepted**, as the node accepts it: an
+  `OP_LSHIFT` or `OP_RSHIFT` whose non-negative count is encoded wider
+  than 64 signed bits zeroes the element and the script runs on
+  (GHSA-wwvq-gqg2-v2pj). This holds at `internalizeAction`, inline and at
+  rest, and at `processAction`'s local script check; 0.8.2 refused such a
+  spend. A negative count is still refused. Pinned by
+  `tests/shift_count_doors.rs`.
+- **bsv-rs 0.9.10** (from 0.9.8). No other answer changes: the library's
+  other fixes in 0.9.9 and 0.9.10 (GHSA-cghw-ff4j-6h52 among them) reach
+  no path a call to this server takes, and a BEEF's parse now holds each
+  transaction's bytes once; the parse estimate is kept as it was
+  (`docs/beef-measure-audit.md`, brought to 0.9.10).
+
 ## 0.8.2, unreleased: relinquish answers for the caller's own row
 
 ### Changed

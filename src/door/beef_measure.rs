@@ -15,7 +15,7 @@
 //!
 //! The BUMP constants and the byte terms are derived from what bsv-rs
 //! 0.9.8's reader keeps (the notes beside them); the others are measured.
-//! Every one is held by bsv-rs 0.9.8's parse and sort under a counting
+//! Every one is held by bsv-rs 0.9.10's parse and sort under a counting
 //! allocator that charges every block its size plus 16 bytes (`tests/beef_measure.rs`, which holds the estimate
 //! over the measured peak on every shape it builds). A native build's types
 //! are at least as large as a wasm32 build's, so the native measure bounds the
@@ -125,12 +125,16 @@ const PER_PARSE: u64 = 4 * 1024;
 // Every byte: a BUMP's structures (below), a txid-only entry's txid.
 const PER_BYTE: u64 = 2;
 // Every transaction's bytes, over every transaction, on top of `PER_BYTE`:
-// the reader keeps each raw transaction's bytes until the parse returns in
-// its entry (the decoder's body, grown by doubling and kept unshrunk: up to
+// derived on 0.9.8, whose reader kept each raw transaction's bytes in its
+// entry (the decoder's body, grown by doubling and kept unshrunk: up to
 // twice its bytes), in its transaction's serialization cache (once) and in
 // its scripts (each script's own bytes, at most once): four times at worst,
 // and one more so that the estimate stays over the measured parse by a
-// margin where the bytes are all there is (five with `PER_BYTE`).
+// margin where the bytes are all there is (five with `PER_BYTE`). 0.9.10's
+// reader keeps the body once, shrunk to its length, and no cache: twice at
+// worst, the largest transaction four times for the moment of its shrink;
+// the term is kept (`docs/beef-measure-audit.md`, what could be lowered
+// later).
 const PER_TX_BYTE: u64 = 3;
 const PER_ENTRY: u64 = 2_700;
 const PER_TXID_ONLY: u64 = 300;
