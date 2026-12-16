@@ -22,6 +22,7 @@ pub mod health;
 pub mod json_rpc;
 pub mod json_text;
 pub mod monitor;
+pub mod node_word;
 pub mod r2;
 pub mod services;
 pub mod storage;

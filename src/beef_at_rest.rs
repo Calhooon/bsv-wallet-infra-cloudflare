@@ -37,15 +37,19 @@
 use std::collections::HashMap;
 use std::io;
 
-use bsv_sdk::transaction::beef_stream::{display_hex, AsyncVerifyError, Hash32, Step, TxBody};
+use bsv_sdk::transaction::beef_stream::{
+    display_hex, AsyncVerifyError, ChainTip, Hash32, Step, TxBody,
+};
 use bsv_sdk::transaction::{
-    AlwaysValidChainTracker, AsyncByteSource, AsyncStreamVerifier, BeefDecoder, Element, Verdict,
+    AsyncByteSource, AsyncStreamVerifier, BeefDecoder, ChainTracker, ChainTrackerError, Element,
+    Verdict,
 };
 use bsv_sdk::wallet::InternalizeActionArgs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::Error;
+use crate::node_word::NodeWord;
 use crate::services::chaintracker::HeaderService;
 
 /// Whether the door takes a subject as proven by the BUMP its entry names
@@ -435,13 +439,35 @@ const OVER_NAMED: &str = "more bytes than the reference names";
 /// Per-stack memory budget for the at-rest scripts pass: the opt-in of GHSA-752g-c73c-cpq3 (a sixteenth of a 128 MB isolate's ceiling).
 const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
 
+/// What the stream verifier asks of the chain while the bytes stream: every
+/// root is carried (each is asked of the header service after the stream,
+/// whose future is not `Send`), and the mining tip is the word's.
+struct WhileStreaming(Option<ChainTip>);
+
+#[async_trait::async_trait]
+impl ChainTracker for WhileStreaming {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, ChainTrackerError> {
+        Ok(true)
+    }
+
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Ok(self.0.map_or(0, |tip| tip.height))
+    }
+
+    async fn mining_tip(&self) -> Result<Option<ChainTip>, ChainTrackerError> {
+        Ok(self.0)
+    }
+}
+
 /// Read an AtomicBEEF from `source`, `named` bytes long, and verify it: the
-/// structure and the scripts as it streams, then each root against `headers`.
+/// structure and the scripts as it streams, each spend's scripts under the
+/// node's `word` of the spend's era, then each root against `headers`.
 /// What is handed back is the subject alone.
 pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
     source: &mut S,
     headers: &H,
     named: u64,
+    word: &NodeWord,
 ) -> Result<AtRestReading, AtRestError> {
     let mut tee = Tee {
         inner: source,
@@ -454,8 +480,8 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
     };
     // Every root is carried while the bytes stream; each is asked below,
     // where the header service's own future runs (it is not `Send`).
-    let tracker = AlwaysValidChainTracker::new(0);
-    let mut verifier = AsyncStreamVerifier::new(None);
+    let tracker = WhileStreaming(word.tip());
+    let mut verifier = AsyncStreamVerifier::new(None).with_chain_params(word.chain().clone());
     verifier.set_memory_limit(Some(SCRIPT_MEMORY_BUDGET));
     let verdict = match verifier.run(&mut tee, &tracker).await {
         Ok(verdict) => verdict,

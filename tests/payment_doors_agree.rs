@@ -32,6 +32,7 @@ use bsv_sdk::script::Word;
 use bsv_sdk::transaction::beef_stream::ChainTip;
 use bsv_sdk::transaction::{verify_input, Beef, InputRefusal, InputRules, TransactionOutput};
 use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError};
+use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::tracker_rule::script_refusal;
 
@@ -256,13 +257,19 @@ fn der(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
     o
 }
 
+/// A coin an input spends: its locking script and its proven height, if
+/// proven.
+type Spent = (Vec<u8>, Option<u32>);
+
+/// A rule of the property: its name, the lock, the unlock, what it pays.
+type Template = (&'static str, Vec<u8>, Unlock, Vec<Vec<u8>>);
+
 struct Built {
     bytes: Vec<u8>,
-    /// Every unproven transaction, in order, with the coins its inputs
-    /// spend: (locking script, the coin's proven height, if proven).
-    unproven: Vec<(Vec<u8>, Vec<(Vec<u8>, Option<u32>)>)>,
-    /// The subject and the outputs its inputs spend, for the inline door.
-    subject: Vec<u8>,
+    /// Every unproven transaction, in order, with the coins its inputs spend.
+    unproven: Vec<(Vec<u8>, Vec<Spent>)>,
+    /// The txid of the subject's parent, in an outpoint's byte order.
+    parent: [u8; 32],
 }
 
 fn build(c: &Case) -> Built {
@@ -311,7 +318,7 @@ fn build(c: &Case) -> Built {
     Built {
         bytes: atomic(id(&subject), &bundle),
         unproven,
-        subject,
+        parent: parent_id,
     }
 }
 
@@ -392,7 +399,6 @@ fn tip_at(height: Option<u32>) -> Option<ChainTip> {
 
 /// The at-rest door, with the chain's tip at `tip` (`None`: no tip).
 fn at_rest(b: &Built, tip: Option<u32>) -> (V, String) {
-    let _ = tip_at(tip);
     let mut source = Chunked {
         inner: &b.bytes[..],
         size: 64 * 1024,
@@ -400,7 +406,12 @@ fn at_rest(b: &Built, tip: Option<u32>) -> (V, String) {
     let got = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-        .block_on(read_at_rest(&mut source, &EveryRoot, b.bytes.len() as u64));
+        .block_on(read_at_rest(
+            &mut source,
+            &EveryRoot,
+            b.bytes.len() as u64,
+            &NodeWord::at(tip_at(tip)),
+        ));
     match got {
         Ok(_) => (V::Accept, String::new()),
         Err(AtRestError::SpendRefused { why, .. }) if why.contains("Resource") => (V::Decline, why),
@@ -493,12 +504,8 @@ fn rows() -> Vec<Case> {
     let mut big_number = push(&[0x01; 10_001]);
     big_number.extend_from_slice(&[0x8b, 0x75, 0x51]); // OP_1ADD OP_DROP OP_1
     let mut nine_mb = push(&vec![0x42; 1_000_000]);
-    for _ in 0..8 {
-        nine_mb.push(0x76); // OP_DUP
-    }
-    for _ in 0..9 {
-        nine_mb.push(0x75); // OP_DROP
-    }
+    nine_mb.extend_from_slice(&[0x76; 8]); // OP_DUP x 8
+    nine_mb.extend_from_slice(&[0x75; 9]); // OP_DROP x 9
     nine_mb.push(0x51);
     vec![
         case(
@@ -804,7 +811,7 @@ fn shift(op: u8, count: &[u8], expect: &[u8]) -> Vec<u8> {
 }
 
 /// Every rule of the property, as (rule, lock, unlock, pays).
-fn templates() -> Vec<(&'static str, Vec<u8>, Unlock, Vec<Vec<u8>>)> {
+fn templates() -> Vec<Template> {
     let one = vec![vec![0x51]];
     let b = |v: &[u8]| Unlock::Bytes(v.to_vec());
     let mut t = vec![
@@ -1079,4 +1086,53 @@ fn the_at_rest_door_says_the_nodes_word() {
     );
     assert_eq!(declined, 0, "a rule's case is not declined");
     assert_eq!(at_rest_differs, 0, "first cases: {first:#?}");
+}
+
+// =============================================================================
+// The Worker's cases: the same bytes, in `tests/fixtures/payment_doors.json`
+// =============================================================================
+
+const FIXTURES: &str = "tests/fixtures/payment_doors.json";
+
+/// Rows 1, 3 and 7 as `tests/worker_beef_at_rest.mjs` sends them: the
+/// AtomicBEEF, its proven parent's height and root (display hex), and the
+/// three verdicts the native run gives them at the head that holds this file.
+fn worker_fixtures() -> String {
+    let mut lines = Vec::new();
+    for c in rows() {
+        let wanted = matches!(
+            (c.row, c.rule),
+            ("1", "no fork-id bit, v1") | ("3", "high S, v0x80000000") | ("7", _)
+        );
+        if !wanted {
+            continue;
+        }
+        let b = build(&c);
+        let Coin::Proven(height) = c.coin else {
+            unreachable!()
+        };
+        // The parent's BUMP has one leaf: its root is the parent's txid.
+        let mut parent = b.parent;
+        parent.reverse();
+        let parent = hex::encode(parent);
+        lines.push(format!(
+            "  {{\"row\": \"{}\", \"rule\": \"{}\", \"height\": {}, \"root\": \"{}\", \"node\": \"{}\", \"beef\": \"{}\"}}",
+            c.row,
+            c.rule,
+            height,
+            parent,
+            node(&b, None).word(),
+            hex::encode(&b.bytes)
+        ));
+    }
+    format!("[\n{}\n]\n", lines.join(",\n"))
+}
+
+#[test]
+fn the_worker_fixtures_are_these_payments() {
+    let built = worker_fixtures();
+    if std::env::var_os("WRITE_PAYMENT_DOOR_FIXTURES").is_some() {
+        std::fs::write(FIXTURES, &built).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(FIXTURES).unwrap(), built);
 }

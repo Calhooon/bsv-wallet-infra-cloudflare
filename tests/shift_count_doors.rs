@@ -18,6 +18,7 @@
 use bsv_sdk::script::op::{OP_EQUAL, OP_LSHIFT, OP_RSHIFT};
 use bsv_sdk::transaction::{Beef, TransactionOutput};
 use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError};
+use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::tracker_rule::script_refusal;
 
@@ -122,7 +123,12 @@ fn at_rest_verdict(bytes: &[u8], root: [u8; 32]) -> Result<(), AtRestError> {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-        .block_on(read_at_rest(&mut source, &Carry(root), bytes.len() as u64))
+        .block_on(read_at_rest(
+            &mut source,
+            &Carry(root),
+            bytes.len() as u64,
+            &NodeWord::of_this_server(),
+        ))
         .map(|_| ())
 }
 

@@ -138,9 +138,26 @@ const postBodies = []
 // 1,300,000 spaces: past the answer bound (1,294,336 bytes at the default
 // figure), an answer that read whole would accept (`seen`) or refuse (`rejected`).
 let arcOver = null
+// While `arcRefuses` names a refusal, ARC answers each post with it: `invalid`
+// (REJECTED, an invalid transaction) or `policy` (465, a fee too low). While
+// `wocUnknown`, the second source answers that the network knows no txid asked.
+let arcRefuses = null
+let wocUnknown = false
 const outbound = async request => {
   const url = new URL(request.url)
   out.push(url.host + url.pathname)
+  if (arcRefuses && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
+    if (arcRefuses === 'policy') {
+      return new Response(JSON.stringify({ status: 465, title: 'Fee too low', detail: 'fee too low' }),
+        { status: 465, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ txid: '', txStatus: 'REJECTED', extraInfo: 'mandatory-script-verify-flag-failed' }),
+      { headers: { 'content-type': 'application/json' } })
+  }
+  if (wocUnknown && url.host === 'api.whatsonchain.com' && url.pathname === '/v1/bsv/main/txs/status') {
+    return new Response('[]', { headers: { 'content-type': 'application/json' } })
+  }
   if (arcOver && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
     try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
     const txStatus = { seen: 'SEEN_ON_NETWORK', rejected: 'REJECTED' }[arcOver]
@@ -653,6 +670,30 @@ print(json.dumps(statements))
     say(`audit, trigger key: 200; summary lockedByFailed ${report.summary.lockedByFailed}, output ${planted.output} released`)
   }
 
+  // 6b. One payment through both doors (the stack's rule 22: every live door
+  // judges a payment's scripts under the node's word of the spend's era):
+  // rows 1, 3 and 7 of tests/payment_doors_agree.rs, the same bytes inline and
+  // at rest; each door's verdict is the node's word the fixture carries.
+  {
+    const fixtures = JSON.parse(readFileSync('tests/fixtures/payment_doors.json', 'utf8'))
+    for (const [k, f] of fixtures.entries()) {
+      rootAt.set(f.height, Buffer.from(f.root, 'hex').reverse())
+      const beef = Buffer.from(f.beef, 'hex')
+      const verdicts = {}
+      for (const [form, beefArg] of [
+        ['inline', async () => ({ tx: f.beef })],
+        ['at rest', async () => ({ beefAtRest: await upload(`02aa/w13-row-${k}.beef`, beef) })],
+      ]) {
+        const r = await internalize(await beefArg(), `row ${f.row}, ${form}`)
+        verdicts[form] = r.error ? 'refuses' : 'accepts'
+        if (r.error) assert.equal(r.error.code, -32602, `${form}: ${JSON.stringify(r.error).slice(0, 400)}`)
+      }
+      rootAt.delete(f.height)
+      say(`row ${f.row} (${f.rule}): inline ${verdicts.inline}, at rest ${verdicts['at rest']}, the node ${f.node}`)
+      assert.deepEqual([verdicts.inline, verdicts['at rest']], [f.node, f.node], `row ${f.row}: ${JSON.stringify(verdicts)}`)
+    }
+  }
+
   // 7. NL-7c: the monitor posts the subject at rest, which has no proof and
   // which the network does not know, as a stream: the stored AtomicBEEF's
   // BEEF behind its 36-byte prefix, application/octet-stream, its length
@@ -694,6 +735,49 @@ print(json.dumps(statements))
       assert.deepEqual(arcade, [], `${broadcaster}: the BEEF went to Arcade's /tx`)
       say(`monitor, ${broadcaster}: the ${LINKS}-link subject at rest posted as a stream in ${ms} ms to ${whole.map(p => p.host).join(' and ')}: application/octet-stream, content-length ${want.bytes}, byte for byte the BEEF behind the prefix; the row unmined`)
     }
+  }
+
+  // 8. A payment at rest the broadcaster refuses. A policy refusal (a fee too
+  // low) keeps the retry: the request unsent. Refused as invalid, and the
+  // network not knowing it (the second source asked), it ends as the inline
+  // door ends a refused payment, in the pass that got the refusal: the
+  // request invalid with why, the action failed, none of its outputs spendable.
+  {
+    const { txid } = paid[LINKS]
+    await mf.setOptions(options)
+    const url = await mf.ready
+    const d1 = await mf.getD1Database('DB')
+    const state = async () => ({
+      req: await d1.prepare('SELECT status, attempts, history FROM proven_tx_reqs WHERE txid = ?').bind(txid).first(),
+      tx: (await d1.prepare('SELECT status FROM transactions WHERE txid = ?').bind(txid).first()).status,
+      spendable: (await d1.prepare('SELECT spendable FROM outputs WHERE txid = ? AND vout = 0').bind(txid).first()).spendable,
+    })
+    const monitor = async () => {
+      const response = await fetch(new URL(`/monitor/run?key=${MONITOR_KEY}`, url), { method: 'POST' })
+      const run = await response.json()
+      assert.equal(response.status, 200, JSON.stringify(run))
+      return run
+    }
+    await d1.prepare("UPDATE proven_tx_reqs SET status = 'unsent', attempts = 0 WHERE txid = ?").bind(txid).run()
+    await d1.prepare("UPDATE outputs SET spendable = 1 WHERE txid = ? AND vout = 0").bind(txid).run()
+    arcRefuses = 'policy'
+    await monitor()
+    arcRefuses = null
+    const policy = await state()
+    say(`monitor, a policy refusal of the payment at rest: request ${policy.req.status} (attempts ${policy.req.attempts}), action ${policy.tx}`)
+    assert.equal(policy.req.status, 'unsent')
+    assert.equal(policy.tx, 'unproven')
+    arcRefuses = 'invalid'
+    wocUnknown = true
+    await monitor()
+    arcRefuses = null
+    wocUnknown = false
+    const refused = await state()
+    say(`monitor, the payment at rest refused as invalid, the network not knowing it: request ${refused.req.status}, action ${refused.tx}, its output spendable ${refused.spendable}`)
+    assert.equal(refused.req.status, 'invalid', JSON.stringify(refused))
+    assert.equal(refused.tx, 'failed')
+    assert.equal(refused.spendable, 0)
+    assert.equal(JSON.parse(refused.req.history).refusal.outcome, 'invalidTx', refused.req.history)
   }
 
   // 6. The requests the Worker made: the header service and the status lookups.

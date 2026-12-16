@@ -412,6 +412,33 @@ pub(crate) const FAIL_DERECOGNIZE_CREATED_SQL: &str =
     "UPDATE outputs SET spendable = 0, updated_at = ? \
      WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?)";
 
+/// A payment stored at rest that the broadcaster refused as invalid and the
+/// second source does not know (`send_waiting`): its request, while it
+/// waits to be sent. Binds: updated_at, proven_tx_req_id.
+pub(crate) const REFUSED_AT_REST_REQ_SQL: &str =
+    "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+     WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')";
+
+/// Its actions, of every user, unless one is completed or carries a proof
+/// (the inline door's compensation spares the same). Binds: updated_at, txid.
+pub(crate) const REFUSED_AT_REST_TX_SQL: &str =
+    "UPDATE transactions SET status = 'failed', updated_at = ? \
+     WHERE txid = ? AND status NOT IN ('completed', 'failed') AND proven_tx_id IS NULL";
+
+/// The inputs those failed actions held, released, as
+/// `FAIL_RELEASE_INPUTS_SQL` releases them. Binds: updated_at, txid.
+pub(crate) const REFUSED_AT_REST_RELEASE_INPUTS_SQL: &str =
+    "UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? \
+     WHERE spent_by IN (SELECT transaction_id FROM transactions WHERE txid = ? AND status = 'failed') \
+       AND basket_id IS NOT NULL \
+       AND transaction_id NOT IN (SELECT transaction_id FROM transactions WHERE status = 'failed')";
+
+/// The failed actions' own outputs, never to exist on the chain: none
+/// spendable. Binds: updated_at, txid.
+pub(crate) const REFUSED_AT_REST_OUTPUTS_SQL: &str =
+    "UPDATE outputs SET spendable = 0, updated_at = ? \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ? AND status = 'failed')";
+
 /// Row type for COUNT(*) queries.
 #[derive(Debug, Deserialize)]
 struct CountRow {
@@ -717,7 +744,7 @@ pub async fn run_monitor<
     };
 
     // Task 1: Broadcast unsent/sending transactions
-    match send_waiting(db, blobs, broadcast).await {
+    match send_waiting(db, blobs, broadcast, proof_service).await {
         Ok((sent_count, err_count, send_errors)) => {
             result.sent = sent_count;
             result.send_errors = err_count;
@@ -844,10 +871,14 @@ pub async fn run_monitor<
 // Task 1: Broadcast unsent/sending transactions
 // =============================================================================
 
-async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>>(
+async fn send_waiting<
+    B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
+    P: ProofService,
+>(
     db: &D1Database,
     blobs: &worker::Bucket,
     broadcast: &B,
+    proof_service: &P,
 ) -> Result<(u32, u32, Vec<String>)> {
     // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
     // accrue attempts and sink, so a wall of stuck rows can no longer
@@ -911,6 +942,7 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
             }
         };
 
+        let from_rest = streamed.is_some();
         let broadcast_result = match streamed {
             Some(posted) => posted,
             None => {
@@ -1020,6 +1052,69 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                 }
                 let _ = batch.execute().await;
                 sent += 1;
+            }
+            Err(crate::services::BroadcastError::InvalidTx(words))
+                if from_rest
+                    && crate::storage::internalize_action::network_word(
+                        proof_service
+                            .get_status_for_txids(std::slice::from_ref(&txid))
+                            .await,
+                    ) == crate::storage::internalize_action::NetworkWord::DoesNotKnow =>
+            {
+                // A payment stored at rest that the broadcaster refuses as
+                // invalid, and that the second source says the network does
+                // not know, ends as the inline door ends a refused payment
+                // (`internalize_action.rs`, `PostOutcome::Rejected`): the
+                // request `invalid` with why, the action `failed`, none of
+                // its outputs spendable, its inputs released. A policy
+                // refusal, a service fault, or a second source that knows
+                // the transaction or does not answer keeps the retry below.
+                let now = Utc::now().to_rfc3339();
+                let words = crate::storage::tracker_rule::kept_words(&words);
+                let mut batch = BatchCollector::new(db);
+                let fail: [(&str, Vec<QVal>); 5] = [
+                    (
+                        REFUSED_AT_REST_REQ_SQL,
+                        vec![QVal::Text(now.clone()), QVal::Int(req_id)],
+                    ),
+                    (
+                        crate::storage::tracker_rule::RECORD_REFUSAL_SQL,
+                        crate::storage::tracker_rule::refusal_record(
+                            &now,
+                            "monitor",
+                            "invalidTx",
+                            Some(&words),
+                            Some("unknown"),
+                            &txid,
+                            "invalid",
+                        ),
+                    ),
+                    (
+                        REFUSED_AT_REST_TX_SQL,
+                        vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
+                    ),
+                    (
+                        REFUSED_AT_REST_RELEASE_INPUTS_SQL,
+                        vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
+                    ),
+                    (
+                        REFUSED_AT_REST_OUTPUTS_SQL,
+                        vec![QVal::Text(now), QVal::Text(txid.clone())],
+                    ),
+                ];
+                for (sql, binds) in fail {
+                    batch
+                        .add(sql, binds)
+                        .map_err(|e| Error::from(e.to_string()))?;
+                }
+                batch
+                    .execute()
+                    .await
+                    .map_err(|e| Error::from(e.to_string()))?;
+                errors += 1;
+                if error_msgs.len() < 5 {
+                    error_msgs.push(format!("{txid}: refused as invalid; failed"));
+                }
             }
             Err(error) => {
                 let outcome = match &error {
@@ -6977,5 +7072,106 @@ mod reorg_gate_tests {
         };
         assert_eq!(count(STORED_H - 1), 1);
         assert_eq!(count(STORED_H), 0);
+    }
+}
+
+#[cfg(test)]
+mod refused_at_rest {
+    use super::*;
+
+    /// A payment internalized at rest, waiting to be sent: its action
+    /// `unproven`, a basket output of it still spendable (zero-conf, no
+    /// custom instructions), an input of the same user's spent by it, and a
+    /// completed action of another user with the same txid.
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for m in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_add_indexes.sql"),
+            include_str!("../migrations/0003_add_output_reservations.sql"),
+            include_str!("../migrations/0004_proven_txs_height_pair_index.sql"),
+        ] {
+            conn.execute_batch(m).unwrap();
+        }
+        conn.execute_batch(
+            r#"
+            INSERT INTO users (user_id, identity_key) VALUES (1, '02aa'), (2, '02bb');
+            INSERT INTO output_baskets (basket_id, user_id, name) VALUES (10, 1, 'nl7'), (20, 2, 'default');
+            INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid)
+              VALUES (1, 1, 'completed', 'r1', 0, 't', 'parent'),
+                     (2, 1, 'unproven', 'r2', 0, 't', 'paid'),
+                     (3, 2, 'completed', 'r3', 0, 't', 'paid');
+            INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, spendable, change, vout, satoshis,
+                                 provided_by, purpose, type, txid, spent_by)
+              VALUES (1, 1, 1, 10, 0, 0, 0, 1000, 'storage', 'p', 'custom', 'parent', 2),
+                     (2, 1, 2, 10, 1, 0, 0, 1000, 'you', 'p', 'custom', 'paid', NULL),
+                     (3, 2, 3, 20, 1, 0, 0, 1000, 'you', 'p', 'custom', 'paid', NULL);
+            INSERT INTO proven_tx_reqs (proven_tx_req_id, status, attempts, txid, raw_tx, history)
+              VALUES (7, 'unsent', 0, 'paid', X'0100', '{}');
+            "#,
+        )
+        .unwrap();
+        conn
+    }
+
+    fn one<T: rusqlite::types::FromSql>(conn: &rusqlite::Connection, sql: &str) -> T {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_refused_payment_at_rest_is_failed_and_none_of_its_outputs_spendable() {
+        let conn = db();
+        let now = "2026-12-16T00:00:00Z";
+        conn.execute(REFUSED_AT_REST_REQ_SQL, rusqlite::params![now, 7])
+            .unwrap();
+        for sql in [
+            REFUSED_AT_REST_TX_SQL,
+            REFUSED_AT_REST_RELEASE_INPUTS_SQL,
+            REFUSED_AT_REST_OUTPUTS_SQL,
+        ] {
+            conn.execute(sql, rusqlite::params![now, "paid"]).unwrap();
+        }
+        let req: String = one(
+            &conn,
+            "SELECT status FROM proven_tx_reqs WHERE proven_tx_req_id = 7",
+        );
+        assert_eq!(req, "invalid");
+        let ours: String = one(
+            &conn,
+            "SELECT status FROM transactions WHERE transaction_id = 2",
+        );
+        assert_eq!(ours, "failed");
+        let paid: i64 = one(&conn, "SELECT spendable FROM outputs WHERE output_id = 2");
+        assert_eq!(paid, 0, "the refused payment's output is not spendable");
+        let input: (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT spendable, spent_by FROM outputs WHERE output_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(input, (1, None), "the input it held is released");
+        // A completed action with the same txid stands, and its output.
+        let theirs: String = one(
+            &conn,
+            "SELECT status FROM transactions WHERE transaction_id = 3",
+        );
+        assert_eq!(theirs, "completed");
+        let theirs_out: i64 = one(&conn, "SELECT spendable FROM outputs WHERE output_id = 3");
+        assert_eq!(theirs_out, 1);
+    }
+
+    #[test]
+    fn a_request_no_longer_waiting_is_not_marked() {
+        let conn = db();
+        conn.execute("UPDATE proven_tx_reqs SET status = 'completed'", [])
+            .unwrap();
+        conn.execute(REFUSED_AT_REST_REQ_SQL, rusqlite::params!["now", 7])
+            .unwrap();
+        let req: String = one(
+            &conn,
+            "SELECT status FROM proven_tx_reqs WHERE proven_tx_req_id = 7",
+        );
+        assert_eq!(req, "completed");
     }
 }

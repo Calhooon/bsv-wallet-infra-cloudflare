@@ -206,7 +206,7 @@ const REFUSAL_HELD_ON_NEW_ROW_SQL: &str = refusal_held_answer_sql!("!=");
 
 /// What the second source says of a txid the broadcaster refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum NetworkWord {
+pub(crate) enum NetworkWord {
     /// Known or mined.
     Knows,
     /// Answered, and not known.
@@ -215,7 +215,7 @@ enum NetworkWord {
     Unavailable,
 }
 
-fn network_word(
+pub(crate) fn network_word(
     answer: std::result::Result<Vec<crate::services::TxStatusDetail>, String>,
 ) -> NetworkWord {
     match answer.ok().and_then(|v| v.into_iter().next()) {
@@ -686,21 +686,36 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
 
             // The local script check (#72, #50): each input against its parent
-            // in this BEEF. A script that fails under every era is refused here,
-            // before any write and any broadcast; a missing parent is no verdict.
-            // The at-rest form checks the scripts as it streams.
-            let sources: Vec<_> = tx
+            // in this BEEF, with the height its BUMP proves it at. A script that
+            // fails under every era is refused here, before any write and any
+            // broadcast; a missing parent is no verdict. The at-rest form checks
+            // the scripts as it streams, under the node's word
+            // (`Rules::Node`, `crate::node_word`).
+            let coins: Vec<_> = tx
                 .inputs()
                 .iter()
                 .map_while(|i| {
-                    let parent = beef.find_txid(i.get_source_txid().ok()?)?.tx()?;
-                    parent
+                    let parent_id = i.get_source_txid().ok()?;
+                    let parent = beef.find_txid(parent_id)?.tx()?;
+                    let output = parent
                         .outputs()
                         .get(i.source_output_index as usize)
-                        .cloned()
+                        .cloned()?;
+                    let proven_height = beef
+                        .find_bump(parent_id)
+                        .filter(|_| {
+                            crate::beef_at_rest::bump_proves_subject(&parent.to_binary(), true)
+                        })
+                        .map(|bump| bump.block_height);
+                    Some(super::tracker_rule::Coin {
+                        output,
+                        proven_height,
+                    })
                 })
                 .collect();
-            if let Some(reason) = super::tracker_rule::script_refusal(tx, &sources) {
+            if let Some(reason) =
+                super::tracker_rule::refusal(&super::tracker_rule::Rules::EveryEra, tx, &coins)
+            {
                 return Err(Error::ValidationError(format!(
                     "internalize: the local script check refuses {txid}: {reason}"
                 )));
@@ -761,8 +776,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         })?;
         let object = crate::beef_at_rest::open(store, &reference, caller).await?;
         let mut source = crate::beef_at_rest::body_of(&object)?;
-        let reading =
-            crate::beef_at_rest::read_at_rest(&mut source, headers, reference.size).await?;
+        let reading = crate::beef_at_rest::read_at_rest(
+            &mut source,
+            headers,
+            reference.size,
+            &crate::node_word::NodeWord::of_this_server(),
+        )
+        .await?;
         drop(source);
         drop(object);
         let subject = Subject {

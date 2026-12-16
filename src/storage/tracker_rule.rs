@@ -21,11 +21,44 @@ use crate::error::{Error, Result};
 /// a budget at or below a sixteenth of the isolate's ceiling (GHSA-7vx5-cf5p-5c48).
 const SCRIPT_MEMORY_LIMIT: usize = 1_000_000;
 
-/// With no stored creation heights, refuse only a script that fails under every
-/// supported block era and both UTXO eras. Policy flags are never applied.
+/// The rules a local script check judges an input by.
+#[derive(Debug, Clone)]
+pub enum Rules {
+    /// With no stored creation heights: refuse only a script that fails
+    /// under every supported block era and both UTXO eras. Policy flags are
+    /// never applied. The inline door and `processAction` judge by these.
+    EveryEra,
+    /// The node's word of the spend's era and each coin's
+    /// (`crate::node_word`), the word the at-rest door judges by; a coin
+    /// whose height has no word is refused.
+    Node(crate::node_word::NodeWord),
+}
+
+/// An input's coin: the output it spends and the height its transaction is
+/// proven at, if it is (`None`: unproven, or not known here).
+#[derive(Debug, Clone)]
+pub struct Coin {
+    pub output: TransactionOutput,
+    pub proven_height: Option<u32>,
+}
+
+/// [`refusal`] under [`Rules::EveryEra`], each source's height unknown.
 /// A local resource refusal or absent input context is no consensus verdict.
 pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option<String> {
-    if tx.inputs().is_empty() || sources.len() != tx.inputs().len() {
+    let coins: Vec<Coin> = sources
+        .iter()
+        .map(|output| Coin {
+            output: output.clone(),
+            proven_height: None,
+        })
+        .collect();
+    refusal(&Rules::EveryEra, tx, &coins)
+}
+
+/// The local script check: each input of `tx` against its coin under
+/// `rules`. A local resource refusal or absent input context is no verdict.
+pub fn refusal(rules: &Rules, tx: &Transaction, coins: &[Coin]) -> Option<String> {
+    if tx.inputs().is_empty() || coins.len() != tx.inputs().len() {
         return None;
     }
     let inputs: Vec<TxInput> = tx
@@ -50,39 +83,50 @@ pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option
             })
         })
         .collect::<Option<_>>()?;
-    for (vin, (input, source)) in tx.inputs().iter().zip(sources).enumerate() {
+    for (vin, (input, coin)) in tx.inputs().iter().zip(coins).enumerate() {
+        let source = &coin.output;
+        let words: Vec<(ScriptFlags, Option<bool>)> = match rules {
+            Rules::EveryEra => [ProtocolEra::PostGenesis, ProtocolEra::PostChronicle]
+                .into_iter()
+                .flat_map(|era| [false, true].map(|after| (ScriptFlags::block(era), Some(after))))
+                .collect(),
+            Rules::Node(word) => match word.for_input(coin.proven_height) {
+                Ok(flags) => vec![(flags, None)],
+                Err(cause) => return Some(format!("input {vin}: {cause}")),
+            },
+        };
         let mut refused = true;
         let mut reason = String::new();
-        for era in [ProtocolEra::PostGenesis, ProtocolEra::PostChronicle] {
-            for after in [false, true] {
-                let mut spend = Spend::new(SpendParams {
-                    source_txid: inputs[vin].txid,
-                    source_output_index: input.source_output_index,
-                    source_satoshis: source.satoshis?,
-                    locking_script: source.locking_script.clone(),
-                    transaction_version: tx.version() as i32,
-                    other_inputs: inputs
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != vin)
-                        .map(|(_, i)| i.clone())
-                        .collect(),
-                    outputs: outputs.clone(),
-                    input_index: vin,
-                    unlocking_script: input.unlocking_script.as_ref()?.clone(),
-                    input_sequence: input.sequence,
-                    lock_time: tx.lock_time(),
-                    memory_limit: Some(SCRIPT_MEMORY_LIMIT),
-                    work_limit: None,
-                });
-                spend.set_flags(ScriptFlags::block(era));
+        for (flags, after) in words {
+            let mut spend = Spend::new(SpendParams {
+                source_txid: inputs[vin].txid,
+                source_output_index: input.source_output_index,
+                source_satoshis: source.satoshis?,
+                locking_script: source.locking_script.clone(),
+                transaction_version: tx.version() as i32,
+                other_inputs: inputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != vin)
+                    .map(|(_, i)| i.clone())
+                    .collect(),
+                outputs: outputs.clone(),
+                input_index: vin,
+                unlocking_script: input.unlocking_script.as_ref()?.clone(),
+                input_sequence: input.sequence,
+                lock_time: tx.lock_time(),
+                memory_limit: Some(SCRIPT_MEMORY_LIMIT),
+                work_limit: None,
+            });
+            spend.set_flags(flags);
+            if let Some(after) = after {
                 spend.set_utxo_after_chronicle(after);
-                match spend.validate() {
-                    Ok(true) => refused = false,
-                    Ok(false) => reason = "script did not succeed".into(),
-                    Err(e) if e.is_resource_limit() => return None,
-                    Err(e) => reason = e.message,
-                }
+            }
+            match spend.validate() {
+                Ok(true) => refused = false,
+                Ok(false) => reason = "script did not succeed".into(),
+                Err(e) if e.is_resource_limit() => return None,
+                Err(e) => reason = e.message,
             }
         }
         if refused {
