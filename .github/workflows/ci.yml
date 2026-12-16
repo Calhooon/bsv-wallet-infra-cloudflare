@@ -131,7 +131,7 @@ jobs:
     - run: cargo install worker-build@0.8.4 --locked
     - run: worker-build --release
     - run: npm install --prefix "$RUNNER_TEMP/reference-client-node" --no-save --package-lock=false miniflare@4.20260426.0
-        @bsv/sdk@3.2.0 @bsv/wallet-toolbox-client@2.18.1
+        @bsv/sdk@3.2.0 @bsv/wallet-toolbox-client@2.19.1
     - run: 'export MINIFLARE_MODULE="$RUNNER_TEMP/reference-client-node/node_modules/miniflare/dist/src/index.js"
 
         export BSV_SDK_MODULE="$RUNNER_TEMP/reference-client-node/node_modules/@bsv/sdk/dist/esm/mod.js"
