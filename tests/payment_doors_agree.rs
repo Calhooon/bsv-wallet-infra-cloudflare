@@ -1036,6 +1036,10 @@ fn process_words(b: &Built) -> (V, String) {
     }
 }
 
+/// A row of the work budget: its name, the payment, the verdict every door
+/// and the node give, and the words a refusal must hold and must not.
+type BudgetRow<'a> = (&'a str, Built, V, Option<(&'a str, Option<&'a str>)>);
+
 /// The work budget at both payment doors and at `processAction`'s check is
 /// the record's: 2^31 units an input (a spend within it taken, one past it
 /// not judged by the per-input bound, stopped as it runs), and 2^31 units
@@ -1051,7 +1055,7 @@ fn the_work_budget_is_the_records_figure() {
     let per_tx = format!("exceeded transaction work budget {RECORD_WORK} units");
     let per_input = (figure.as_str(), Some("transaction work budget"));
     let total = (per_tx.as_str(), None);
-    let rows: Vec<(&str, Built, V, Option<(&str, Option<&str>)>)> = vec![
+    let rows: Vec<BudgetRow> = vec![
         (
             "one input, 1,023 x 2 MiB hashed: within 2^31",
             build(&case(
