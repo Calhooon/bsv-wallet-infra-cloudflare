@@ -11,7 +11,8 @@ const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
 const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
 const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
-const raw = (prev, script, marker, outputs = 1) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([Buffer.from('e803000000000000', 'hex'), Buffer.from([1, script])])), u32(marker)])
+const sats = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b }
+const raw = (prev, script, marker, outputs = 1, value = 1000) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([sats(value), Buffer.from([1, script])])), u32(marker)])
 // A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
 const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
 const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
@@ -359,9 +360,9 @@ const zero = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.tes
 })
 const sender = PrivateKey.fromRandom().toPublicKey().toString()
 // An AtomicBEEF of a fresh subject of `outputs` outputs, internalized as a wallet payment of its
-// output `index`; its funding is proven at 800000 + n.
+// output `index`; its funding is proven at 800000 + n and holds what its outputs pay.
 const payment = (n, lock = 0x51, outputs = 1) => {
-  const funding = raw(Buffer.alloc(32, n), lock, n)
+  const funding = raw(Buffer.alloc(32, n), lock, n, 1, 1000 * outputs)
   const subject = raw(hash(funding), 0x51, n + 1, outputs)
   roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
   const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
@@ -1247,7 +1248,7 @@ try {
       heldArcade = 'accept'
       const { atomic, txid: t } = payment(n, 0x51, 2)
       if (n === 5320) {
-        const subject = raw(hash(raw(Buffer.alloc(32, n), 0x51, n)), 0x51, n + 1, 2)
+        const subject = raw(hash(raw(Buffer.alloc(32, n), 0x51, n, 1, 2000)), 0x51, n + 1, 2)
         await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'completed')", t, subject)
         await held.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 900700, 0, ?, ?, ?, ?)", t, 'cd'.repeat(32), 'ab'.repeat(32), Buffer.from([0]), subject)
       }
