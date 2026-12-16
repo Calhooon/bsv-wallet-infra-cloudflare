@@ -37,10 +37,7 @@
 //! payment door refuses it as such, and `processAction` sends it.
 
 use std::cell::RefCell;
-use std::future::Future;
-use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
 
 use bsv_sdk::block::{median_time_past, ChainParams, HeaderLink};
 use bsv_sdk::script::{NotJudgedCause, ScriptFlags, ScriptResource, ScriptResourceLimit, Word};
@@ -212,30 +209,15 @@ thread_local! {
     static READING: RefCell<Option<Rc<RefCell<Reading>>>> = const { RefCell::new(None) };
 }
 
-/// A read of the tip in flight: its answer once it is in, and the requests
-/// waiting on it.
-#[derive(Default)]
+/// How often a request waiting on another request's read looks for its
+/// answer, in milliseconds. Each request waits on its own timer: a request
+/// is never woken by another's, which the Worker runtime does not allow.
+const TIP_WAIT_STEP_MS: u64 = 10;
+
+/// A read of the tip in flight: when it began, and its answer once it is in.
 struct Reading {
+    started: i64,
     answer: Option<Option<ChainTip>>,
-    waiting: Vec<Waker>,
-}
-
-/// A request's wait on the read in flight.
-struct Wait(Rc<RefCell<Reading>>);
-
-impl Future for Wait {
-    type Output = Option<ChainTip>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut reading = self.0.borrow_mut();
-        match reading.answer {
-            Some(tip) => Poll::Ready(tip),
-            None => {
-                reading.waiting.push(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
 }
 
 /// The reader's hold on the read in flight: its answer goes to every
@@ -245,15 +227,13 @@ struct Reader(Rc<RefCell<Reading>>);
 
 impl Reader {
     fn answer(&self, tip: Option<ChainTip>) {
-        let waiting = {
-            let mut reading = self.0.borrow_mut();
-            reading.answer = Some(tip);
-            std::mem::take(&mut reading.waiting)
-        };
-        READING.with(|r| *r.borrow_mut() = None);
-        for w in waiting {
-            w.wake();
-        }
+        self.0.borrow_mut().answer = Some(tip);
+        READING.with(|r| {
+            let mut r = r.borrow_mut();
+            if r.as_ref().is_some_and(|ours| Rc::ptr_eq(ours, &self.0)) {
+                *r = None;
+            }
+        });
     }
 }
 
@@ -263,6 +243,33 @@ impl Drop for Reader {
             self.answer(None);
         }
     }
+}
+
+/// A pause of `ms` on this request's own timer.
+#[cfg(target_arch = "wasm32")]
+async fn pause(ms: u64) {
+    worker::Delay::from(std::time::Duration::from_millis(ms)).await;
+}
+
+/// Outside the Worker, a pause yields once to the other tasks.
+#[cfg(not(target_arch = "wasm32"))]
+async fn pause(_ms: u64) {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    struct Yield(bool);
+    impl Future for Yield {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                return Poll::Ready(());
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+    Yield(false).await;
 }
 
 /// Milliseconds since the epoch.
@@ -307,10 +314,12 @@ pub fn no_older_than(tip: Option<ChainTip>, highest: Option<u32>) -> Option<Chai
 /// The mining tip at `clock`'s time (ms): the held one while it is younger than
 /// [`TIP_LIFETIME_MS`]; none while a failed read is younger than
 /// [`TIP_SILENT_MS`]; else the read in flight, which every request waiting
-/// on it shares, or one read of `headers` (two calls, bounded by
-/// [`TIP_READ_LIMIT_MS`] where they are made), held if it stands. `None`
-/// when the header service does not answer or its headers do not make a
-/// tip ([`tip_of`]). A failed read's silence is counted from when it ended.
+/// on it shares for at most [`TIP_READ_LIMIT_MS`], or one read of `headers`
+/// (two calls, bounded by [`TIP_READ_LIMIT_MS`] where they are made), held
+/// if it stands. A read in flight longer than twice the limit is not waited
+/// on (its request may have ended without answering). `None` when the
+/// header service does not answer or its headers do not make a tip
+/// ([`tip_of`]). A failed read's silence is counted from when it ended.
 pub async fn mining_tip<H: HeaderService>(
     headers: &H,
     clock: impl Fn() -> i64,
@@ -326,11 +335,25 @@ pub async fn mining_tip<H: HeaderService>(
     if silent.is_some_and(|at| (0..TIP_SILENT_MS).contains(&(now - at))) {
         return None;
     }
-    let in_flight = READING.with(|r| r.borrow().clone());
+    let fresh = |r: &Rc<RefCell<Reading>>| now - r.borrow().started < 2 * TIP_READ_LIMIT_MS as i64;
+    let in_flight = READING.with(|r| r.borrow().clone()).filter(fresh);
     if let Some(reading) = in_flight {
-        return Wait(reading).await;
+        let mut waited = 0;
+        loop {
+            if let Some(tip) = reading.borrow().answer {
+                return tip;
+            }
+            if waited >= TIP_READ_LIMIT_MS {
+                return None;
+            }
+            pause(TIP_WAIT_STEP_MS).await;
+            waited += TIP_WAIT_STEP_MS;
+        }
     }
-    let reader = Reader(Rc::new(RefCell::new(Reading::default())));
+    let reader = Reader(Rc::new(RefCell::new(Reading {
+        started: now,
+        answer: None,
+    })));
     READING.with(|r| *r.borrow_mut() = Some(reader.0.clone()));
     let tip = headers.tip_headers().await.ok().and_then(|t| tip_of(&t));
     HELD_TIP.with(|held| *held.borrow_mut() = tip.map(|tip| (tip, now)));
@@ -429,6 +452,9 @@ mod tests {
     use crate::services::chaintracker::{headers_of_hex, FallbackChainTracker, HeaderProvider};
     use bsv_sdk::block::BlockHeader;
     use std::cell::Cell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     const H: u32 = 950_000;
 

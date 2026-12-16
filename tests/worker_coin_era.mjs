@@ -3,6 +3,7 @@
 //  1. the tip's read is bounded and shared: a header service that holds its answer costs
 //     the first payment at most the time limit, the next ones nothing; a payment that only a
 //     tip settles is not judged (needsTip) meanwhile; the tip returns once the service answers;
+//     one read in flight serves every payment waiting on it;
 //  2. both doors judge with a tip no older than the payment's own proofs: a held tip one
 //     block behind a proof the payment carries, the same bytes at both doors;
 //  3. a coin whose creator the payment does not prove is judged under every era its interval
@@ -96,6 +97,8 @@ const tipAt = height => {
 // The header service: its tip (null: 404), a stall on the tip's route, the roots it carries.
 let served = null
 let stall = false
+// How long the header service holds its tip before it answers (a slow service that answers).
+let slow = 0
 let tipAsks = 0
 const rootAt = new Map()
 const outbound = async request => {
@@ -109,6 +112,7 @@ const outbound = async request => {
     // The stub holds its answer, then answers nothing.
     if (stall) { await new Promise(r => setTimeout(r, STALL_MS)); return new Response('stalled', { status: 504 }) }
     if (!served) return new Response('not found', { status: 404 })
+    if (slow) await new Promise(r => setTimeout(r, slow))
     return new Response(JSON.stringify({ status: 'success', value: { height: served.height, hash: served.hash } }), { headers: { 'content-type': 'application/json' } })
   }
   if (url.host === 'headers.test' && url.pathname === '/getHeaders') {
@@ -232,6 +236,25 @@ try {
     assert.equal(v, 'taken')
     assert.equal(tipAsks - asks, 1)
   })
+
+  // 1e. One read in flight serves every payment waiting on it: an isolate with no tip, the
+  // header service answering after 300 ms, twenty-four payments at once, each with a lock
+  // time at the tip that only a tip settles; one read, every payment judged at the tip.
+  {
+    door = await boot()
+    const H = 972000
+    served = tipAt(H)
+    slow = 300
+    await check('1e twenty-four payments at once, no tip held: one read serves them all, each judged at the tip', async () => {
+      const asks = tipAsks
+      const [vs, ms] = await timed(() => Promise.all(Array.from({ length: 24 }, (_, i) => door(i % 2 ? 'inline' : 'at rest', ordinary(H - 100, H, 0xfffffffe)))))
+      const counts = vs.reduce((m, v) => (m[v] = (m[v] || 0) + 1, m), {})
+      console.log(`  twenty-four at once, the tip read in flight: ${JSON.stringify(counts)} in ${ms} ms, ${tipAsks - asks} tip asks`)
+      assert.deepEqual(counts, { taken: 24 })
+      assert.equal(tipAsks - asks, 1)
+    })
+    slow = 0
+  }
 
   // 2. A held tip one block behind a proof the payment carries: the held tip at H, the header
   // service at H + 1, a parent proven at H + 1 and a lock time at H + 1. At rest first, then

@@ -708,14 +708,35 @@ print(json.dumps(statements))
   // one sequence not final, the same bytes inline and at rest. The header
   // service silent first: neither can be judged, refused as not judged
   // (`needsTip`). Then serving its tip and the eleven headers that end at
-  // it: the lock above the tip refused as not final, with its lock time; the
-  // lock time at the tip's height taken.
+  // it: while the server remembers the silence (src/node_word.rs
+  // TIP_SILENT_MS, 10,000 ms) a payment is still not judged, and once it is
+  // past, the lock above the tip is refused as not final, with its lock
+  // time; the lock time at the tip's height taken.
   {
     const mining = JSON.parse(readFileSync('tests/fixtures/mining_tip.json', 'utf8'))
     const differ = []
     let k = 0
     for (const served of [null, mining.tip]) {
       tipServed = served
+      if (served) {
+        const first = mining.cases.find(f => f.withTip === 'not final')
+        rootAt.set(first.height, Buffer.from(first.root, 'hex').reverse())
+        const from = Date.now()
+        const seen = []
+        for (;;) {
+          const r = await internalize({ tx: first.beef }, 'mining, the silence remembered')
+          const code = r.error && r.error.data && r.error.data.code
+          const verdict = code === 'ERR_NOT_JUDGED' ? `not judged ${r.error.data.cause}` : code === 'ERR_NOT_FINAL' ? 'not final' : `other ${JSON.stringify(r).slice(0, 300)}`
+          if (seen[seen.length - 1] !== verdict) seen.push(verdict)
+          if (verdict !== 'not judged needsTip' || Date.now() - from > 10000 + 3000) break
+        }
+        rootAt.delete(first.height)
+        say(`mining, the header service serving again: ${seen.join(', then ')} (${Date.now() - from} ms)`)
+        // The silence may have begun before this section; its end is what is pinned here
+        // (tests/worker_coin_era.mjs pins its length).
+        assert.deepEqual(seen.slice(-1), ['not final'], 'the tip returns once the silence is past')
+        assert.ok(seen.slice(0, -1).every(v => v === 'not judged needsTip'), seen.join(', '))
+      }
       for (const f of mining.cases) {
         rootAt.set(f.height, Buffer.from(f.root, 'hex').reverse())
         const beef = Buffer.from(f.beef, 'hex')
