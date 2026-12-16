@@ -56,3 +56,9 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # in-memory DB (D1 is SQLite, so semantics match). "bundled" compiles its own
 # libsqlite3 (no system dependency). Dev-only: does not touch the wasm build.
 rusqlite = { version = "0.32", features = ["bundled", "limits"] }
+
+# The tests' build of the key library is optimised: the payment doors' work
+# budget rows (tests/payment_doors_agree.rs) hash 2^31 bytes a run at each
+# door, minutes at opt-level 0. The release build is not touched.
+[profile.dev.package.bsv-rs]
+opt-level = 3

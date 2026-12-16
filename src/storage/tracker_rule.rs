@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::StorageD1;
 use crate::d1::{batch::BatchCollector, QVal, Query};
 use crate::error::{Error, Result};
-use crate::node_word::{NodeWord, NotJudged};
+use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
 
 /// An input's coin: the output it spends and the height its transaction is
 /// proven at, if it is (`None`: unproven, or not known here).
@@ -46,7 +46,9 @@ impl ScriptRefusal {
 /// The local script check of `processAction`: each input of the signed
 /// transaction `raw_tx` against its coin, by the library's one-input door
 /// under the node's `word` of the spend's era and the coin's, and this
-/// server's two budgets ([`NodeWord::input_rules`]), each input once. Absent
+/// server's budgets ([`NodeWord::input_rules`]), each input once, its work
+/// charged to the transaction's total by the library's own rule
+/// ([`SCRIPT_WORK_BUDGET`]'s `charge`). Absent
 /// input context (a coin per input, a coin's amount, bytes that are one
 /// transaction) is no verdict.
 pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<ScriptRefusal> {
@@ -54,6 +56,7 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
     if tx.input_count() == 0 || coins.len() != tx.input_count() {
         return None;
     }
+    let mut total = 0;
     for (vin, coin) in coins.iter().enumerate() {
         let satoshis = coin.output.satoshis?;
         let rules = match word.input_rules(coin.proven_height) {
@@ -67,7 +70,19 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
         };
         let lock = coin.output.locking_script.to_binary();
         match tx.verify_input(vin, &lock, satoshis, &rules) {
-            Ok(_) => {}
+            Ok(done) => {
+                let charged = SCRIPT_WORK_BUDGET.charge(
+                    &mut total,
+                    u32::try_from(vin).ok()?,
+                    done.work_spent,
+                );
+                if let Err(cause) = charged {
+                    return Some(ScriptRefusal::NotJudged {
+                        input: vin,
+                        not_judged: NotJudged::of(&cause),
+                    });
+                }
+            }
             Err(InputRefusal::Invalid(e)) => {
                 return Some(ScriptRefusal::Fails(format!("input {vin}: {}", e.message)))
             }

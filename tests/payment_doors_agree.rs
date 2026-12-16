@@ -11,8 +11,10 @@
 //!   `ChainParams::word_for_input(Word::Standard, tip + 1, source height)`
 //!   (the latest era the parameters know with no tip), each input of every
 //!   unproven transaction judged under it by the library's one-input door,
-//!   at this server's two budgets (8,000,000 bytes of stack, 64,000,000 units
-//!   of work per input), a spend or a coin from before Genesis and a run past
+//!   at this server's budgets (8,000,000 bytes of stack; the record's 2^31
+//!   units of work per input and for each unproven transaction's total,
+//!   charged by the library's `WorkBudget`), a spend or a coin from before
+//!   Genesis and a run past
 //!   a budget not judged, an output of the pay-to-script-hash shape refused
 //!   after Genesis (the node's transaction check), and a transaction the BEEF
 //!   proves not run.
@@ -31,7 +33,7 @@ use bsv_sdk::primitives::ec::PrivateKey;
 use bsv_sdk::primitives::hash::hash160;
 use bsv_sdk::script::Word;
 use bsv_sdk::transaction::beef_stream::ChainTip;
-use bsv_sdk::transaction::{verify_input, InputRefusal, InputRules};
+use bsv_sdk::transaction::{verify_input, InputRefusal, InputRules, WorkBudget};
 use rust_wallet_infra::beef_at_rest::{
     read_at_rest, IMMATURE_COINBASE_CODE, NOT_FINAL_CODE, NOT_JUDGED_CODE, SPEND_REFUSED_CODE,
 };
@@ -54,8 +56,15 @@ const SATS: u64 = 10_000;
 const MTP: u32 = 1_700_000_000;
 /// The owner's stack-memory figure for both payment doors (2026-12-09).
 const MEMORY_BUDGET: usize = 8_000_000;
-/// The work figure both payment doors name, per input.
-const WORK_BUDGET: u64 = 64_000_000;
+/// The stack's recorded work figure (its keeper's reading of 2026-12-16,
+/// from the owner's rulings of 2026-10-29 and 10-30): 2^31 units an input,
+/// and the same figure for an unproven transaction's total, the node's own
+/// bound for a non-standard transaction's validation.
+const RECORD_WORK: u64 = 1 << 31;
+/// The node's work budget, as the record states it.
+const WORK_BUDGET: WorkBudget = WorkBudget::new()
+    .with_per_input(Some(RECORD_WORK))
+    .with_per_transaction(Some(RECORD_WORK));
 
 // =============================================================================
 // Verdicts
@@ -536,6 +545,7 @@ fn node(b: &Built, tip: Option<u32>) -> V {
                 }
             }
         }
+        let mut total = 0;
         for (i, (lock, height, _)) in coins.iter().enumerate() {
             let Ok(word) = chain.word_for_input(Word::Standard, spend_height, *height) else {
                 return V::NotJudged;
@@ -543,9 +553,16 @@ fn node(b: &Built, tip: Option<u32>) -> V {
             let rules = InputRules::under(word)
                 .unwrap()
                 .with_memory_limit(MEMORY_BUDGET)
-                .with_work_limit(WORK_BUDGET);
+                .with_work_limit(WORK_BUDGET.per_input.unwrap());
             match verify_input(lock, SATS, tx, i, &rules) {
-                Ok(_) => {}
+                Ok(done) => {
+                    if WORK_BUDGET
+                        .charge(&mut total, i as u32, done.work_spent)
+                        .is_err()
+                    {
+                        return V::NotJudged;
+                    }
+                }
                 Err(InputRefusal::Declined(_)) => return V::NotJudged,
                 Err(_) => return V::Refused,
             }
@@ -896,22 +913,6 @@ fn rows() -> Vec<Case> {
             element_then_false(MEMORY_BUDGET - STACK_ELEMENT_OVERHEAD + 1),
             Unlock::Bytes(Vec::new()),
         ),
-        case(
-            "b",
-            "63 MB hashed, within the work budget",
-            2,
-            p.clone(),
-            hashing(63),
-            Unlock::Bytes(Vec::new()),
-        ),
-        case(
-            "b",
-            "64 MB hashed, past the work budget",
-            2,
-            p.clone(),
-            hashing(64),
-            Unlock::Bytes(Vec::new()),
-        ),
     ]
 }
 
@@ -940,15 +941,181 @@ fn element_then_false(size: usize) -> Vec<u8> {
     lock
 }
 
-/// `<1,000,000 bytes> (OP_DUP OP_SHA256 OP_DROP) x megabytes OP_DROP OP_1`:
-/// `megabytes` million bytes hashed, then true.
-fn hashing(megabytes: usize) -> Vec<u8> {
-    let mut lock = push(&vec![0x42; 1_000_000]);
-    for _ in 0..megabytes {
+// =============================================================================
+// The work budget: the record's figure at every door
+// =============================================================================
+
+/// The element the budget's rows hash: 2 MiB, so an element and its copy sit
+/// inside the memory budget, and 1,024 hashes of it are 2^31 bytes.
+const HASHED: usize = 1 << 21;
+
+/// `OP_1 <2 MiB> OP_NUM2BIN`, then `OP_DUP OP_SHA256 OP_DROP` `times` times,
+/// then `OP_DROP OP_1`: `times` x 2 MiB hashed, and some 3 x `times` opcodes
+/// reached (the library's unit: one per opcode reached, plus each byte
+/// hashed).
+fn hashed(times: usize) -> Vec<u8> {
+    let mut lock = vec![0x51];
+    push_num(&mut lock, HASHED);
+    lock.push(0x80);
+    for _ in 0..times {
         lock.extend_from_slice(&[0x76, 0xa8, 0x75]);
     }
     lock.extend_from_slice(&[0x75, 0x51]);
     lock
+}
+
+/// A payment whose two inputs each spend a proven coin locked by
+/// `hashed(times)`, unlocked by nothing.
+fn two_inputs(times: usize) -> Built {
+    let lock = hashed(times);
+    let parent = raw_tx(
+        1,
+        &[([0xAB; 32], 0, Vec::new())],
+        &[lock.clone(), lock.clone(), vec![0x51]],
+    );
+    let pid = id(&parent);
+    let bumps = vec![bump_of(u64::from(NOW), pid)];
+    let mut entries = vec![Entry::Proven(0, parent)];
+    let input_beef = beef(V2, &bumps, &entries);
+    let subject = raw_tx(
+        2,
+        &[(pid, 0, Vec::new()), (pid, 1, Vec::new())],
+        &[vec![0x51]],
+    );
+    entries.push(Entry::Raw(subject.clone()));
+    Built {
+        bytes: atomic(id(&subject), &beef(V2, &bumps, &entries)),
+        unproven: vec![(
+            subject.clone(),
+            vec![(lock.clone(), Some(NOW), false), (lock, Some(NOW), false)],
+        )],
+        parent: pid,
+        input_beef,
+        subject,
+    }
+}
+
+/// The inline door's verdict and its words.
+fn inline_words(b: &Built) -> (V, String) {
+    match block_on(inline_script_check(
+        &b.bytes,
+        "the subject",
+        &NodeWord::at(None),
+    )) {
+        Ok(()) => (V::Taken, String::new()),
+        Err(Error::Refused { data, message }) => (V::of_data(Some(&data)), message),
+        Err(e) => panic!("the inline door: {e}"),
+    }
+}
+
+/// `processAction`'s check (as [`process`]) and its words.
+fn process_words(b: &Built) -> (V, String) {
+    use bsv_sdk::script::LockingScript;
+    use bsv_sdk::transaction::TransactionOutput;
+    use rust_wallet_infra::storage::tracker_rule::{
+        mining_refusal, script_refusal, Coin as Stored, ScriptRefusal,
+    };
+    let word = NodeWord::at(None);
+    match block_on(mining_refusal(&b.input_beef, &b.subject, &word)) {
+        Ok(()) => {}
+        Err(Error::Refused { data, message }) => return (V::of_data(Some(&data)), message),
+        Err(e) => panic!("processAction: {e}"),
+    }
+    let (_, coins) = b.unproven.last().unwrap();
+    let coins: Vec<Stored> = coins
+        .iter()
+        .map(|(lock, height, _)| Stored {
+            output: TransactionOutput::new(SATS, LockingScript::from_binary(lock).unwrap()),
+            proven_height: *height,
+        })
+        .collect();
+    match script_refusal(&word, &b.subject, &coins) {
+        None => (V::Taken, String::new()),
+        Some(r @ ScriptRefusal::Fails(_)) => (V::Refused, r.words()),
+        Some(r @ ScriptRefusal::NotJudged { .. }) => (V::NotJudged, r.words()),
+    }
+}
+
+/// The work budget at both payment doors and at `processAction`'s check is
+/// the record's: 2^31 units an input (a spend within it taken, one past it
+/// not judged by the per-input bound, stopped as it runs), and 2^31 units
+/// for a transaction's total (two inputs each within it, together past it,
+/// not judged by the transaction's bound). Each refusal's words name the
+/// bound that stopped it and its figure, so a door that drops either bound,
+/// or names another figure, fails here.
+#[test]
+fn the_work_budget_is_the_records_figure() {
+    // The per-input bound's words name the figure but not the transaction's
+    // bound; the transaction's bound names itself and the figure.
+    let figure = format!("budget {RECORD_WORK}");
+    let per_tx = format!("exceeded transaction work budget {RECORD_WORK} units");
+    let per_input = (figure.as_str(), Some("transaction work budget"));
+    let total = (per_tx.as_str(), None);
+    let rows: Vec<(&str, Built, V, Option<(&str, Option<&str>)>)> = vec![
+        (
+            "one input, 1,023 x 2 MiB hashed: within 2^31",
+            build(&case(
+                "w",
+                "",
+                2,
+                Coin::Proven(NOW),
+                hashed(1023),
+                Unlock::Bytes(Vec::new()),
+            )),
+            V::Taken,
+            None,
+        ),
+        (
+            "one input, 1,024 x 2 MiB hashed: past 2^31",
+            build(&case(
+                "w",
+                "",
+                2,
+                Coin::Proven(NOW),
+                hashed(1024),
+                Unlock::Bytes(Vec::new()),
+            )),
+            V::NotJudged,
+            Some(per_input),
+        ),
+        (
+            "two inputs, 600 x 2 MiB hashed each: each within, the total past",
+            two_inputs(600),
+            V::NotJudged,
+            Some(total),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (row, b, want, words) in &rows {
+        let n = node(b, None);
+        let (r, r_words) = at_rest(b, None);
+        let sites = [
+            ("inline", inline_words(b)),
+            ("at rest", (r, r_words)),
+            ("processAction", process_words(b)),
+        ];
+        println!("WORK {row:<66} | node {}", n.word());
+        if n != *want {
+            wrong.push(format!("{row}: the node {}", n.word()));
+        }
+        for (site, (v, said)) in &sites {
+            println!(
+                "WORK {row:<66} | {site:<13} {:<10} | {}",
+                v.word(),
+                said.chars().take(160).collect::<String>()
+            );
+            let named = words.is_none_or(|(has, lacks)| {
+                said.contains(has) && lacks.is_none_or(|l| !said.contains(l))
+            });
+            if v != want || !named {
+                wrong.push(format!("{row}: {site} {} ({said})", v.word()));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the work budget is not the record's: {wrong:#?}"
+    );
 }
 
 #[test]

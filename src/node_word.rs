@@ -33,7 +33,7 @@ use std::cell::RefCell;
 use bsv_sdk::block::{median_time_past, ChainParams, HeaderLink};
 use bsv_sdk::script::{NotJudgedCause, ScriptFlags, ScriptResource, ScriptResourceLimit, Word};
 use bsv_sdk::transaction::beef_stream::ChainTip;
-use bsv_sdk::transaction::{AsyncStreamVerifier, InputRules};
+use bsv_sdk::transaction::{AsyncStreamVerifier, InputRules, WorkBudget};
 
 use crate::services::chaintracker::{HeaderService, TipHeaders, MEDIAN_SPAN};
 
@@ -45,11 +45,25 @@ use crate::services::chaintracker::{HeaderService, TipHeaders, MEDIAN_SPAN};
 /// pass it is not judged, and the payment is refused as not judged.
 pub const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
 
-/// The work budget of a payment's scripts, per input, in the library's units
-/// (`Spend::work_spent`: one per reached opcode, plus each byte hashed). A
-/// run that would pass it is not judged, and the payment is refused as not
-/// judged.
-pub const SCRIPT_WORK_BUDGET: u64 = 64_000_000;
+/// The stack's recorded work figure, in the library's units
+/// (`Spend::work_spent`: one per opcode reached, plus each byte fed to a
+/// hash): 2^31 units, the node's own bound for validating a non-standard
+/// transaction, as the stack's record reads it. The record (its keeper's reading
+/// of 2026-12-16, from the owner's rulings of 2026-10-29 and 10-30) holds it
+/// at the doors for one input and for one transaction's total alike, so it
+/// is one figure, named once and used for both bounds of
+/// [`SCRIPT_WORK_BUDGET`]: the two cannot drift apart.
+pub const SCRIPT_WORK_FIGURE: u64 = 1 << 31;
+
+/// The work budget of a payment's scripts: the library's own type, with
+/// [`SCRIPT_WORK_FIGURE`] for each input (stopped as it runs) and for each
+/// unproven transaction's total (charged after each input, in order, by the
+/// library's `WorkBudget::charge`). A run that would pass either is not
+/// judged (`workBudget`), and the payment is refused as not judged: never
+/// as invalid, never taken.
+pub const SCRIPT_WORK_BUDGET: WorkBudget = WorkBudget::new()
+    .with_per_input(Some(SCRIPT_WORK_FIGURE))
+    .with_per_transaction(Some(SCRIPT_WORK_FIGURE));
 
 /// The chain's parameters and the mining tip a payment is judged at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,22 +105,26 @@ impl NodeWord {
         self.tip
     }
 
-    /// The library's stream verifier under this word and both budgets: the
+    /// The library's stream verifier under this word and the budgets: the
     /// chain's parameters (the library resolves the standard word of the
     /// spend's era and each coin's from them, and from the tracker's tip), the
-    /// memory budget and the work budget, each named here.
+    /// memory budget, and both bounds of the work budget (an input's and an
+    /// unproven transaction's total), each named here.
     #[must_use]
     pub fn verifier(&self) -> AsyncStreamVerifier {
         let mut verifier = AsyncStreamVerifier::new(None)
             .with_chain_params(self.chain.clone())
-            .with_work_budget(Some(SCRIPT_WORK_BUDGET));
+            .with_work_budget(SCRIPT_WORK_BUDGET.per_input)
+            .with_transaction_work_budget(SCRIPT_WORK_BUDGET.per_transaction);
         verifier.set_memory_limit(Some(SCRIPT_MEMORY_BUDGET));
         verifier
     }
 
     /// The library's one-input door's rules for an input whose coin was
     /// proven at `source_height` (`None`: unproven, or not known): the word
-    /// [`Self::for_input`] resolves, and both budgets.
+    /// [`Self::for_input`] resolves, the memory budget and the work budget's
+    /// per-input bound. The transaction's total is the caller's to charge,
+    /// with [`SCRIPT_WORK_BUDGET`]'s `charge`, once per input in order.
     ///
     /// # Errors
     /// [`NotJudged`]: the library's [`NotJudgedCause`], as
@@ -119,9 +137,11 @@ impl NodeWord {
             cause: OTHER,
             detail: e.to_string(),
         })?;
-        Ok(rules
-            .with_memory_limit(SCRIPT_MEMORY_BUDGET)
-            .with_work_limit(SCRIPT_WORK_BUDGET))
+        let rules = rules.with_memory_limit(SCRIPT_MEMORY_BUDGET);
+        Ok(match SCRIPT_WORK_BUDGET.per_input {
+            Some(units) => rules.with_work_limit(units),
+            None => rules,
+        })
     }
 
     /// The word for one input of an unmined spend whose coin was proven at
@@ -237,7 +257,7 @@ pub struct NotJudged {
 
 /// `data.cause` of a coin or a spend from before Genesis.
 pub const BEFORE_GENESIS: &str = "beforeGenesis";
-/// `data.cause` of a run that would pass [`SCRIPT_WORK_BUDGET`].
+/// `data.cause` of a run that would pass either bound of [`SCRIPT_WORK_BUDGET`].
 pub const WORK_BUDGET: &str = "workBudget";
 /// `data.cause` of a run that would pass [`SCRIPT_MEMORY_BUDGET`].
 pub const MEMORY_BUDGET: &str = "memoryBudget";

@@ -45,10 +45,18 @@ are named by their program and their date, and the manifest then read 0.1.0.
   the standard word applies its rules (minimal pushes, a clean stack, a
   null dummy, upgradable no-ops, the number-length policy and the rest)
   to every spend the BEEF does not prove.
-- **Two budgets, the same at both doors and named in each call**: 8,000,000
-  bytes of stack per input, and 64,000,000 units of work per input (an
-  opcode reached or a byte hashed; the most an input of the stored
-  production bundles spends is 14,660).
+- **The budgets, the same at both doors and at `processAction`'s check, and
+  named in each call**: 8,000,000 bytes of stack per input; and a work
+  budget, in units of an opcode reached or a byte fed to a hash, of
+  2,147,483,648 (2^31) units for one input and the same figure for the total
+  of one transaction's inputs (bsv-rs's `WorkBudget`, both bounds,
+  `node_word::SCRIPT_WORK_BUDGET`). A caller meets them so: an input whose
+  run would pass 2^31 units is stopped there, and a transaction whose inputs
+  together pass 2^31 units is stopped after the input that crosses it; either
+  is refused `ERR_NOT_JUDGED`, `cause: "workBudget"`, naming the transaction
+  and that input, never as invalid and never taken. The figure is the
+  node's own bound for validating a non-standard transaction; the most an
+  input of the stored production bundles spends is 14,660 units.
 - **A refusal carries a typed member** at both doors, beside its text,
   `-32602`, `parameter: "tx"`, so a caller tells the refusals apart by the
   member alone:
