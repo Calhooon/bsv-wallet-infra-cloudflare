@@ -14,10 +14,26 @@ are named by their program and their date, and the manifest then read 0.1.0.
   chain's parameters and the mining tip, which resolves the standard word
   of the spend's era (the tip plus one; with no tip, the latest era the
   parameters know) and each coin's
-  bits of the height its BUMP proves it at; an unproven coin takes the
-  spend's era. One place builds the parameters and names the two budgets
-  (`src/node_word.rs`). The same payment gets the same verdict at both
-  doors, and it is the node's.
+  bits of the height its BUMP proves it at. One place builds the
+  parameters and names the two budgets (`src/node_word.rs`). The same
+  payment gets the same verdict at both doors, and it is the node's.
+- **An unproven coin's era is an interval, and each era it can lie in is
+  read** (`src/coin_era.rs`). Its floor is the highest height its
+  creator's ancestry in the BEEF proves (a proven creator's own height; an
+  unproven creator's, the highest its own inputs' creators give, followed
+  back); its ceiling is the spend's era, never below the floor. A coin
+  whose interval is one era is read once, as before. One whose interval
+  spans eras is read in each, by bsv-rs's one-input door at that era's
+  first height, beside the stream verifier's reading in the spend's era:
+  every reading passes, taken; every reading fails, `ERR_SPEND_REFUSED`;
+  the readings differ, `ERR_NOT_JUDGED` with `cause: "coinEraUnsettled"`,
+  whose cure is to present the creator's proof, or to present the payment
+  again once the creator is mined; an interval that reaches before
+  Genesis (no proven ancestry at all), `ERR_NOT_JUDGED`, `cause:
+  "beforeGenesis"`, cured by the creator's proof. A floor is taken only
+  from a root checked against the header service before the payment is
+  accepted, never from the proof of a 64-byte transaction, and not at all
+  where `BEEF_VERIFICATION` is not strict.
 - **Finality and a coinbase's maturity are judged as the node judges them,
   at the mining tip**: a lock time against the tip's height plus one, or
   against the tip's median time past for a time lock, when a sequence is
@@ -32,7 +48,16 @@ are named by their program and their date, and the manifest then read 0.1.0.
   interval), in the isolate's memory, and ended sooner when the server
   learns of a header above it (a root the header client confirms,
   `node_word::saw_header_at`). A cold payment makes two calls for it, a
-  warm one none. A tip that lags judges a lock time and a coinbase's depth
+  warm one none. **The tip is never older than the payment's own proofs**:
+  both doors check the BEEF's roots first, a root above the held tip ends
+  that tip, and only then is the tip taken; a tip still below the highest
+  height the payment proves is lifted to it. **The tip's read is bounded
+  and shared**: its two calls together have
+  `node_word::TIP_READ_LIMIT_MS` (1,500 ms), past which there is no tip;
+  one read in flight serves every payment waiting on it; a read that ends
+  with no tip is remembered for `node_word::TIP_SILENT_MS` (10,000 ms), in
+  which no payment asks again and every payment meets the header service
+  as silent; no tip past its age is ever kept. A tip that lags judges a lock time and a coinbase's depth
   more strictly, never less. When the header service does not answer, or
   answers fewer than eleven linked headers, there is no tip: a payment with
   lock time 0 or every sequence final and no coinbase spend is judged as
@@ -61,7 +86,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
   is 14,660 units.
 - **A refusal carries a typed member** at both doors, beside its text,
   `-32602`, `parameter: "tx"`, so a caller tells the refusals apart by the
-  member alone:
+  member alone. The contract a client keys on is `data.code` and, for
+  `ERR_NOT_JUDGED`, `data.cause`; the message's prose is not a contract
+  and may change:
   - `data: { code: "ERR_SPEND_REFUSED", txid, input }`: the node's word
     refuses a spend (a script fails, or the transaction pays a P2SH output,
     creates value, or spends an output not there);
@@ -72,7 +99,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
     an input spends a coinbase output not matured for the next block;
   - `data: { code: "ERR_NOT_JUDGED", cause, txid, input }`: the server did
     not judge the spend, and refuses it: `cause` `beforeGenesis` (a coin or
-    a spend from before Genesis), `memoryBudget` or `workBudget` (a run
+    a spend from before Genesis, or an unproven coin whose era can lie
+    before it), `coinEraUnsettled` (an unproven coin read differently in
+    the eras it can lie in), `memoryBudget` or `workBudget` (a run
     that would pass a budget), `needsTip` (a lock time or a coinbase's
     maturity, which only a mining tip judges, with the header service
     silent).
@@ -138,6 +167,17 @@ are named by their program and their date, and the manifest then read 0.1.0.
   taken; a P2SH output, a coin's era by its input BEEF and a failing script
   refused before any write; a coin from before Genesis sent, with an input
   BEEF and with none, and after a client's failed post kept as it was.
+- `tests/coin_era_doors.rs`: the rule for a coin's era on every row of the
+  stack's coin-era vectors (`tests/fixtures/coin-era-vectors.json`), and
+  those rows through both doors; an unproven parent over old coins with a
+  lock only the newer era passes, an honest chain over a newer coin, an
+  honest key-hash parent over old coins; and a property over a coin of
+  every true height in its interval, where the doors never take what the
+  node at that height refuses.
+- `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
+  its limit, one read shared by concurrent payments, a silent header
+  service remembered and asked again, a proof above the held tip at both
+  doors, and the coin-era rows at both doors.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 

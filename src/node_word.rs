@@ -6,9 +6,12 @@
 //! standard word, the word bsv-rs names for a live wallet door (its
 //! `docs/CONTRACTS.md`). The transaction's flags follow the spend's era: the
 //! mining tip plus one for an unmined spend, or with no tip the latest era the
-//! parameters know. The two coin bits follow the coin's own proven height,
-//! and an unproven coin takes the spend's era. A spend or a coin from before
-//! Genesis has no word here, and a door refuses it.
+//! parameters know. The two coin bits follow the coin's own proven height.
+//! An unproven coin's era is an interval (`crate::coin_era`): from the
+//! highest height its creator's own proven ancestry gives, to the spend's
+//! era. Each era it can lie in is read, and the payment doors take it only
+//! when every reading passes. A spend or a coin from before Genesis has no
+//! word here, and a door refuses it.
 //!
 //! [`NodeWord::of_this_server`] is the one place this server builds it, and
 //! the two budgets below are the only figures of the server's own in a
@@ -24,12 +27,20 @@
 //! and the median time past of the eleven headers that end at it, the median
 //! by the library's own function. One read serves many payments: the tip is
 //! held in the isolate's memory for [`TIP_LIFETIME_MS`] and ended sooner by
-//! a newer header the server learns of ([`saw_header_at`]). With no tip (the
+//! a newer header the server learns of ([`saw_header_at`]). The read is
+//! bounded by [`TIP_READ_LIMIT_MS`], one read in flight serves every request
+//! waiting on it, and a read that ends with no tip is not asked again for
+//! [`TIP_SILENT_MS`]. A payment's tip is never below a height its own
+//! checked proofs give ([`no_older_than`]). With no tip (the
 //! header service silent, or fewer than eleven linked headers) a lock time
 //! or a coinbase's maturity the verifier cannot settle is not judged: a
 //! payment door refuses it as such, and `processAction` sends it.
 
 use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 use bsv_sdk::block::{median_time_past, ChainParams, HeaderLink};
 use bsv_sdk::script::{NotJudgedCause, ScriptFlags, ScriptResource, ScriptResourceLimit, Word};
@@ -79,7 +90,7 @@ impl NodeWord {
     /// take their word here.
     pub async fn of_this_server<H: HeaderService>(headers: Option<&H>) -> Self {
         Self::at(match headers {
-            Some(h) => mining_tip(h, now_ms()).await,
+            Some(h) => mining_tip(h, now_ms).await,
             None => None,
         })
     }
@@ -173,15 +184,90 @@ impl NodeWord {
 /// chain by at most this, and a lagging tip judges a lock time and a
 /// coinbase's depth more strictly, never less. The value ends sooner when
 /// the server learns of a header above it ([`saw_header_at`]); past this
-/// age it is never used, and a failed read leaves no tip.
+/// age it is never used. A judgment never uses a tip below the highest
+/// height the payment itself proves ([`no_older_than`]).
 pub const TIP_LIFETIME_MS: i64 = 60_000;
+
+/// The time limit of one read of the tip, in milliseconds: both calls to the
+/// header service together, raced against a delay as the broadcaster's
+/// client races its own (`crate::services::chaintracker`). Past it there is
+/// no tip: what only a tip settles (a lock time, a coinbase's depth) is not
+/// judged (`needsTip`), and every other payment is judged as with a tip.
+pub const TIP_READ_LIMIT_MS: u64 = 1_500;
+
+/// How long a failed or timed-out read of the tip is remembered, in
+/// milliseconds: in that time no payment asks again and each is judged with
+/// no tip, so a silent header service costs the first payment the time limit
+/// and the next ones nothing. Only the fact "no answer just now" is kept,
+/// never a stale tip.
+pub const TIP_SILENT_MS: i64 = 10_000;
 
 thread_local! {
     /// The tip held in this isolate, and when it was read (ms since epoch).
     static HELD_TIP: RefCell<Option<(ChainTip, i64)>> = const { RefCell::new(None) };
+    /// When the last read failed or timed out (ms since epoch).
+    static SILENT_SINCE: RefCell<Option<i64>> = const { RefCell::new(None) };
+    /// The read in flight in this isolate, which every request waiting on a
+    /// tip shares.
+    static READING: RefCell<Option<Rc<RefCell<Reading>>>> = const { RefCell::new(None) };
 }
 
-fn now_ms() -> i64 {
+/// A read of the tip in flight: its answer once it is in, and the requests
+/// waiting on it.
+#[derive(Default)]
+struct Reading {
+    answer: Option<Option<ChainTip>>,
+    waiting: Vec<Waker>,
+}
+
+/// A request's wait on the read in flight.
+struct Wait(Rc<RefCell<Reading>>);
+
+impl Future for Wait {
+    type Output = Option<ChainTip>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut reading = self.0.borrow_mut();
+        match reading.answer {
+            Some(tip) => Poll::Ready(tip),
+            None => {
+                reading.waiting.push(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// The reader's hold on the read in flight: its answer goes to every
+/// request waiting on it, and a read abandoned (its request ended) answers
+/// them no tip.
+struct Reader(Rc<RefCell<Reading>>);
+
+impl Reader {
+    fn answer(&self, tip: Option<ChainTip>) {
+        let waiting = {
+            let mut reading = self.0.borrow_mut();
+            reading.answer = Some(tip);
+            std::mem::take(&mut reading.waiting)
+        };
+        READING.with(|r| *r.borrow_mut() = None);
+        for w in waiting {
+            w.wake();
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if self.0.borrow().answer.is_none() {
+            self.answer(None);
+        }
+    }
+}
+
+/// Milliseconds since the epoch.
+#[must_use]
+pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -196,24 +282,61 @@ pub fn saw_header_at(height: u32) {
     });
 }
 
-/// Forget the held tip (a test's fresh isolate).
+/// Forget the held tip and a remembered silence (a test's fresh isolate).
 pub fn forget_tip() {
     HELD_TIP.with(|held| *held.borrow_mut() = None);
+    SILENT_SINCE.with(|s| *s.borrow_mut() = None);
 }
 
-/// The mining tip at `now` (ms): the held one while it is younger than
-/// [`TIP_LIFETIME_MS`], else one read of `headers` (two calls), held if it
-/// stands. `None` when the header service does not answer or its headers do
-/// not make a tip ([`tip_of`]).
-pub async fn mining_tip<H: HeaderService>(headers: &H, now: i64) -> Option<ChainTip> {
+/// `tip`, never below `highest`, the highest checked height a payment
+/// proves: the header service holds a block there, so the chain's tip is at
+/// least that high. The median time past stays the tip's (an older one
+/// judges a time lock more strictly, never less). No tip stays none.
+#[must_use]
+pub fn no_older_than(tip: Option<ChainTip>, highest: Option<u32>) -> Option<ChainTip> {
+    match (tip, highest) {
+        (Some(t), Some(h)) if h > t.height => {
+            let mut lifted = t;
+            lifted.height = h;
+            Some(lifted)
+        }
+        _ => tip,
+    }
+}
+
+/// The mining tip at `clock`'s time (ms): the held one while it is younger than
+/// [`TIP_LIFETIME_MS`]; none while a failed read is younger than
+/// [`TIP_SILENT_MS`]; else the read in flight, which every request waiting
+/// on it shares, or one read of `headers` (two calls, bounded by
+/// [`TIP_READ_LIMIT_MS`] where they are made), held if it stands. `None`
+/// when the header service does not answer or its headers do not make a
+/// tip ([`tip_of`]). A failed read's silence is counted from when it ended.
+pub async fn mining_tip<H: HeaderService>(
+    headers: &H,
+    clock: impl Fn() -> i64,
+) -> Option<ChainTip> {
+    let now = clock();
     let held = HELD_TIP.with(|held| *held.borrow());
     if let Some((tip, at)) = held {
         if (0..TIP_LIFETIME_MS).contains(&(now - at)) {
             return Some(tip);
         }
     }
+    let silent = SILENT_SINCE.with(|s| *s.borrow());
+    if silent.is_some_and(|at| (0..TIP_SILENT_MS).contains(&(now - at))) {
+        return None;
+    }
+    let in_flight = READING.with(|r| r.borrow().clone());
+    if let Some(reading) = in_flight {
+        return Wait(reading).await;
+    }
+    let reader = Reader(Rc::new(RefCell::new(Reading::default())));
+    READING.with(|r| *r.borrow_mut() = Some(reader.0.clone()));
     let tip = headers.tip_headers().await.ok().and_then(|t| tip_of(&t));
     HELD_TIP.with(|held| *held.borrow_mut() = tip.map(|tip| (tip, now)));
+    let ended = clock();
+    SILENT_SINCE.with(|s| *s.borrow_mut() = if tip.is_none() { Some(ended) } else { None });
+    reader.answer(tip);
     tip
 }
 
@@ -385,21 +508,24 @@ mod tests {
             asked: Cell::new(0),
         };
         let at = 1_000_000;
-        assert_eq!(block_on(mining_tip(&served, at)), Some(ChainTip::new(H, 5)));
         assert_eq!(
-            block_on(mining_tip(&served, at + TIP_LIFETIME_MS - 1)),
+            block_on(mining_tip(&served, || at)),
+            Some(ChainTip::new(H, 5))
+        );
+        assert_eq!(
+            block_on(mining_tip(&served, || at + TIP_LIFETIME_MS - 1)),
             Some(ChainTip::new(H, 5))
         );
         assert_eq!(served.asked.get(), 1, "a warm tip asks nothing");
         // Past its lifetime the tip is read again.
-        block_on(mining_tip(&served, at + TIP_LIFETIME_MS));
+        block_on(mining_tip(&served, || at + TIP_LIFETIME_MS));
         assert_eq!(served.asked.get(), 2);
         // A header at the tip's height does not end it; one above does.
         saw_header_at(H);
-        block_on(mining_tip(&served, at + TIP_LIFETIME_MS + 1));
+        block_on(mining_tip(&served, || at + TIP_LIFETIME_MS + 1));
         assert_eq!(served.asked.get(), 2);
         saw_header_at(H + 1);
-        block_on(mining_tip(&served, at + TIP_LIFETIME_MS + 2));
+        block_on(mining_tip(&served, || at + TIP_LIFETIME_MS + 2));
         assert_eq!(served.asked.get(), 3);
         forget_tip();
     }
@@ -415,12 +541,96 @@ mod tests {
             answer: None,
             asked: Cell::new(0),
         };
-        assert!(block_on(mining_tip(&good, 0)).is_some());
+        assert!(block_on(mining_tip(&good, || 0)).is_some());
         // Past the lifetime, a silent service: no tip, not the old one.
-        assert_eq!(block_on(mining_tip(&silent, TIP_LIFETIME_MS)), None);
-        assert_eq!(block_on(mining_tip(&silent, TIP_LIFETIME_MS + 1)), None);
-        assert_eq!(silent.asked.get(), 2, "a failed read holds nothing");
+        let failed_at = TIP_LIFETIME_MS;
+        assert_eq!(block_on(mining_tip(&silent, || failed_at)), None);
+        // The silence is remembered: no payment asks again within it.
+        assert_eq!(block_on(mining_tip(&silent, || failed_at + 1)), None);
+        assert_eq!(
+            block_on(mining_tip(&good, || failed_at + TIP_SILENT_MS - 1)),
+            None
+        );
+        assert_eq!((silent.asked.get(), good.asked.get()), (1, 1));
+        // Past it, the service is asked again, and its tip returns.
+        assert!(block_on(mining_tip(&good, || failed_at + TIP_SILENT_MS)).is_some());
+        assert_eq!(good.asked.get(), 2);
         forget_tip();
+    }
+
+    /// A header service whose answer waits until released.
+    struct Held {
+        answer: TipHeaders,
+        asked: Cell<u32>,
+        open: std::rc::Rc<Cell<bool>>,
+    }
+
+    struct Until(std::rc::Rc<Cell<bool>>);
+
+    impl Future for Until {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0.get() {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    impl HeaderService for Held {
+        async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn tip_headers(&self) -> Result<TipHeaders, String> {
+            self.asked.set(self.asked.get() + 1);
+            Until(self.open.clone()).await;
+            Ok(self.answer.clone())
+        }
+    }
+
+    #[test]
+    fn one_read_in_flight_serves_every_request_waiting_on_it() {
+        forget_tip();
+        let open = std::rc::Rc::new(Cell::new(false));
+        let held = Held {
+            answer: chain([5; 11]),
+            asked: Cell::new(0),
+            open: open.clone(),
+        };
+        let tips = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let first = mining_tip(&held, || 0);
+                let second = mining_tip(&held, || 1);
+                let third = mining_tip(&held, || 2);
+                let release = async {
+                    open.set(true);
+                };
+                let (a, b, c, ()) = futures_util::join!(first, second, third, release);
+                [a, b, c]
+            });
+        assert_eq!(held.asked.get(), 1, "one read, three requests");
+        assert!(tips.iter().all(|t| *t == Some(ChainTip::new(H, 5))));
+        forget_tip();
+    }
+
+    #[test]
+    fn a_tip_is_never_below_a_height_the_payment_proves() {
+        let tip = Some(ChainTip::new(H, 5));
+        assert_eq!(
+            no_older_than(tip, Some(H + 1)).map(|t| t.height),
+            Some(H + 1)
+        );
+        assert_eq!(
+            no_older_than(tip, Some(H + 1)).map(|t| t.median_time_past),
+            Some(5)
+        );
+        assert_eq!(no_older_than(tip, Some(H - 1)), tip);
+        assert_eq!(no_older_than(tip, None), tip);
+        assert_eq!(no_older_than(None, Some(H)), None);
     }
 
     #[test]

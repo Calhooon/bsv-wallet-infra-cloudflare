@@ -48,7 +48,8 @@ use bsv_sdk::script::Word;
 use bsv_sdk::transaction::beef_stream::ChainTip;
 use bsv_sdk::transaction::{verify_input, InputRefusal, InputRules, WorkBudget};
 use rust_wallet_infra::beef_at_rest::{
-    read_at_rest, IMMATURE_COINBASE_CODE, NOT_FINAL_CODE, NOT_JUDGED_CODE, SPEND_REFUSED_CODE,
+    read_at_rest, Roots, TipFrom, IMMATURE_COINBASE_CODE, NOT_FINAL_CODE, NOT_JUDGED_CODE,
+    SPEND_REFUSED_CODE,
 };
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::NodeWord;
@@ -343,6 +344,9 @@ struct Built {
     /// input BEEF), and the subject.
     input_beef: Vec<u8>,
     subject: Vec<u8>,
+    /// The highest height the bundle proves: the node holds that block, so
+    /// its tip is no lower.
+    highest: u32,
 }
 
 fn build(c: &Case) -> Built {
@@ -414,12 +418,17 @@ fn build(c: &Case) -> Built {
         entries.push(Entry::Raw(subject.clone()));
     }
     let bundle = beef(V2, &bumps, &entries);
+    let highest = match (&c.coin, c.subject_proven) {
+        (_, true) | (Coin::Unproven { .. }, _) => NOW,
+        (Coin::Proven(h) | Coin::Coinbase(h), false) => *h,
+    };
     Built {
         bytes: atomic(id(&subject), &bundle),
         unproven,
         parent: parent_id,
         input_beef,
         subject,
+        highest,
     }
 }
 
@@ -474,7 +483,9 @@ fn inline(b: &Built, tip: Option<u32>) -> V {
     match block_on(inline_script_check(
         &b.bytes,
         "the subject",
-        &NodeWord::at(tip_at(tip)),
+        Some(&EveryRoot),
+        Roots::Checked,
+        TipFrom::Held(tip_at(tip)),
     )) {
         Ok(()) => V::Taken,
         Err(Error::Refused { data, .. }) => V::of_data(Some(&data)),
@@ -503,9 +514,10 @@ fn at_rest(b: &Built, tip: Option<u32>) -> (V, String) {
     };
     match block_on(read_at_rest(
         &mut source,
-        &EveryRoot,
+        Some(&EveryRoot),
         b.bytes.len() as u64,
-        &NodeWord::at(tip_at(tip)),
+        Roots::Checked,
+        TipFrom::Held(tip_at(tip)),
     )) {
         Ok(_) => (V::Taken, String::new()),
         Err(e) => (V::of_data(e.wire_data().as_ref()), e.to_string()),
@@ -516,6 +528,9 @@ fn at_rest(b: &Built, tip: Option<u32>) -> (V, String) {
 /// library's resolver of the spend's era and the coin's, at `tip`, by the
 /// library's one-input door at this server's two budgets.
 fn node(b: &Built, tip: Option<u32>) -> V {
+    // The node holds every block the bundle proves: its tip is no lower
+    // than the highest.
+    let tip = tip.map(|t| t.max(b.highest));
     let chain = ChainParams::mainnet();
     let spend_height = tip.map(|t| t + 1);
     for (tx, coins) in &b.unproven {
@@ -1005,6 +1020,7 @@ fn two_inputs(times: usize) -> Built {
         parent: pid,
         input_beef,
         subject,
+        highest: NOW,
     }
 }
 
@@ -1013,7 +1029,9 @@ fn inline_words(b: &Built) -> (V, String) {
     match block_on(inline_script_check(
         &b.bytes,
         "the subject",
-        &NodeWord::at(None),
+        Some(&EveryRoot),
+        Roots::Checked,
+        TipFrom::Held(None),
     )) {
         Ok(()) => (V::Taken, String::new()),
         Err(Error::Refused { data, message }) => (V::of_data(Some(&data)), message),
@@ -1720,24 +1738,35 @@ fn the_three_refusals_are_told_apart_by_a_member() {
     ];
     for (c, tip, code, member, value) in words {
         let b = build(c);
-        let word = NodeWord::at(tip_at(tip));
-        let inline_err = block_on(inline_script_check(&b.bytes, "s", &word)).unwrap_err();
+        let inline_err = block_on(inline_script_check(
+            &b.bytes,
+            "s",
+            Some(&EveryRoot),
+            Roots::Checked,
+            TipFrom::Held(tip_at(tip)),
+        ))
+        .unwrap_err();
         let mut source = Chunked {
             inner: &b.bytes[..],
             size: 64 * 1024,
         };
         let rest_err: Error = block_on(read_at_rest(
             &mut source,
-            &EveryRoot,
+            Some(&EveryRoot),
             b.bytes.len() as u64,
-            &word,
+            Roots::Checked,
+            TipFrom::Held(tip_at(tip)),
         ))
         .unwrap_err()
         .into();
         use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
         let mut refusals = vec![("inline", inline_err), ("at rest", rest_err)];
         // At `processAction` a spend not judged is no verdict: it is sent.
-        match block_on(judgment_before_send(&b.input_beef, &b.subject, &word)) {
+        match block_on(judgment_before_send(
+            &b.input_beef,
+            &b.subject,
+            &NodeWord::at(tip_at(tip)),
+        )) {
             Some(SendJudgment::Refused(e)) => refusals.push(("processAction", e)),
             Some(SendJudgment::NotJudged(_)) if code == "ERR_NOT_JUDGED" => {}
             other => panic!("processAction: {other:?}"),

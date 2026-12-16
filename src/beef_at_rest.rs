@@ -48,6 +48,7 @@ use bsv_sdk::wallet::InternalizeActionArgs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::coin_era;
 use crate::error::Error;
 use crate::node_word::{self, NodeWord};
 use crate::services::chaintracker::HeaderService;
@@ -530,38 +531,135 @@ impl AsyncByteSource for SliceSource<'_> {
     }
 }
 
+/// How a door holds the heights of a payment's proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Roots {
+    /// Every root is asked of the header service as its BUMP is read, before
+    /// any transaction is judged: a checked height feeds the floors of the
+    /// coins' eras ([`crate::coin_era`]) and the tip. The at-rest door, and
+    /// the inline door under a strict `BEEF_VERIFICATION`.
+    Checked,
+    /// No root is asked here (the inline door under any other
+    /// `BEEF_VERIFICATION`): no height feeds a floor or the tip.
+    Unchecked,
+}
+
+/// Where a judgment's mining tip comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TipFrom {
+    /// The header service's ([`node_word::mining_tip`]), taken once the
+    /// payment's roots are checked.
+    Headers,
+    /// A tip named by the caller (a test's), held as the header service's
+    /// would be.
+    Held(Option<ChainTip>),
+}
+
+/// What the other readings of an unsettled input answered, run while the
+/// bytes streamed: every era its coin's interval touches but the spend's.
+#[derive(Debug)]
+enum Others {
+    AllPass,
+    AllFail,
+    Mixed,
+    /// The interval reaches before Genesis: no reading is run.
+    BeforeGenesis,
+    /// A run the library's one-input door declined (a budget).
+    Declined(node_word::NotJudged),
+}
+
+/// An input whose coin's interval touches more than one era.
+struct Unsettled {
+    /// The spending transaction's place in the stream and its txid.
+    offset: u64,
+    txid: Hash32,
+    vin: u32,
+    /// The spend's era is one of the coin's readings: the stream verifier's
+    /// run is that reading.
+    spend_in: bool,
+    others: Others,
+}
+
+impl Unsettled {
+    /// The rule's verdict, given the stream verifier's reading in the
+    /// spend's era.
+    fn verdict(&self, stream_pass: bool) -> coin_era::Verdict {
+        use coin_era::Verdict as V;
+        match (&self.others, self.spend_in, stream_pass) {
+            (Others::BeforeGenesis, ..) => V::NotJudged(node_word::BEFORE_GENESIS),
+            (Others::Declined(n), ..) => V::NotJudged(n.cause),
+            (Others::AllPass, false, _) | (Others::AllPass, true, true) => V::Taken,
+            (Others::AllFail, false, _) | (Others::AllFail, true, false) => V::Refused,
+            _ => V::NotJudged(coin_era::COIN_ERA_UNSETTLED),
+        }
+    }
+}
 /// The source as the verifier reads it, with a second decoder watching the
-/// same chunks for the subject and the BUMPs' places. The decoder holds one
-/// element at a time; the subject is kept when it passes.
-struct Tee<'s, S> {
+/// same chunks for the subject, the BUMPs and each coin's era. Every BUMP's
+/// root is asked of the header service before the chunk that holds it is
+/// handed on, and the tip is taken once the BUMPs are read, before any
+/// transaction is judged: so no height the verifier or a floor uses is
+/// unchecked, and the tip a judgment uses is no older than the payment's
+/// own proofs. An input whose coin's interval touches more than one era has
+/// its other readings run here, as its transaction passes; only what they
+/// answered is kept.
+struct Tee<'s, 'h, S, H> {
     inner: &'s mut S,
     decoder: BeefDecoder,
     watching: bool,
     subject: Option<(Hash32, TxBody, bool)>,
-    /// Each BUMP's offset, height and root.
-    bumps: Vec<(u64, u64, Hash32)>,
+    /// Each BUMP's offset, height, root and the txids it proves.
+    bumps: Vec<(u64, u64, Hash32, Vec<Hash32>)>,
+    /// How many BUMPs have been asked of the header service.
+    asked: usize,
+    /// The greatest checked height.
+    highest: Option<u32>,
+    headers: Option<&'h H>,
+    roots: Roots,
+    tip_from: TipFrom,
+    /// The judgment's tip, once taken; shared with the verifier's tracker.
+    tip: std::sync::Arc<std::sync::Mutex<Option<Option<ChainTip>>>>,
+    /// Transactions decoded and not yet held.
+    pending: Vec<(u64, Hash32, TxBody, Option<u64>)>,
+    /// The creators whose era is before Chronicle (proven there, or
+    /// unproven with a floor there or none), each with its outputs not yet
+    /// spent, until none is left. A creator not held here gives a floor at
+    /// Chronicle or after, or is not in the BEEF (or its outputs are all
+    /// spent), and then the verifier refuses the transaction spending it.
+    held: HashMap<Hash32, (coin_era::Creator, u32)>,
+    /// The outputs of each unproven creator whose interval touches more than
+    /// one era, until spent.
+    coins: HashMap<(Hash32, u32), (u64, Vec<u8>)>,
+    unsettled: Vec<Unsettled>,
+    chain: bsv_sdk::block::ChainParams,
+    /// Why the stream was stopped before the verifier's verdict.
+    stopped: Option<AtRestError>,
     read: u64,
     named: u64,
     /// The source has said it has no more bytes.
     ended: bool,
 }
 
-impl<S> Tee<'_, S> {
+impl<S, H: HeaderService> Tee<'_, '_, S, H> {
     fn watch(&mut self, mut input: &[u8]) {
         while self.watching {
             match self.decoder.next(&mut input) {
                 Ok(Step::Element(Element::Tx {
+                    offset,
                     txid,
                     body,
                     bump_index,
                     ..
                 })) => {
                     if self.decoder.subject() == Some(txid) {
-                        self.subject = Some((txid, body, bump_index.is_some()));
+                        self.subject = Some((txid, body.clone(), bump_index.is_some()));
                     }
+                    self.pending.push((offset, txid, body, bump_index));
                 }
                 Ok(Step::Element(Element::Bump(bump))) => {
-                    self.bumps.push((bump.offset, bump.block_height, bump.root));
+                    let proven = bump.proven().copied().collect();
+                    self.bumps
+                        .push((bump.offset, bump.block_height, bump.root, proven));
                 }
                 Ok(Step::Element(Element::TxidOnly { .. })) => {}
                 Ok(Step::NeedMore) | Ok(Step::Done) => break,
@@ -570,9 +668,216 @@ impl<S> Tee<'_, S> {
             }
         }
     }
+
+    /// Ask the header service each root not yet asked.
+    async fn check_roots(&mut self) -> Result<(), AtRestError> {
+        while self.asked < self.bumps.len() {
+            let (offset, height, root, _) = &self.bumps[self.asked];
+            let (offset, height, root) = (*offset, *height, *root);
+            self.asked += 1;
+            if self.roots == Roots::Unchecked {
+                continue;
+            }
+            let not_carried = || AtRestError::Refused {
+                offset,
+                kind: "RootNotCarried".to_string(),
+                reason: format!(
+                    "RootNotCarried {{ height: {height}, root: {} }}",
+                    display_hex(&root)
+                ),
+            };
+            let Ok(h) = u32::try_from(height) else {
+                return Err(not_carried());
+            };
+            let Some(headers) = self.headers else {
+                return Err(AtRestError::Headers(
+                    "no header service to check a root".to_string(),
+                ));
+            };
+            match headers
+                .is_valid_root_for_height(&display_hex(&root), h)
+                .await
+            {
+                Ok(true) => self.highest = self.highest.max(Some(h)),
+                Ok(false) => return Err(not_carried()),
+                Err(e) => return Err(AtRestError::Headers(format!("height {height}: {e}"))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the judgment's tip, once: a checked height above the held tip
+    /// ends it first, and the tip is never below the highest height the
+    /// payment proves.
+    async fn take_tip(&mut self) -> Option<ChainTip> {
+        if let Some(tip) = *self.tip.lock().expect("one thread") {
+            return tip;
+        }
+        let tip = match self.tip_from {
+            TipFrom::Held(tip) => tip,
+            TipFrom::Headers => {
+                if let Some(h) = self.highest {
+                    node_word::saw_header_at(h);
+                }
+                match self.headers {
+                    Some(headers) => node_word::mining_tip(headers, node_word::now_ms).await,
+                    None => None,
+                }
+            }
+        };
+        let tip = node_word::no_older_than(tip, self.highest);
+        *self.tip.lock().expect("one thread") = Some(tip);
+        tip
+    }
+
+    /// The creator `txid` as a floor reads it.
+    fn creator(&self, txid: &Hash32) -> coin_era::Creator {
+        self.held.get(txid).map_or(
+            coin_era::Creator::Proven(self.chain.chronicle_height),
+            |h| h.0,
+        )
+    }
+
+    /// Hold each decoded transaction as a coin's creator, and run the other
+    /// readings of each of its inputs whose coin's interval touches more
+    /// than one era.
+    fn hold_pending(&mut self, tip: Option<ChainTip>) {
+        let word = NodeWord::at(tip);
+        let tip_height = tip.map(|t| t.height);
+        let spend_era = coin_era::Era::at(
+            tip_height.map_or(
+                self.chain.genesis_height.max(self.chain.chronicle_height),
+                |t| t.saturating_add(1),
+            ),
+            &self.chain,
+        );
+        for (offset, txid, body, bump_index) in std::mem::take(&mut self.pending) {
+            let proof = bump_index
+                .and_then(|i| self.bumps.get(usize::try_from(i).ok()?))
+                .filter(|(.., proven)| proven.contains(&txid))
+                .filter(|_| bump_proves_subject(&body.raw, true))
+                .map(|(_, height, ..)| u32::try_from(*height).unwrap_or(0));
+            let creator = match (proof, self.roots) {
+                (Some(h), _) => coin_era::Creator::Proven(h),
+                (None, Roots::Checked) => coin_era::Creator::Unproven {
+                    floor: coin_era::floor_of(
+                        body.inputs.iter().map(|i| Some(self.creator(&i.prev))),
+                    ),
+                },
+                // No checked height feeds a floor.
+                (None, Roots::Unchecked) => coin_era::Creator::Unproven { floor: None },
+            };
+            if matches!(creator, coin_era::Creator::Unproven { .. }) {
+                for (vin, input) in body.inputs.iter().enumerate() {
+                    let coin = self.creator(&input.prev);
+                    if matches!(coin, coin_era::Creator::Proven(_)) {
+                        continue;
+                    }
+                    let eras = coin_era::readings(
+                        coin_era::interval(coin, tip_height, &self.chain),
+                        &self.chain,
+                    );
+                    if eras.len() < 2 {
+                        continue;
+                    }
+                    let others = if eras.contains(&coin_era::Era::BeforeGenesis) {
+                        Others::BeforeGenesis
+                    } else {
+                        // An output not there: the verifier refuses it.
+                        let Some((sats, lock)) = self.coins.remove(&(input.prev, input.vout))
+                        else {
+                            continue;
+                        };
+                        other_readings(&word, &eras, spend_era, &body.raw, vin, &lock, sats)
+                    };
+                    self.unsettled.push(Unsettled {
+                        offset,
+                        txid,
+                        vin: vin as u32,
+                        spend_in: eras.contains(&spend_era),
+                        others,
+                    });
+                }
+            }
+            // Each output spent here is one fewer its creator holds.
+            for input in &body.inputs {
+                if let Some(held) = self.held.get_mut(&input.prev) {
+                    held.1 = held.1.saturating_sub(1);
+                    if held.1 == 0 {
+                        self.held.remove(&input.prev);
+                    }
+                }
+            }
+            let era = coin_era::Era::at(creator.gives().unwrap_or(0), &self.chain);
+            if era < coin_era::Era::AfterChronicle && !body.outputs.is_empty() {
+                self.held.insert(txid, (creator, body.outputs.len() as u32));
+            }
+            let unsettled = matches!(creator, coin_era::Creator::Unproven { .. })
+                && coin_era::readings(
+                    coin_era::interval(creator, tip_height, &self.chain),
+                    &self.chain,
+                )
+                .len()
+                    > 1;
+            if unsettled && self.roots == Roots::Checked {
+                for (vout, o) in body.outputs.iter().enumerate() {
+                    self.coins.insert(
+                        (txid, vout as u32),
+                        (o.satoshis, body.raw[o.script.clone()].to_vec()),
+                    );
+                }
+            }
+        }
+    }
 }
 
-impl<S: AsyncByteSource> AsyncByteSource for Tee<'_, S> {
+/// The readings of an unsettled input but the spend's era (the stream
+/// verifier's), each a run of the library's one-input door at that era's
+/// first height, under the same word and budgets
+/// ([`NodeWord::input_rules`]).
+fn other_readings(
+    word: &NodeWord,
+    eras: &[coin_era::Era],
+    spend_era: coin_era::Era,
+    raw: &[u8],
+    vin: usize,
+    lock: &[u8],
+    sats: u64,
+) -> Others {
+    let (mut pass, mut fail) = (0, 0);
+    for era in eras.iter().filter(|e| **e != spend_era) {
+        let Some(h) = era.first_height(word.chain()) else {
+            return Others::BeforeGenesis;
+        };
+        let rules = match word.input_rules(Some(h)) {
+            Ok(rules) => rules,
+            Err(n) => return Others::Declined(n),
+        };
+        match bsv_sdk::transaction::verify_input(lock, sats, raw, vin, &rules) {
+            Ok(_) => pass += 1,
+            Err(bsv_sdk::transaction::InputRefusal::Invalid(_)) => fail += 1,
+            Err(bsv_sdk::transaction::InputRefusal::Declined(e)) => {
+                return Others::Declined(node_word::NotJudged::of_budget(
+                    e.resource_limit,
+                    e.message.clone(),
+                ))
+            }
+            Err(e) => {
+                return Others::Declined(node_word::NotJudged {
+                    cause: node_word::OTHER,
+                    detail: e.to_string(),
+                })
+            }
+        }
+    }
+    match (pass, fail) {
+        (_, 0) => Others::AllPass,
+        (0, _) => Others::AllFail,
+        _ => Others::Mixed,
+    }
+}
+
+impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H> {
     async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
         let chunk = self.inner.next_chunk().await?;
         self.ended |= chunk.is_none();
@@ -581,18 +886,44 @@ impl<S: AsyncByteSource> AsyncByteSource for Tee<'_, S> {
             if self.read > self.named {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, OVER_NAMED));
             }
+            // A taken reading is kept only while the verifier may still stop
+            // at its input: the transactions of the chunk it reads last.
+            self.unsettled
+                .retain(|u| !matches!(u.others, Others::AllPass));
             self.watch(chunk);
+        }
+        // Every root this chunk carries is checked before the verifier reads
+        // it, and the tip is taken before the first transaction is judged.
+        if let Err(e) = self.check_roots().await {
+            self.stopped = Some(e);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
+        }
+        if !self.pending.is_empty() || self.ended || !self.watching {
+            let tip = self.take_tip().await;
+            self.hold_pending(tip);
         }
         Ok(chunk)
     }
 }
 
 const OVER_NAMED: &str = "more bytes than the reference names";
+const STOPPED: &str = "the reading was stopped before its verdict";
 
 /// What the stream verifier asks of the chain while the bytes stream: every
-/// root is carried (each is asked of the header service after the stream,
-/// whose future is not `Send`), and the mining tip is the word's.
-struct WhileStreaming(Option<ChainTip>);
+/// root is carried (the door asks each one of the header service before the
+/// verifier reads it, where that future runs: it is not `Send`), and the
+/// mining tip is the one the door took.
+struct WhileStreaming(std::sync::Arc<std::sync::Mutex<Option<Option<ChainTip>>>>);
+
+impl WhileStreaming {
+    fn at(tip: Option<ChainTip>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(tip))))
+    }
+
+    fn tip(&self) -> Option<ChainTip> {
+        self.0.lock().expect("one thread").flatten()
+    }
+}
 
 #[async_trait::async_trait]
 impl ChainTracker for WhileStreaming {
@@ -601,33 +932,39 @@ impl ChainTracker for WhileStreaming {
     }
 
     async fn current_height(&self) -> Result<u32, ChainTrackerError> {
-        Ok(self.0.map_or(0, |tip| tip.height))
+        Ok(self.tip().map_or(0, |tip| tip.height))
     }
 
     async fn mining_tip(&self) -> Result<Option<ChainTip>, ChainTrackerError> {
-        Ok(self.0)
+        Ok(self.tip())
     }
 }
 
-/// The one judgment of a payment's BEEF, at both payment doors: the
-/// library's stream verifier under the node's `word` and this server's two
-/// budgets ([`NodeWord::verifier`]) reads `source` to its end; every
-/// transaction the BEEF does not prove is run, each input once, and one it
-/// proves is not (its roots are handed back, for the caller to ask of the
-/// header service). A spend the word refuses is [`AtRestError::SpendRefused`];
+/// The one judgment of a payment's BEEF under the node's `word` and this
+/// server's two budgets ([`NodeWord::verifier`]): the library's stream
+/// verifier reads `source` to its end; every transaction the BEEF does not
+/// prove is run, each input once, and one it proves is not (its roots are
+/// handed back). A spend the word refuses is [`AtRestError::SpendRefused`];
 /// one the library does not judge (a budget passed, a coin or a spend before
 /// Genesis) is [`AtRestError::NotJudged`]; a lock time the tip has not
 /// passed is [`AtRestError::NotFinal`], a coinbase not matured
 /// [`AtRestError::ImmatureCoinbase`]; a check only a mining tip answers, with
 /// none given, is [`AtRestError::Unverifiable`]. None is an acceptance.
+/// `processAction` judges what it sends by it; the payment doors read a
+/// payment through [`read_at_rest`], which holds each coin's era beside it.
 pub async fn judge<S: AsyncByteSource>(
     source: &mut S,
     word: &NodeWord,
 ) -> Result<Vec<(u64, Hash32)>, AtRestError> {
-    // Every root is carried while the bytes stream; the caller asks each one
-    // where the header service's own future runs (it is not `Send`).
-    let tracker = WhileStreaming(word.tip());
-    let verdict = match word.verifier().run(source, &tracker).await {
+    judge_with(source, word, &WhileStreaming::at(word.tip())).await
+}
+
+async fn judge_with<S: AsyncByteSource>(
+    source: &mut S,
+    word: &NodeWord,
+    tracker: &WhileStreaming,
+) -> Result<Vec<(u64, Hash32)>, AtRestError> {
+    let verdict = match word.verifier().run(source, tracker).await {
         Ok(verdict) => verdict,
         Err(AsyncVerifyError::Source(e)) => return Err(AtRestError::Source(e.to_string())),
         Err(AsyncVerifyError::Headers(e)) => return Err(AtRestError::Headers(e.to_string())),
@@ -736,71 +1073,97 @@ pub async fn judge<S: AsyncByteSource>(
     }
 }
 
-/// Read an AtomicBEEF from `source`, `named` bytes long, and verify it: the
-/// structure and the scripts as it streams ([`judge`], under the node's
-/// `word`), then each root against `headers`. What is handed back is the
-/// subject alone.
+/// Read an AtomicBEEF from `source`, `named` bytes long, and judge it: the
+/// one function both payment doors call. In this order: each BUMP's root is
+/// asked of `headers` as it is read (under [`Roots::Checked`]); once the
+/// BUMPs are read, a checked height above the held tip ends it, and the tip
+/// is taken ([`TipFrom`]), never below the highest height the payment
+/// proves; then the structure and the scripts are judged as the bytes
+/// stream ([`judge`]), and each input whose coin's creator the payment does
+/// not prove is judged under every era its interval of heights touches
+/// ([`crate::coin_era`]): the stream verifier's run is the spend's era, the
+/// others are run by the library's one-input door under the same word and
+/// budgets. What is handed back is the subject alone.
 pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
     source: &mut S,
-    headers: &H,
+    headers: Option<&H>,
     named: u64,
-    word: &NodeWord,
+    roots: Roots,
+    tip_from: TipFrom,
 ) -> Result<AtRestReading, AtRestError> {
+    let tip = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let tracker = WhileStreaming(tip.clone());
     let mut tee = Tee {
         inner: source,
         decoder: BeefDecoder::new(),
         watching: true,
         subject: None,
         bumps: Vec::new(),
+        asked: 0,
+        highest: None,
+        headers,
+        roots,
+        tip_from,
+        tip,
+        pending: Vec::new(),
+        held: HashMap::new(),
+        coins: HashMap::new(),
+        unsettled: Vec::new(),
+        chain: bsv_sdk::block::ChainParams::mainnet(),
+        stopped: None,
         read: 0,
         named,
         ended: false,
     };
-    let judged = judge(&mut tee, word).await;
+    // The verifier takes the chain's parameters from the word and the tip
+    // from the tracker: the one the reading took.
+    let judged = judge_with(&mut tee, &NodeWord::at(None), &tracker).await;
+    if let Some(e) = tee.stopped.take() {
+        return Err(e);
+    }
     let size = AtRestError::Size {
         named,
         read: tee.read,
     };
-    let roots = match judged {
+    let judged = match judged {
         Err(AtRestError::Source(e)) if e == OVER_NAMED => return Err(size),
         // An object shorter than the reference is not the one referenced.
         _ if tee.ended && tee.read != named => return Err(size),
-        // A verdict of the scripts or the structure stands, wherever in the
-        // object the verifier came to it.
-        Err(e) => return Err(e),
         Ok(_) if tee.read != named => return Err(size),
-        Ok(roots) => roots,
+        // A verdict of the scripts or the structure stands, wherever in the
+        // object the verifier came to it; each heights it used was checked.
+        judged => judged,
     };
-    let mut asked: Vec<(u64, Hash32)> = Vec::new();
-    for (height, root) in roots {
-        if asked.contains(&(height, root)) {
-            continue;
-        }
-        asked.push((height, root));
-        let offset = tee
-            .bumps
-            .iter()
-            .find(|(_, h, r)| *h == height && *r == root)
-            .map(|(o, _, _)| *o)
-            .unwrap_or(0);
-        let not_carried = || AtRestError::Refused {
-            offset,
-            kind: "RootNotCarried".to_string(),
-            reason: format!(
-                "RootNotCarried {{ height: {height}, root: {} }}",
-                display_hex(&root)
-            ),
-        };
-        let Ok(h) = u32::try_from(height) else {
-            return Err(not_carried());
-        };
-        match headers
-            .is_valid_root_for_height(&display_hex(&root), h)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return Err(not_carried()),
-            Err(e) => return Err(AtRestError::Headers(format!("height {height}: {e}"))),
+    let roots = settle(&tee.unsettled, judged)?;
+    // Every root the verifier used was asked as its BUMP was read; one it
+    // hands back that was not (none should be) is asked now.
+    if tee.roots == Roots::Checked {
+        for (height, root) in roots {
+            if tee.bumps[..tee.asked]
+                .iter()
+                .any(|(_, h, r, _)| *h == height && *r == root)
+            {
+                continue;
+            }
+            let not_carried = AtRestError::Refused {
+                offset: 0,
+                kind: "RootNotCarried".to_string(),
+                reason: format!(
+                    "RootNotCarried {{ height: {height}, root: {} }}",
+                    display_hex(&root)
+                ),
+            };
+            let (Ok(h), Some(headers)) = (u32::try_from(height), tee.headers) else {
+                return Err(not_carried);
+            };
+            match headers
+                .is_valid_root_for_height(&display_hex(&root), h)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Err(not_carried),
+                Err(e) => return Err(AtRestError::Headers(format!("height {height}: {e}"))),
+            }
         }
     }
     let Some((txid, body, has_proof)) = tee.subject else {
@@ -820,6 +1183,118 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         raw_tx: body.raw,
         bytes_read: tee.read,
     })
+}
+
+/// Where a verdict lies in the stream: the transaction it names (wire
+/// order), its offset, and the input (`None`: the transaction as a whole);
+/// `None` for a verdict that names no transaction.
+fn place_of(e: &AtRestError) -> Option<(Hash32, u64, Option<u32>)> {
+    let (offset, txid, input) = match e {
+        AtRestError::SpendRefused {
+            offset,
+            txid,
+            input,
+            ..
+        }
+        | AtRestError::NotJudged {
+            offset,
+            txid,
+            input,
+            ..
+        }
+        | AtRestError::ImmatureCoinbase {
+            offset,
+            txid,
+            input,
+            ..
+        }
+        | AtRestError::Unverifiable {
+            offset,
+            txid,
+            input,
+            ..
+        } => (*offset, txid, *input),
+        AtRestError::NotFinal { offset, txid, .. } => (*offset, txid, None),
+        _ => return None,
+    };
+    let mut wire: Hash32 = hex::decode(txid).ok()?.try_into().ok()?;
+    wire.reverse();
+    Some((wire, offset, input))
+}
+
+/// The stream's verdict with each coin's era settled: every input before
+/// the verdict's place (all of them, for an acceptance) whose coin's
+/// interval touches more than one era is judged under each; the first that
+/// is not taken is the payment's answer. At the refused input itself, the
+/// stream's refusal is its reading in the spend's era.
+fn settle(
+    unsettled: &[Unsettled],
+    judged: Result<Vec<(u64, Hash32)>, AtRestError>,
+) -> Result<Vec<(u64, Hash32)>, AtRestError> {
+    if unsettled.is_empty() {
+        return judged;
+    }
+    let at = match &judged {
+        Ok(_) => None,
+        Err(e) => match place_of(e) {
+            Some(at) => Some(at),
+            None => return judged,
+        },
+    };
+    let refused_here = matches!(
+        judged,
+        Err(AtRestError::SpendRefused { input: Some(_), .. })
+    );
+    for u in unsettled {
+        let here = match at {
+            None => false,
+            Some((txid, _, input)) if txid == u.txid => match input {
+                Some(i) if u.vin < i => false,
+                Some(i) if u.vin == i => true,
+                _ => break,
+            },
+            Some((_, offset, _)) if u.offset > offset => break,
+            Some(_) => false,
+        };
+        if here && !refused_here {
+            break;
+        }
+        match u.verdict(!here) {
+            coin_era::Verdict::Taken => {}
+            // Every reading refuses: the stream's refusal stands.
+            coin_era::Verdict::Refused if here => return judged,
+            coin_era::Verdict::Refused => {
+                return Err(AtRestError::SpendRefused {
+                    offset: u.offset,
+                    txid: display_hex(&u.txid),
+                    input: Some(u.vin),
+                    why: "the scripts fail in every era the coin's height can lie in".to_string(),
+                })
+            }
+            coin_era::Verdict::NotJudged(word) => {
+                let cause = match (&u.others, word) {
+                    (Others::Declined(n), _) => n.detail.clone(),
+                    (_, coin_era::COIN_ERA_UNSETTLED) => {
+                        "the coin's creator is not proven and the eras its height can lie in \
+                         read the coin differently: present the creator's proof, or present \
+                         the payment again once the creator is mined"
+                            .to_string()
+                    }
+                    _ => "the coin's creator is not proven and its height can lie before \
+                          Genesis: present the creator's proof"
+                        .to_string(),
+                };
+                return Err(AtRestError::NotJudged {
+                    offset: u.offset,
+                    txid: display_hex(&u.txid),
+                    input: Some(u.vin),
+                    cause,
+                    word,
+                });
+            }
+        }
+    }
+    judged
 }
 
 // =============================================================================

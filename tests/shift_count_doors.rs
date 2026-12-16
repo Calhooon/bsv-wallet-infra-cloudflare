@@ -15,9 +15,10 @@
 //! count is still refused at both doors.
 
 use bsv_sdk::script::op::{OP_EQUAL, OP_LSHIFT, OP_RSHIFT};
-use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError, SPEND_REFUSED_CODE};
+use rust_wallet_infra::beef_at_rest::{
+    read_at_rest, AtRestError, Roots, TipFrom, SPEND_REFUSED_CODE,
+};
 use rust_wallet_infra::error::Error;
-use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
 
@@ -87,8 +88,19 @@ fn inline_verdict(bytes: &[u8]) -> Result<(), Error> {
         .block_on(inline_script_check(
             bytes,
             "the subject",
-            &NodeWord::at(None),
+            Some(&EveryRoot),
+            Roots::Checked,
+            TipFrom::Held(None),
         ))
+}
+
+/// Headers that carry every root.
+struct EveryRoot;
+
+impl HeaderService for EveryRoot {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+        Ok(true)
+    }
 }
 
 /// Headers that carry the one root at its height.
@@ -112,9 +124,10 @@ fn at_rest_verdict(bytes: &[u8], root: [u8; 32]) -> Result<(), AtRestError> {
         .unwrap()
         .block_on(read_at_rest(
             &mut source,
-            &Carry(root),
+            Some(&Carry(root)),
             bytes.len() as u64,
-            &NodeWord::at(None),
+            Roots::Checked,
+            TipFrom::Held(None),
         ))
         .map(|_| ())
 }

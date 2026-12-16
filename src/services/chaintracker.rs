@@ -466,8 +466,29 @@ pub fn headers_of_hex(
 
 impl ChainTracksProvider {
     /// The tip (`/findChainTipHeaderHex`), then the eleven headers that end
-    /// at it (`/getHeaders?height=<tip - 10>&count=11`): two calls.
+    /// at it (`/getHeaders?height=<tip - 10>&count=11`): two calls, both
+    /// within [`crate::node_word::TIP_READ_LIMIT_MS`]; past it, no tip.
     pub async fn read_tip(&self) -> std::result::Result<TipHeaders, String> {
+        let read = self.read_tip_unbounded();
+        let limit = async {
+            worker::Delay::from(std::time::Duration::from_millis(
+                crate::node_word::TIP_READ_LIMIT_MS,
+            ))
+            .await;
+            Err(format!(
+                "the header service gave no tip within {} ms",
+                crate::node_word::TIP_READ_LIMIT_MS
+            ))
+        };
+        futures_util::pin_mut!(read, limit);
+        match futures_util::future::select(read, limit).await {
+            futures_util::future::Either::Left((r, _)) => r,
+            futures_util::future::Either::Right((r, _)) => r,
+        }
+    }
+
+    /// The two calls of [`Self::read_tip`], with no limit of their own.
+    async fn read_tip_unbounded(&self) -> std::result::Result<TipHeaders, String> {
         let tip: ChainTracksTip = self.get_value("/findChainTipHeaderHex").await?;
         let from = tip
             .height

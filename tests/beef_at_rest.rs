@@ -11,9 +11,9 @@ use std::io::Read;
 
 use bsv_sdk::transaction::{verify_stream, Verdict};
 use rust_wallet_infra::beef_at_rest::{
-    parse_internalize_params, read_at_rest, AtRestError, BeefAtRest, InternalizeParams,
+    parse_internalize_params, read_at_rest, AtRestError, BeefAtRest, InternalizeParams, Roots,
+    TipFrom,
 };
-use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use serde_json::json;
 use support::beef_chain::{
@@ -156,9 +156,10 @@ fn the_payments_at_rest_are_read_one_element_in_hand_and_their_subject_handed_ov
         };
         let read = block_on(read_at_rest(
             &mut source,
-            &headers,
+            Some(&headers),
             size,
-            &NodeWord::at(None),
+            Roots::Checked,
+            TipFrom::Held(None),
         ))
         .expect("accepted");
         let peak = heap::peak_since(start);
@@ -207,9 +208,10 @@ fn a_proven_subject_is_handed_over_with_its_proof() {
     };
     let read = block_on(read_at_rest(
         &mut source,
-        &ChainHeaders::honest(),
+        Some(&ChainHeaders::honest()),
         size,
-        &NodeWord::at(None),
+        Roots::Checked,
+        TipFrom::Held(None),
     ))
     .unwrap();
     assert!(read.has_proof);
@@ -246,9 +248,10 @@ fn a_refusal_names_the_offset_and_the_kind_the_library_names() {
         };
         let err = block_on(read_at_rest(
             &mut source,
-            &ChainHeaders::honest(),
+            Some(&ChainHeaders::honest()),
             bytes.len() as u64,
-            &NodeWord::at(None),
+            Roots::Checked,
+            TipFrom::Held(None),
         ))
         .unwrap_err();
         println!("{name}: {err}");
@@ -300,9 +303,10 @@ fn a_subject_that_needs_the_mining_tip_is_declined_not_refused() {
     };
     let err = block_on(read_at_rest(
         &mut source,
-        &ChainHeaders::honest(),
+        Some(&ChainHeaders::honest()),
         bytes.len() as u64,
-        &NodeWord::at(None),
+        Roots::Checked,
+        TipFrom::Held(None),
     ))
     .unwrap_err();
     println!("{err}");
@@ -328,9 +332,10 @@ fn a_root_the_headers_do_not_carry_is_refused_at_its_bump() {
     };
     let err = block_on(read_at_rest(
         &mut source,
-        &headers,
+        Some(&headers),
         size,
-        &NodeWord::at(None),
+        Roots::Checked,
+        TipFrom::Held(None),
     ))
     .unwrap_err();
     println!("{err}");
@@ -353,9 +358,10 @@ fn a_header_service_that_cannot_answer_is_no_acceptance_and_no_refusal() {
     };
     let err = block_on(read_at_rest(
         &mut source,
-        &headers,
+        Some(&headers),
         size,
-        &NodeWord::at(None),
+        Roots::Checked,
+        TipFrom::Held(None),
     ))
     .unwrap_err();
     assert!(matches!(err, AtRestError::Headers(_)), "{err}");
@@ -371,9 +377,10 @@ fn bytes_other_than_the_reference_names_are_not_read_as_it() {
         };
         let err = block_on(read_at_rest(
             &mut source,
-            &ChainHeaders::honest(),
+            Some(&ChainHeaders::honest()),
             claimed,
-            &NodeWord::at(None),
+            Roots::Checked,
+            TipFrom::Held(None),
         ))
         .unwrap_err();
         println!("{err}");
@@ -393,9 +400,10 @@ fn a_beef_that_is_not_atomic_is_refused() {
     };
     let err = block_on(read_at_rest(
         &mut source,
-        &ChainHeaders::honest(),
+        Some(&ChainHeaders::honest()),
         size,
-        &NodeWord::at(None),
+        Roots::Checked,
+        TipFrom::Held(None),
     ))
     .unwrap_err();
     assert_eq!(err, AtRestError::NotAtomic);
@@ -452,9 +460,10 @@ fn a_64_byte_subject_naming_a_bump_that_does_not_carry_it_is_refused() {
     };
     match block_on(read_at_rest(
         &mut source,
-        &ChainHeaders::honest(),
+        Some(&ChainHeaders::honest()),
         size,
-        &NodeWord::at(None),
+        Roots::Checked,
+        TipFrom::Held(None),
     ))
     .unwrap_err()
     {
@@ -495,9 +504,10 @@ fn a_64_byte_subject_is_handed_over_without_a_proof() {
     };
     let read = block_on(read_at_rest(
         &mut source,
-        &EveryRoot,
+        Some(&EveryRoot),
         size,
-        &NodeWord::at(None),
+        Roots::Checked,
+        TipFrom::Held(None),
     ))
     .unwrap();
     assert_eq!(read.txid, display(&subject_id));

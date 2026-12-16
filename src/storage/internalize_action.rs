@@ -624,21 +624,26 @@ pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
         .map_err(|e| Error::ValidationError(format!("Failed to parse AtomicBEEF: {}", e)))
 }
 
-/// The inline door's script check of the AtomicBEEF `tx` whose subject is
-/// `txid`: the BEEF judged as the at-rest door judges it
-/// (`crate::beef_at_rest::judge`), under the node's `word` of the spend's era
-/// and each coin's, and this server's two budgets. Every transaction the BEEF
-/// does not prove is run, each input once; one it proves is not (its proof is
-/// checked against the headers by `verify_beef`). A spend the word refuses is
-/// refused with `data.code` `ERR_SPEND_REFUSED`; one not judged (a coin or a
-/// spend before Genesis, a budget passed, a check only a mining tip answers)
-/// with `ERR_NOT_JUDGED` and its `data.cause`.
-pub async fn inline_script_check(
+/// The inline door's judgment of the AtomicBEEF `tx` whose subject is
+/// `txid`: the one function both payment doors call
+/// (`crate::beef_at_rest::read_at_rest`), over the bytes in hand. Under
+/// `roots` [`crate::beef_at_rest::Roots::Checked`] each root is asked of
+/// `headers` before any judgment and a checked height feeds the coins'
+/// eras and the tip; under `Unchecked` (a `BEEF_VERIFICATION` other than
+/// strict) none does. A spend the word refuses is refused with `data.code`
+/// `ERR_SPEND_REFUSED`; one not judged (a coin or a spend before Genesis, a
+/// coin whose era its interval does not settle, a budget passed, a check
+/// only a mining tip answers) with `ERR_NOT_JUDGED` and its `data.cause`.
+pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService>(
     tx: &[u8],
     txid: &str,
-    word: &crate::node_word::NodeWord,
+    headers: Option<&H>,
+    roots: crate::beef_at_rest::Roots,
+    tip: crate::beef_at_rest::TipFrom,
 ) -> Result<()> {
-    match crate::beef_at_rest::judge(&mut crate::beef_at_rest::SliceSource(tx), word).await {
+    let mut source = crate::beef_at_rest::SliceSource(tx);
+    match crate::beef_at_rest::read_at_rest(&mut source, headers, tx.len() as u64, roots, tip).await
+    {
         Ok(_) => Ok(()),
         Err(e) => {
             let message = format!(
@@ -735,7 +740,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         inline_script_check(
             &args.tx,
             &subject.txid,
-            &crate::node_word::NodeWord::of_this_server(self.header_provider).await,
+            self.header_provider,
+            match self.beef_verification_mode {
+                crate::types::BeefVerificationMode::Strict => crate::beef_at_rest::Roots::Checked,
+                _ => crate::beef_at_rest::Roots::Unchecked,
+            },
+            crate::beef_at_rest::TipFrom::Headers,
         )
         .await?;
 
@@ -777,9 +787,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let mut source = crate::beef_at_rest::body_of(&object)?;
         let reading = crate::beef_at_rest::read_at_rest(
             &mut source,
-            headers,
+            Some(headers),
             reference.size,
-            &crate::node_word::NodeWord::of_this_server(Some(headers)).await,
+            crate::beef_at_rest::Roots::Checked,
+            crate::beef_at_rest::TipFrom::Headers,
         )
         .await?;
         drop(source);
