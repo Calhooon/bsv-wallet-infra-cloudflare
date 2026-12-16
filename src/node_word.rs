@@ -1,6 +1,6 @@
 //! The node's word for a payment's scripts: the rules a payment door judges a
-//! spend by (the stack's rule 22, "every live door judges under the node's
-//! word").
+//! spend by. Every live door judges a payment's scripts under the node's
+//! word of the spend's era.
 //!
 //! The word is the library's own: `ChainParams::word_for_input` with the
 //! standard word, the word bsv-rs names for a live wallet door (its
@@ -15,9 +15,10 @@
 //! script's judgment. Both payment doors hand the word and the budgets to the
 //! library's stream verifier ([`NodeWord::verifier`], run by
 //! `crate::beef_at_rest::judge`), which resolves the word for each input
-//! itself; `processAction`'s local check, which holds a signed transaction
-//! and its stored parents rather than a BEEF, asks the library's one-input
-//! door under the same word and budgets ([`NodeWord::input_rules`]).
+//! itself, and `processAction` judges what it sends by the same judgment;
+//! its one-input check, where it judges no input BEEF, asks the library's
+//! one-input door under the same word and budgets
+//! ([`NodeWord::input_rules`]).
 //!
 //! The mining tip is a header fact: the height of the header service's tip
 //! and the median time past of the eleven headers that end at it, the median
@@ -25,8 +26,8 @@
 //! held in the isolate's memory for [`TIP_LIFETIME_MS`] and ended sooner by
 //! a newer header the server learns of ([`saw_header_at`]). With no tip (the
 //! header service silent, or fewer than eleven linked headers) a lock time
-//! or a coinbase's maturity the verifier cannot settle is not judged, and
-//! refused as such.
+//! or a coinbase's maturity the verifier cannot settle is not judged: a
+//! payment door refuses it as such, and `processAction` sends it.
 
 use std::cell::RefCell;
 
@@ -40,19 +41,18 @@ use crate::services::chaintracker::{HeaderService, TipHeaders, MEDIAN_SPAN};
 /// The stack-memory budget of a payment's scripts, in bytes per input, on
 /// the interpreter's own count: one budget over the main and the alt stack,
 /// each element's bytes plus a fixed per-element overhead, every growth
-/// charged before it happens. The owner's figure for both payment doors
-/// (2026-12-09): a sixteenth of a 128 MB isolate's ceiling. A run that would
+/// charged before it happens. This server's figure for both payment doors:
+/// a sixteenth of a 128 MB isolate's ceiling. A run that would
 /// pass it is not judged, and the payment is refused as not judged.
 pub const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
 
-/// The stack's recorded work figure, in the library's units
-/// (`Spend::work_spent`: one per opcode reached, plus each byte fed to a
-/// hash): 2^31 units, the node's own bound for validating a non-standard
-/// transaction, as the stack's record reads it. The record (its keeper's reading
-/// of 2026-12-16, from the owner's rulings of 2026-10-29 and 10-30) holds it
-/// at the doors for one input and for one transaction's total alike, so it
-/// is one figure, named once and used for both bounds of
-/// [`SCRIPT_WORK_BUDGET`]: the two cannot drift apart.
+/// The work figure, in the library's units (`Spend::work_spent`: one per
+/// opcode reached, plus each byte fed to a hash): 2^31 units. It is a figure
+/// of this stack's, not a constant of the node's: it is anchored on the
+/// node's own bound of about one second for validating a non-standard
+/// transaction. It holds at the doors for one input and for one
+/// transaction's total alike, so it is one figure, named once and used for
+/// both bounds of [`SCRIPT_WORK_BUDGET`]: the two cannot drift apart.
 pub const SCRIPT_WORK_FIGURE: u64 = 1 << 31;
 
 /// The work budget of a payment's scripts: the library's own type, with

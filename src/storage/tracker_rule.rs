@@ -1,6 +1,6 @@
 //! The server's script verdict and request history (#72, #73).
-//! A post result is a hint. Missing bytes never fail a tx; a spend not
-//! judged is refused as not judged, never as a failed script.
+//! A post result is a hint. Missing bytes never fail a tx; a spend the
+//! server did not judge is no verdict, never a failed script.
 use bsv_sdk::transaction::{InputRefusal, SpendingTransaction, TransactionOutput};
 use chrono::Utc;
 use serde::Deserialize;
@@ -98,26 +98,58 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
     None
 }
 
-/// [`StorageD1::mining_refusal`]'s judgment under `word`.
-pub async fn mining_refusal(input_beef: &[u8], raw_tx: &[u8], word: &NodeWord) -> Result<()> {
+/// The judgment of a transaction `processAction` is about to send, before
+/// anything is written ([`judgment_before_send`]).
+#[derive(Debug)]
+pub enum SendJudgment {
+    /// Every spend runs under the node's word, and the transaction is final
+    /// for the next block with every coinbase it spends matured: it is sent.
+    Taken,
+    /// The node's word refuses it, typed as the payment doors type it: a
+    /// spend (`ERR_SPEND_REFUSED`: a script, an output's shape, value
+    /// created, an output not there), a lock time (`ERR_NOT_FINAL`), a
+    /// coinbase (`ERR_IMMATURE_COINBASE`). The call is refused with it.
+    Refused(Error),
+    /// This server did not judge it (a coin or a spend before Genesis, a
+    /// budget passed, no mining tip to settle a lock time or a coinbase's
+    /// depth, bytes the verifier does not read). No verdict: the
+    /// transaction is sent and the network judges it. The words say why.
+    NotJudged(String),
+}
+
+/// `processAction`'s one judgment of a transaction it is about to send: the
+/// stored input BEEF with the signed transaction `raw_tx` merged, cut to the
+/// transaction and its ancestors (an AtomicBEEF, the form a payment door
+/// reads), judged by the payment doors' own judgment
+/// (`crate::beef_at_rest::judge`) under the node's `word`. Each coin's
+/// height is the proof the BEEF carries for it. Every answer is mapped
+/// ([`SendJudgment`]); `None` when the input BEEF and the signed
+/// transaction do not make one BEEF, so there is no BEEF to judge.
+pub async fn judgment_before_send(
+    input_beef: &[u8],
+    raw_tx: &[u8],
+    word: &NodeWord,
+) -> Option<SendJudgment> {
     use crate::beef_at_rest::AtRestError;
-    let Ok(bytes) = bsv_sdk::transaction::Beef::from_binary(input_beef).and_then(|mut beef| {
-        beef.merge_raw_tx(raw_tx.to_vec(), None)?;
-        beef.to_binary()
-    }) else {
-        return Ok(());
-    };
-    match crate::beef_at_rest::judge(&mut crate::beef_at_rest::SliceSource(&bytes), word).await {
+    let bytes = bsv_sdk::transaction::Beef::from_binary(input_beef)
+        .and_then(|mut beef| {
+            let txid = beef.merge_raw_tx(raw_tx.to_vec(), None)?.txid();
+            beef.to_binary_atomic(txid)
+        })
+        .ok()?;
+    let mut source = crate::beef_at_rest::SliceSource(&bytes);
+    Some(match crate::beef_at_rest::judge(&mut source, word).await {
+        Ok(_) => SendJudgment::Taken,
         Err(
-            e @ (AtRestError::NotFinal { .. }
-            | AtRestError::ImmatureCoinbase { .. }
-            | AtRestError::Unverifiable { .. }),
+            e @ (AtRestError::SpendRefused { .. }
+            | AtRestError::NotFinal { .. }
+            | AtRestError::ImmatureCoinbase { .. }),
         ) => {
             let message = format!("processAction: {}", e.verdict_words());
-            Err(e.into_error(message))
+            SendJudgment::Refused(e.into_error(message))
         }
-        _ => Ok(()),
-    }
+        Err(e) => SendJudgment::NotJudged(e.verdict_words()),
+    })
 }
 
 /// Append against the current DB value, so concurrent posts cannot lose notes.
@@ -143,8 +175,7 @@ pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = j
 
 /// Why a broadcast request was marked refused (`invalid`, `doubleSpend`),
 /// under the history's own `refusal` key: `{when, by, outcome, detail,
-/// secondSource}`. `outcome` is `invalidTx`, `doubleSpend`, `aborted` or
-/// `notJudged` (the local script check did not judge a spend);
+/// secondSource}`. `outcome` is `invalidTx`, `doubleSpend` or `aborted`;
 /// `detail` the broadcaster's words as `kept_words` keeps them, the check's
 /// or the monitor's, at most `REFUSAL_DETAIL_MAX` characters, none for an
 /// abort; `secondSource` what the second source
@@ -282,9 +313,17 @@ pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value
 }
 
 impl<B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'_, B> {
-    /// Only locally stored parents are read, never a network index or
-    /// explorer; each parent's proven height is its stored proof's.
-    pub(super) async fn local_script_refusal(&self, raw: &[u8]) -> Result<Option<ScriptRefusal>> {
+    /// The one-input check of the caller's own `raw` transaction, where no
+    /// input BEEF is judged ([`judgment_before_send`]): each input against
+    /// the caller's own stored parent. Only locally stored parents are read,
+    /// never a network index or explorer. A parent's proven height is its
+    /// txid's stored proof (`proven_txs`); with none the coin is taken as
+    /// unproven, and so judged in the spend's era.
+    pub(super) async fn local_script_refusal(
+        &self,
+        user_id: i64,
+        raw: &[u8],
+    ) -> Result<Option<ScriptRefusal>> {
         let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
             return Ok(None);
         };
@@ -300,8 +339,8 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
                 return Ok(None);
             };
             let txid = txid.as_str();
-            let row: Option<Source> = Query::new("SELECT t.transaction_id, hex(t.raw_tx) AS raw_tx, p.height FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id WHERE t.txid = ? ORDER BY t.transaction_id LIMIT 1")
-                .bind(txid).fetch_optional(self.db).await?;
+            let row: Option<Source> = Query::new("SELECT t.transaction_id, hex(t.raw_tx) AS raw_tx, p.height FROM transactions t LEFT JOIN proven_txs p ON p.txid = t.txid WHERE t.txid = ? AND t.user_id = ? ORDER BY t.transaction_id LIMIT 1")
+                .bind(txid).bind(user_id).fetch_optional(self.db).await?;
             let Some(row) = row else { return Ok(None) };
             let inline =
                 hex::decode(&row.raw_tx).map_err(|e| Error::InternalError(e.to_string()))?;
@@ -331,19 +370,13 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         Ok(script_refusal(&word, raw, &coins))
     }
 
-    /// `processAction`'s word on the transaction it is about to send as the
-    /// mining tip judges it: the stored input BEEF with the signed
-    /// transaction merged (the bytes the broadcast sends), judged once by
-    /// the payment doors' judgment (`crate::beef_at_rest::judge`) under the
-    /// node's word at the tip. A lock time the tip has not passed
-    /// (`ERR_NOT_FINAL`), a coinbase not matured (`ERR_IMMATURE_COINBASE`),
-    /// or either with no tip to settle it (`ERR_NOT_JUDGED`, `needsTip`)
-    /// refuses the call before anything is written, in the payment doors'
-    /// shape. Every other verdict is the script check's
-    /// ([`Self::local_script_refusal`]), as before; with no input BEEF there
-    /// is no such verdict.
-    pub(super) async fn mining_refusal(&self, input_beef: &[u8], raw_tx: &[u8]) -> Result<()> {
-        mining_refusal(
+    /// [`judgment_before_send`] under this server's word.
+    pub(super) async fn judgment_before_send(
+        &self,
+        input_beef: &[u8],
+        raw_tx: &[u8],
+    ) -> Option<SendJudgment> {
+        judgment_before_send(
             input_beef,
             raw_tx,
             &NodeWord::of_this_server(self.header_provider).await,
@@ -380,23 +413,20 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         Ok(())
     }
 
+    /// The caller's own transaction `txid` ended by a script that fails under
+    /// the node's word (`reason`): failed, its request invalid, its inputs
+    /// released. A spend the server did not judge never comes here.
     pub(super) async fn fail_local_script(
         &self,
         user_id: i64,
         txid: &str,
-        refusal: &ScriptRefusal,
+        reason: &str,
         by: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let reason = refusal.words();
-        let reason = reason.as_str();
-        // A spend not judged is refused as not judged, never as invalid.
-        let (note, outcome) = match refusal {
-            ScriptRefusal::Fails(_) => ("invalid", "invalidTx"),
-            ScriptRefusal::NotJudged { .. } => ("notJudged", "notJudged"),
-        };
+        let outcome = "invalidTx";
         let mut batch = BatchCollector::new(self.db);
-        batch.add(APPEND_NOTE_SQL, vec![QVal::Text(json!({"when": now, "what": "localScriptVerdict", "outcome": note, "words": [reason]}).to_string()), QVal::Text(txid.into())])?;
+        batch.add(APPEND_NOTE_SQL, vec![QVal::Text(json!({"when": now, "what": "localScriptVerdict", "outcome": "invalid", "words": [reason]}).to_string()), QVal::Text(txid.into())])?;
         // A checked proof or an earlier host retirement stands. All book writes
         // share the same status guard, in one D1 batch.
         const IDS: &str = "SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ? AND status IN ('unsigned', 'unprocessed', 'sending', 'nosend', 'nonfinal') AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.txid = transactions.txid AND r.status IN ('completed', 'doubleSpend'))";
@@ -509,7 +539,7 @@ mod tests {
     fn a_stack_over_the_budget_is_not_judged() {
         // `<8 KB> (OP_DUP OP_CAT) x 11 OP_DROP OP_0`: the stack passes the
         // budget, so the check refuses it as not judged, never as a failed
-        // script and never as taken (the rule keeper's ruling of 2026-12-16).
+        // script and never as taken.
         let mut unlock = vec![0x4d, 0x00, 0x20];
         unlock.extend_from_slice(&[0x42; 8 * 1024]);
         let mut lock = Vec::new();

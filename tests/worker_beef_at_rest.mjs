@@ -668,8 +668,8 @@ print(json.dumps(statements))
     say(`audit, trigger key: 200; summary lockedByFailed ${report.summary.lockedByFailed}, output ${planted.output} released`)
   }
 
-  // 6b. One payment through both doors (the stack's rule 22: every live door
-  // judges a payment's scripts under the node's word of the spend's era):
+  // 6b. One payment through both doors (every live door judges a payment's
+  // scripts under the node's word of the spend's era):
   // rows 1, 3, 4, 6, 7 and 10 of tests/payment_doors_agree.rs, the same bytes
   // inline and at rest; each door's verdict is the node's word the fixture
   // carries: taken, refused (data.code ERR_SPEND_REFUSED) or not judged

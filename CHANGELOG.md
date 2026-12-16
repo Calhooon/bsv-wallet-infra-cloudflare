@@ -54,9 +54,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   run would pass 2^31 units is stopped there, and a transaction whose inputs
   together pass 2^31 units is stopped after the input that crosses it; either
   is refused `ERR_NOT_JUDGED`, `cause: "workBudget"`, naming the transaction
-  and that input, never as invalid and never taken. The figure is the
-  node's own bound for validating a non-standard transaction; the most an
-  input of the stored production bundles spends is 14,660 units.
+  and that input, never as invalid and never taken. 2^31 units is a figure
+  of this stack's, not a constant of the node's: it is anchored on the
+  node's own bound of about one second for validating a non-standard
+  transaction. The most an input of the stored production bundles spends
+  is 14,660 units.
 - **A refusal carries a typed member** at both doors, beside its text,
   `-32602`, `parameter: "tx"`, so a caller tells the refusals apart by the
   member alone:
@@ -77,17 +79,37 @@ are named by their program and their date, and the manifest then read 0.1.0.
   `txid` names the transaction whose spend it is, the subject or an
   ancestor; `input` its input, or `null` for a rule of the whole
   transaction.
-- **`processAction`'s local script check judges each input under the same
-  word and budgets**, by bsv-rs's one-input door, each coin's height read
-  from its stored proof. A spend it does not judge fails the action as a
-  refused script does, the request's history recording
-  `refusal.outcome: "notJudged"` in place of `invalidTx`. A parent not held
-  here is still no verdict. **Before anything is written, it judges the
-  bytes it is about to send** (the stored input BEEF with the signed
-  transaction) by the payment doors' one judgment at the tip: a transaction
-  not final, a coinbase not matured, or either with no tip to settle it, is
-  refused with the payment doors' member, nothing written and the action
-  left as it was; with no stored input BEEF there is no such verdict.
+- **`processAction` judges what it sends in the call once, before anything
+  is written**: the action it sends, and each held action a `sendWith` sends
+  with it, each with its stored input BEEF, by the payment doors' own
+  judgment under the node's word at the tip. A coin's height is the one its
+  input BEEF proves. A refusal refuses the call with the payment doors'
+  member, `-32602`: `ERR_SPEND_REFUSED` (a script fails, or the transaction
+  pays a P2SH output, creates value or spends an output not there),
+  `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`. Nothing is written and nothing
+  sent: the action keeps its status and its inputs, a held action named in
+  `sendWith` stays held, and the same call can be made again once the
+  transaction is final or the coinbase matured.
+- **A held action is judged for finality and maturity when it is sent, not
+  before**: a no-send action whose lock time is ahead of the tip, or which
+  spends a coinbase not yet matured, is stored `nosend` with its inputs
+  held; the call that sends it with `sendWith` judges it then. A delayed
+  action is taken for the monitor's send, as any other.
+- **At `processAction` the server sends what it does not judge**: a coin or
+  a spend from before Genesis, a run past a budget, a lock time or a
+  coinbase's depth with the header service silent, an input BEEF it cannot
+  read. The action is sent as any other and the network judges it; nothing
+  is marked failed or invalid and no refusal is recorded. Only a script that
+  fails under the node's word ends the caller's own action before a send.
+  The same holds where a client reports its own post failed
+  (`updateTransactionStatusAfterBroadcast`). The payment doors still refuse
+  a payment they do not judge (`ERR_NOT_JUDGED`).
+- **Where no input BEEF is judged** (a held or delayed action, or none
+  stored), `processAction` checks each input by bsv-rs's one-input door
+  under the same word and budgets, against the caller's own stored parent,
+  the coin's height its stored proof; a coin with no stored proof is judged
+  in the spend's era. A script that fails there fails the action and
+  releases its inputs; a parent not held here is no verdict.
 - **A payment presented at rest that no broadcaster has taken stays
   `unproven`** and is sent again by the monitor on each pass, whatever a
   broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
@@ -109,6 +131,13 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - `tests/worker_beef_at_rest.mjs`: the same bytes inline and at rest in the
   Worker runtime, each refusal's member; a lock time above the tip and one
   at the tip's height with the header service silent and serving its tip.
+- `tests/worker_tracker_rule.mjs`: `processAction` at the header service's
+  tip in the Worker runtime: a no-send action not final, and one spending a
+  coinbase not matured, held; each sent with `sendWith` while it cannot be
+  mined, refused, and the first sent once its lock time has passed; a delayed action
+  taken; a P2SH output, a coin's era by its input BEEF and a failing script
+  refused before any write; a coin from before Genesis sent, with an input
+  BEEF and with none, and after a client's failed post kept as it was.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 

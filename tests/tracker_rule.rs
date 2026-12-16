@@ -49,9 +49,8 @@ fn false_source_script_is_a_local_refusal() {
 fn true_script_is_not_a_refusal() {
     assert!(script_refusal(&subject(""), &[output("51")]).is_none());
 }
-// The expected verdict changed by the rule keeper's ruling of 2026-12-16
-// (rule 22 (b)): an unmined spend is judged under the standard word, whose
-// clean-stack rule the mempool keeps; before it, no policy flag was applied.
+// An unmined spend is judged under the standard word, which keeps the
+// clean-stack rule: a spend that leaves an extra item on the stack fails.
 #[test]
 fn an_extra_stack_item_is_refused_under_the_standard_word() {
     assert!(matches!(

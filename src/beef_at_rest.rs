@@ -1025,7 +1025,7 @@ mod tests {
     // isolate's ceiling (the calls themselves are pinned by
     // `tests/payment_doors_agree.rs`).
     #[test]
-    fn the_payment_doors_judge_under_the_owners_memory_figure() {
+    fn the_payment_doors_judge_under_the_memory_budget() {
         assert_eq!(crate::node_word::SCRIPT_MEMORY_BUDGET, 8_000_000);
     }
 

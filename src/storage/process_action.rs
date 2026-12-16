@@ -24,6 +24,7 @@ use bsv_sdk::primitives::from_var_int;
 use chrono::Utc;
 use serde::Deserialize;
 
+use super::tracker_rule::{ScriptRefusal, SendJudgment};
 use super::StorageD1;
 
 // =============================================================================
@@ -369,10 +370,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // it, here and by the monitor: both are measured before anything is
         // written, and a pair over the budget is refused as too large.
         admit_signed_tx(raw_tx, input_beef_bytes.as_deref())?;
-        // The mining tip's word on what is about to be sent, before any write.
-        if let Some(input_beef) = input_beef_bytes.as_deref() {
-            self.mining_refusal(input_beef, raw_tx).await?;
-        }
 
         // =====================================================================
         // Step 7: Determine target status
@@ -392,6 +389,41 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         } else {
             ("sending", "unprocessed")
         };
+
+        // =====================================================================
+        // Step 7b: The judgment of what this call sends, before any write
+        // =====================================================================
+        // This call sends the transaction itself unless it is held (no-send)
+        // or delayed (the monitor sends it later), and each held companion it
+        // names in `sendWith` (the monitor posts it next). Each of those is
+        // judged here, once, with its input BEEF: a refusal refuses the call
+        // and nothing is written or sent; not judged is no verdict. A held or
+        // delayed transaction is judged for finality and maturity when it is
+        // sent, never before.
+        let sends_now = tx_status == "sending" && !args.is_delayed;
+        let judged = match input_beef_bytes.as_deref() {
+            Some(input_beef) if sends_now => self.judgment_before_send(input_beef, raw_tx).await,
+            _ => None,
+        };
+        let judged_here = judged.is_some();
+        let mut not_judged = Vec::new();
+        match judged {
+            Some(SendJudgment::Refused(e)) => return Err(e),
+            Some(SendJudgment::NotJudged(words)) => not_judged.push(words),
+            Some(SendJudgment::Taken) | None => {}
+        }
+        if !args.is_no_send || args.is_send_with {
+            for sw_txid in &args.send_with {
+                match self.judge_held(user_id, sw_txid).await? {
+                    Some(SendJudgment::Refused(e)) => return Err(e),
+                    Some(SendJudgment::NotJudged(words)) => not_judged.push(words),
+                    Some(SendJudgment::Taken) | None => {}
+                }
+            }
+        }
+        for words in &not_judged {
+            worker::console_log!("processAction: not judged, sent: {}", words);
+        }
 
         // =====================================================================
         // Step 8: Load output records for this transaction
@@ -638,12 +670,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
         bench.lap("write_batch_and_req");
 
-        // A script refusal established here is the only immediate-post failure.
-        // Missing local parent bytes are no verdict; the monitor keeps re-asking.
-        if let Some(refusal) = self.local_script_refusal(raw_tx).await? {
-            self.fail_local_script(user_id, provided_txid, &refusal, "processAction")
+        // With no judgment above (a held or delayed transaction, or no input
+        // BEEF), the one-input check against the caller's stored parents: a
+        // script that fails under the node's word ends the action here.
+        // Missing local parent bytes, and a spend not judged, are no verdict.
+        let fails = if judged_here {
+            None
+        } else {
+            match self.local_script_refusal(user_id, raw_tx).await? {
+                Some(ScriptRefusal::Fails(reason)) => Some(reason),
+                Some(ScriptRefusal::NotJudged { .. }) | None => None,
+            }
+        };
+        if let Some(reason) = fails {
+            self.fail_local_script(user_id, provided_txid, &reason, "processAction")
                 .await?;
-            let reason = refusal.words();
             return Ok(StorageProcessActionResults {
                 send_with_results: Some(vec![SendWithResult {
                     txid: provided_txid.to_string(),
@@ -857,6 +898,47 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         })
     }
 
+    /// The judgment of the caller's held transaction `txid` as a `sendWith`
+    /// sends it ([`SendJudgment`]): its stored request's bytes and input
+    /// BEEF. `None` when nothing of the caller's is held under `txid`, or
+    /// the request keeps no input BEEF.
+    async fn judge_held(&self, user_id: i64, txid: &str) -> Result<Option<SendJudgment>> {
+        #[derive(Deserialize)]
+        struct Held {
+            proven_tx_req_id: f64,
+            raw_tx: String,
+            input_beef: Option<String>,
+        }
+        let held: Option<Held> = Query::new(
+            "SELECT r.proven_tx_req_id, hex(r.raw_tx) AS raw_tx, hex(r.input_beef) AS input_beef \
+             FROM proven_tx_reqs r WHERE r.txid = ? AND r.status = 'nosend' \
+               AND EXISTS (SELECT 1 FROM transactions tx WHERE tx.txid = r.txid AND tx.user_id = ?)",
+        )
+        .bind(txid)
+        .bind(user_id)
+        .fetch_optional(self.db)
+        .await?;
+        let Some(held) = held else { return Ok(None) };
+        let raw_tx = hex::decode(&held.raw_tx).map_err(|e| Error::InternalError(e.to_string()))?;
+        let input_beef = match held.input_beef.filter(|h| !h.is_empty()) {
+            Some(h) => Some(hex::decode(h).map_err(|e| Error::InternalError(e.to_string()))?),
+            None => {
+                crate::r2::BlobStore::new(self.blobs)
+                    .get(
+                        "proven_tx_reqs",
+                        held.proven_tx_req_id as i64,
+                        "input_beef",
+                        None,
+                    )
+                    .await?
+            }
+        };
+        Ok(match input_beef {
+            Some(input_beef) => self.judgment_before_send(&input_beef, &raw_tx).await,
+            None => None,
+        })
+    }
+
     /// A client's post result is a history hint, never a failure verdict.
     /// Legacy clients carry only a bool; optional notes preserve richer words.
     pub async fn update_transaction_status_after_broadcast(
@@ -910,11 +992,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             };
             if let Some(bytes) = bytes {
                 if compute_txid(&bytes) == txid {
-                    if let Some(refusal) = self.local_script_refusal(&bytes).await? {
+                    if let Some(ScriptRefusal::Fails(reason)) =
+                        self.local_script_refusal(user_id, &bytes).await?
+                    {
                         self.fail_local_script(
                             user_id,
                             txid,
-                            &refusal,
+                            &reason,
                             "updateTransactionStatusAfterBroadcast",
                         )
                         .await?;

@@ -1,6 +1,6 @@
 //! One payment through both of this server's payment doors, beside the
-//! node's word for it (the stack's rule 22: every live door judges a
-//! payment's scripts under the node's word of the spend's era).
+//! node's word for it (every live door judges a payment's scripts under the
+//! node's word of the spend's era).
 //!
 //! - the inline door: `internalizeAction`'s local script check
 //!   (`storage::internalize_action::inline_script_check`) over the AtomicBEEF
@@ -11,7 +11,7 @@
 //!   `ChainParams::word_for_input(Word::Standard, tip + 1, source height)`
 //!   (the latest era the parameters know with no tip), each input of every
 //!   unproven transaction judged under it by the library's one-input door,
-//!   at this server's budgets (8,000,000 bytes of stack; the record's 2^31
+//!   at this server's budgets (8,000,000 bytes of stack; the stack's 2^31
 //!   units of work per input and for each unproven transaction's total,
 //!   charged by the library's `WorkBudget`), a spend or a coin from before
 //!   Genesis and a run past
@@ -30,11 +30,10 @@
 //! final, or its lock time is under the next block's height (a height lock)
 //! or the tip's median time past (a time lock); a coinbase's output is
 //! spendable a hundred blocks deep at the next block's height. Its measured
-//! source for "not final is never accepted" is the stack's node-client
-//! contract (`spec/node-client-contract.md` at `e08acd20`): the row
-//! `tl.nonfinal-pool` (one node holds a non-final transaction in its
-//! non-final pool, the other refuses it; neither accepts it), its case
-//! `mempool/nonfinal-held-height-equality`. No measured row covers the
+//! source for "not final is never accepted" is the stack's measure of two
+//! node clients (one holds a non-final transaction in its non-final pool,
+//! the other refuses it; neither accepts it), at a lock time equal to the
+//! next block's height. No measured case covers the
 //! coinbase depth of a hundred, the median time past for a time lock, or a
 //! lock time exactly at the tip's height being final for the next block:
 //! these rest on the rule's words.
@@ -68,17 +67,16 @@ const CHRONICLE: u32 = 943_816;
 const NOW: u32 = 950_000;
 const SATS: u64 = 10_000;
 const MTP: u32 = 1_700_000_000;
-/// The owner's stack-memory figure for both payment doors (2026-12-09).
+/// This server's stack-memory figure for both payment doors.
 const MEMORY_BUDGET: usize = 8_000_000;
-/// The stack's recorded work figure (its keeper's reading of 2026-12-16,
-/// from the owner's rulings of 2026-10-29 and 10-30): 2^31 units an input,
-/// and the same figure for an unproven transaction's total, the node's own
-/// bound for a non-standard transaction's validation.
-const RECORD_WORK: u64 = 1 << 31;
-/// The node's work budget, as the record states it.
+/// The stack's work figure: 2^31 units an input, and the same figure for an
+/// unproven transaction's total, anchored on the node's own bound of about
+/// one second for validating a non-standard transaction.
+const STACK_WORK: u64 = 1 << 31;
+/// The work budget at the stack's figure.
 const WORK_BUDGET: WorkBudget = WorkBudget::new()
-    .with_per_input(Some(RECORD_WORK))
-    .with_per_transaction(Some(RECORD_WORK));
+    .with_per_input(Some(STACK_WORK))
+    .with_per_transaction(Some(STACK_WORK));
 
 // =============================================================================
 // Verdicts
@@ -628,7 +626,7 @@ fn p2sh_of_zero() -> Vec<u8> {
     s
 }
 
-/// The rows: the second reader's ten, then further rules on which the
+/// The rows: ten rules of the node's word, then further rules on which the
 /// library's default mode and its word differ (`flags.rs`, the migration
 /// page's rows of the default mode). Each at a coin proven after Chronicle
 /// unless the row is about the coin's age.
@@ -957,7 +955,7 @@ fn element_then_false(size: usize) -> Vec<u8> {
 }
 
 // =============================================================================
-// The work budget: the record's figure at every door
+// The work budget: the stack's figure at every door
 // =============================================================================
 
 /// The element the budget's rows hash: 2 MiB, so an element and its copy sit
@@ -1023,31 +1021,20 @@ fn inline_words(b: &Built) -> (V, String) {
     }
 }
 
-/// `processAction`'s check (as [`process`]) and its words.
+/// `processAction`'s judgment (as [`process`]) and its words.
 fn process_words(b: &Built) -> (V, String) {
-    use bsv_sdk::script::LockingScript;
-    use bsv_sdk::transaction::TransactionOutput;
-    use rust_wallet_infra::storage::tracker_rule::{
-        mining_refusal, script_refusal, Coin as Stored, ScriptRefusal,
-    };
-    let word = NodeWord::at(None);
-    match block_on(mining_refusal(&b.input_beef, &b.subject, &word)) {
-        Ok(()) => {}
-        Err(Error::Refused { data, message }) => return (V::of_data(Some(&data)), message),
-        Err(e) => panic!("processAction: {e}"),
-    }
-    let (_, coins) = b.unproven.last().unwrap();
-    let coins: Vec<Stored> = coins
-        .iter()
-        .map(|(lock, height, _)| Stored {
-            output: TransactionOutput::new(SATS, LockingScript::from_binary(lock).unwrap()),
-            proven_height: *height,
-        })
-        .collect();
-    match script_refusal(&word, &b.subject, &coins) {
-        None => (V::Taken, String::new()),
-        Some(r @ ScriptRefusal::Fails(_)) => (V::Refused, r.words()),
-        Some(r @ ScriptRefusal::NotJudged { .. }) => (V::NotJudged, r.words()),
+    use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
+    match block_on(judgment_before_send(
+        &b.input_beef,
+        &b.subject,
+        &NodeWord::at(None),
+    )) {
+        Some(SendJudgment::Taken) => (V::Taken, String::new()),
+        Some(SendJudgment::Refused(Error::Refused { data, message })) => {
+            (V::of_data(Some(&data)), message)
+        }
+        Some(SendJudgment::NotJudged(words)) => (V::NotJudged, words),
+        other => panic!("processAction: {other:?}"),
     }
 }
 
@@ -1056,18 +1043,18 @@ fn process_words(b: &Built) -> (V, String) {
 type BudgetRow<'a> = (&'a str, Built, V, Option<(&'a str, Option<&'a str>)>);
 
 /// The work budget at both payment doors and at `processAction`'s check is
-/// the record's: 2^31 units an input (a spend within it taken, one past it
+/// the stack's: 2^31 units an input (a spend within it taken, one past it
 /// not judged by the per-input bound, stopped as it runs), and 2^31 units
 /// for a transaction's total (two inputs each within it, together past it,
 /// not judged by the transaction's bound). Each refusal's words name the
 /// bound that stopped it and its figure, so a door that drops either bound,
 /// or names another figure, fails here.
 #[test]
-fn the_work_budget_is_the_records_figure() {
+fn the_work_budget_is_the_stacks_figure() {
     // The per-input bound's words name the figure but not the transaction's
     // bound; the transaction's bound names itself and the figure.
-    let figure = format!("budget {RECORD_WORK}");
-    let per_tx = format!("exceeded transaction work budget {RECORD_WORK} units");
+    let figure = format!("budget {STACK_WORK}");
+    let per_tx = format!("exceeded transaction work budget {STACK_WORK} units");
     let per_input = (figure.as_str(), Some("transaction work budget"));
     let total = (per_tx.as_str(), None);
     let rows: Vec<BudgetRow> = vec![
@@ -1133,7 +1120,7 @@ fn the_work_budget_is_the_records_figure() {
     }
     assert!(
         wrong.is_empty(),
-        "the work budget is not the record's: {wrong:#?}"
+        "the work budget is not the stack's: {wrong:#?}"
     );
 }
 
@@ -1556,34 +1543,18 @@ fn the_worker_fixtures_are_these_payments() {
 // The mining tip: finality and a coinbase's maturity at every door
 // =============================================================================
 
-/// `processAction`'s check of the same transaction, signed, with its
-/// ancestors as its stored input BEEF: the mining tip's word on what it would
-/// send (`tracker_rule::mining_refusal`), then the script check of each input
-/// (`tracker_rule::script_refusal`), both under the word at `tip`.
+/// `processAction`'s judgment of the same transaction, signed, with its
+/// ancestors as its stored input BEEF, as it is about to send it
+/// (`tracker_rule::judgment_before_send`), under the word at `tip`. Its
+/// verdict, before what the call does with it: not judged is sent.
 fn process(b: &Built, tip: Option<u32>) -> V {
-    use bsv_sdk::script::LockingScript;
-    use bsv_sdk::transaction::TransactionOutput;
-    use rust_wallet_infra::storage::tracker_rule::{
-        mining_refusal, script_refusal, Coin as Stored, ScriptRefusal,
-    };
+    use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
     let word = NodeWord::at(tip_at(tip));
-    match block_on(mining_refusal(&b.input_beef, &b.subject, &word)) {
-        Ok(()) => {}
-        Err(Error::Refused { data, .. }) => return V::of_data(Some(&data)),
-        Err(e) => panic!("processAction: {e}"),
-    }
-    let (_, coins) = b.unproven.last().unwrap();
-    let coins: Vec<Stored> = coins
-        .iter()
-        .map(|(lock, height, _)| Stored {
-            output: TransactionOutput::new(SATS, LockingScript::from_binary(lock).unwrap()),
-            proven_height: *height,
-        })
-        .collect();
-    match script_refusal(&word, &b.subject, &coins) {
-        None => V::Taken,
-        Some(ScriptRefusal::Fails(_)) => V::Refused,
-        Some(ScriptRefusal::NotJudged { .. }) => V::NotJudged,
+    match block_on(judgment_before_send(&b.input_beef, &b.subject, &word)) {
+        Some(SendJudgment::Taken) => V::Taken,
+        Some(SendJudgment::Refused(Error::Refused { data, .. })) => V::of_data(Some(&data)),
+        Some(SendJudgment::NotJudged(_)) => V::NotJudged,
+        other => panic!("processAction: {other:?}"),
     }
 }
 
@@ -1717,8 +1688,9 @@ fn the_mining_tip_cases_at_every_door() {
     );
 }
 
-/// Each refusal of the mining tip's cases as a caller meets it at both doors:
-/// the code, `-32602`, `parameter: "tx"`, and the member that tells it apart.
+/// Each refusal of the mining tip's cases as a caller meets it at both doors
+/// and at `processAction` (which sends what it does not judge): the code,
+/// `-32602`, `parameter: "tx"`, and the member that tells it apart.
 #[test]
 fn the_three_refusals_are_told_apart_by_a_member() {
     use rust_wallet_infra::door::errors::rpc_error;
@@ -1762,17 +1734,15 @@ fn the_three_refusals_are_told_apart_by_a_member() {
         ))
         .unwrap_err()
         .into();
-        let process_err = block_on(rust_wallet_infra::storage::tracker_rule::mining_refusal(
-            &b.input_beef,
-            &b.subject,
-            &word,
-        ))
-        .unwrap_err();
-        for (door, e) in [
-            ("inline", inline_err),
-            ("at rest", rest_err),
-            ("processAction", process_err),
-        ] {
+        use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
+        let mut refusals = vec![("inline", inline_err), ("at rest", rest_err)];
+        // At `processAction` a spend not judged is no verdict: it is sent.
+        match block_on(judgment_before_send(&b.input_beef, &b.subject, &word)) {
+            Some(SendJudgment::Refused(e)) => refusals.push(("processAction", e)),
+            Some(SendJudgment::NotJudged(_)) if code == "ERR_NOT_JUDGED" => {}
+            other => panic!("processAction: {other:?}"),
+        }
+        for (door, e) in refusals {
             let wire = rpc_error(serde_json::json!(1), &e);
             println!("WIRE {door:<13} {code:<22} {}", wire["error"]);
             assert_eq!(wire["error"]["code"], -32602, "{door}: {wire}");
@@ -1942,4 +1912,89 @@ fn the_header_chain_makes_the_tip() {
         rust_wallet_infra::node_word::tip_of(&t),
         Some(ChainTip::new(NOW, MTP))
     );
+}
+
+/// The cases of `processAction`'s judgment of what it sends, at the tip
+/// `NOW`: a send with a lock time ahead of the tip and a P2SH output; a coin
+/// its input BEEF proves before Chronicle, locked by `OP_2 OP_2MUL OP_4
+/// OP_EQUAL`; a coin proven before Genesis.
+fn signer_cases() -> [(&'static str, Case); 3] {
+    let spend =
+        |rule, coin, lock: Vec<u8>| case("s", rule, 1, coin, lock, Unlock::Bytes(Vec::new()));
+    [
+        (
+            "a lock time ahead of the tip and a P2SH output",
+            Case {
+                lock_time: NOW + 10,
+                sequence: 0xFFFF_FFFE,
+                pays: vec![p2sh_of_zero()],
+                ..spend(
+                    "p2sh output, not final",
+                    Coin::Proven(NOW - 500),
+                    vec![0x51],
+                )
+            },
+        ),
+        (
+            "a coin proven before Chronicle, OP_2MUL",
+            spend(
+                "OP_2MUL, a coin before Chronicle",
+                Coin::Proven(CHRONICLE - 1),
+                vec![0x52, 0x8d, 0x54, 0x87],
+            ),
+        ),
+        (
+            "a coin proven before Genesis",
+            spend("a coin before Genesis", Coin::Proven(600_000), vec![0x51]),
+        ),
+    ]
+}
+
+/// `processAction`'s one judgment of what it sends, with its input BEEF:
+/// the payment doors' own judgment, every answer kept. The P2SH output is
+/// refused though the lock time is also ahead of the tip (the first refusal
+/// the judgment reaches decides, and either refuses); a coin's era is the
+/// height its input BEEF proves, whatever a stored row says of it; a coin
+/// from before Genesis is not judged, and the call sends it.
+#[test]
+fn process_actions_one_judgment_keeps_every_answer() {
+    use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
+    let word = NodeWord::at(tip_at(Some(NOW)));
+    let [shaped, era, old] = signer_cases().map(|(_, c)| build(&c));
+    for (name, b, want) in [
+        (
+            "a P2SH output, not final",
+            &shaped,
+            Some("ERR_SPEND_REFUSED"),
+        ),
+        (
+            "OP_2MUL, a coin before Chronicle",
+            &era,
+            Some("ERR_SPEND_REFUSED"),
+        ),
+        ("a coin before Genesis", &old, None),
+    ] {
+        let got = block_on(judgment_before_send(&b.input_beef, &b.subject, &word));
+        println!("SIGNER {name}: {got:?}");
+        match (got, want) {
+            (Some(SendJudgment::Refused(Error::Refused { data, .. })), Some(code)) => {
+                assert_eq!(data["code"], code, "{name}")
+            }
+            (Some(SendJudgment::NotJudged(words)), None) => {
+                assert!(words.contains("before Genesis"), "{name}: {words}")
+            }
+            (other, _) => panic!("{name}: {other:?}"),
+        }
+    }
+    // Without the P2SH output the same lock time is not final.
+    let late = build(&Case {
+        pays: vec![vec![0x51]],
+        ..signer_cases()[0].1.clone()
+    });
+    match block_on(judgment_before_send(&late.input_beef, &late.subject, &word)) {
+        Some(SendJudgment::Refused(Error::Refused { data, .. })) => {
+            assert_eq!(data["code"], "ERR_NOT_FINAL")
+        }
+        other => panic!("not final: {other:?}"),
+    }
 }
