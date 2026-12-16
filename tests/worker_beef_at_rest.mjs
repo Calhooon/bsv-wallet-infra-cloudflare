@@ -676,6 +676,7 @@ print(json.dumps(statements))
   // at rest; each door's verdict is the node's word the fixture carries.
   {
     const fixtures = JSON.parse(readFileSync('tests/fixtures/payment_doors.json', 'utf8'))
+    const differ = []
     for (const [k, f] of fixtures.entries()) {
       rootAt.set(f.height, Buffer.from(f.root, 'hex').reverse())
       const beef = Buffer.from(f.beef, 'hex')
@@ -690,8 +691,9 @@ print(json.dumps(statements))
       }
       rootAt.delete(f.height)
       say(`row ${f.row} (${f.rule}): inline ${verdicts.inline}, at rest ${verdicts['at rest']}, the node ${f.node}`)
-      assert.deepEqual([verdicts.inline, verdicts['at rest']], [f.node, f.node], `row ${f.row}: ${JSON.stringify(verdicts)}`)
+      if (verdicts.inline !== f.node || verdicts['at rest'] !== f.node) differ.push(`row ${f.row}: ${JSON.stringify(verdicts)}`)
     }
+    assert.deepEqual(differ, [], 'a door does not say the node\'s word')
   }
 
   // 7. NL-7c: the monitor posts the subject at rest, which has no proof and
