@@ -201,6 +201,7 @@ pub fn bump_of(height: u64, txid: [u8; 32]) -> Vec<u8> {
     bump(height, &[vec![(0, 2, txid)]])
 }
 
+#[derive(Clone)]
 pub enum Entry {
     Raw(Vec<u8>),
     Proven(u64, Vec<u8>),

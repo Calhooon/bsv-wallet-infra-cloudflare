@@ -8,7 +8,13 @@
 //     block behind a proof the payment carries, the same bytes at both doors;
 //  3. a coin whose creator the payment does not prove is judged under every era its interval
 //     of heights touches: the stack's three coin-era witnesses, and a parent over coins proven
-//     before Chronicle with a lock only the newer era runs (not judged; with its proof, refused).
+//     before Chronicle with a lock only the newer era runs (not judged; with its proof, refused);
+//  4. the same payment whatever the order of its transactions on the wire, and with one of them
+//     written twice: one verdict at both doors;
+//  5. the other readings of a transaction are inside its work budget, and run only for a payment
+//     the verifier's own pass has not refused: six heavy inputs cost what one does;
+//  6. a tip read begun before a newer root is checked and answering after it is not held: the
+//     next honest payment at the newer height is taken.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -56,6 +62,17 @@ const atomic = entries => {
   return Buffer.concat([u32(0x01010101), hash(subject), u32(0xefbe0002), varint(bumps.length), ...bumps,
     varint(entries.length), ...body])
 }
+// An AtomicBEEF (V2) of `wire` in that order, a transaction named twice written twice, the
+// subject `subject`.
+const atomicWire = (wire, subject) => {
+  const proven = [...new Set(wire.filter(e => e.height !== undefined))]
+  const bumps = proven.map(e => Buffer.concat([varint(e.height), Buffer.from([1, 1, 0, 2]), hash(e.raw)]))
+  const body = wire.map(e => e.height === undefined
+    ? Buffer.concat([Buffer.from([0]), e.raw])
+    : Buffer.concat([Buffer.from([1]), varint(proven.indexOf(e)), e.raw]))
+  return Buffer.concat([u32(0x01010101), hash(subject.raw), u32(0xefbe0002), varint(bumps.length), ...bumps,
+    varint(wire.length), ...body])
+}
 let marker = 0
 // A coin from outside the BEEF, never the same twice.
 const nowhere = () => { const b = Buffer.alloc(32, 0xa0); b.writeUInt32LE(++marker); return b }
@@ -100,6 +117,14 @@ let stall = false
 // How long the header service holds its tip before it answers (a slow service that answers).
 let slow = 0
 let tipAsks = 0
+// Section 6: { tip, asked } holds the next tip read's answer at `tip` until `asked` resolves.
+let tipUntilRoot = null
+// The headers of the held answer, served by the range route while it is read.
+let heldHeaders = null
+// Called once when the tip's route is next asked.
+let onTipAsk = null
+// A root lookup at a height resolves the waiter registered for it.
+const rootAsked = new Map()
 const rootAt = new Map()
 const outbound = async request => {
   const url = new URL(request.url)
@@ -109,21 +134,27 @@ const outbound = async request => {
   }
   if (url.host === 'headers.test' && url.pathname === '/findChainTipHeaderHex') {
     tipAsks++
+    if (onTipAsk) { onTipAsk(); onTipAsk = null }
     // The stub holds its answer, then answers nothing.
     if (stall) { await new Promise(r => setTimeout(r, STALL_MS)); return new Response('stalled', { status: 504 }) }
     if (!served) return new Response('not found', { status: 404 })
     if (slow) await new Promise(r => setTimeout(r, slow))
+    // Section 6: the tip as it stood when the read began, answered once a newer root is asked.
+    if (tipUntilRoot) { const { tip, asked } = tipUntilRoot; tipUntilRoot = null; await asked; await new Promise(r => setTimeout(r, 200)); return new Response(JSON.stringify({ status: 'success', value: { height: tip.height, hash: tip.hash } }), { headers: { 'content-type': 'application/json' } }) }
     return new Response(JSON.stringify({ status: 'success', value: { height: served.height, hash: served.hash } }), { headers: { 'content-type': 'application/json' } })
   }
   if (url.host === 'headers.test' && url.pathname === '/getHeaders') {
     if (stall || !served) return new Response('not found', { status: 404 })
     const from = Number(url.searchParams.get('height'))
+    const old = heldHeaders && from >= heldHeaders.height - 10 && from <= heldHeaders.height ? heldHeaders : null
+    if (old) { const count = Number(url.searchParams.get('count')); return new Response(JSON.stringify({ status: 'success', value: old.headers.slice((from - (old.height - 10)) * 160, (from - (old.height - 10) + count) * 160) }), { headers: { 'content-type': 'application/json' } }) }
     const count = Number(url.searchParams.get('count'))
     const hex = served.headers.slice((from - (served.height - 10)) * 160, (from - (served.height - 10) + count) * 160)
     return new Response(JSON.stringify({ status: 'success', value: hex }), { headers: { 'content-type': 'application/json' } })
   }
   if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
     const height = Number(url.searchParams.get('height'))
+    if (rootAsked.has(height)) { rootAsked.get(height)(); rootAsked.delete(height) }
     const roots = rootAt.get(height) || []
     const root = roots[roots.length - 1]
     return new Response(JSON.stringify({ status: 'success', value: { merkleRoot: root ? display(root) : '00'.repeat(32), height } }), { headers: { 'content-type': 'application/json' } })
@@ -175,10 +206,11 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     return { status: response.status, body: response.status === 200 ? JSON.parse(await response.text()) : null }
   }
   let k = 0
-  // The payment through one door: 'taken', or its data.code with data.cause.
-  return async (form, entries) => {
+  // The payment through one door: 'taken', or its data.code with data.cause. `subject`, when
+  // given, names the subject of entries written in any order.
+  return async (form, entries, subject) => {
     carry(entries)
-    const beef = atomic(entries)
+    const beef = subject ? atomicWire(entries, subject) : atomic(entries)
     const args = form === 'inline' ? { tx: beef.toString('hex') }
       : { beefAtRest: await (async () => { const key = `02aa/era-${k++}.beef`; const o = await atRest.put(key, new Uint8Array(beef), { customMetadata: { 'recipient-identity-key': caller } }); return { r2Key: key, size: beef.length, etag: o.etag, bucket: BUCKET } })() }
     let r
@@ -302,6 +334,102 @@ try {
   await witness('the same parent with its proof', 980000, () => chainOver([900000, 905000], NEWER_ONLY, 910000), 'ERR_SPEND_REFUSED')
   // An honest chain over a coin proven after Chronicle: one reading, taken.
   await witness('an honest chain over a newer coin', 980000, () => chainOver([CHRONICLE + 5000], NEWER_ONLY), 'taken')
+  // 4. The same payment whatever the order of its transactions on the wire. A parent mined
+  // before Chronicle carried without its proof, over a coin proven before Chronicle, its output
+  // passing only under the newer era: written with the subject ahead of its parent, and with
+  // the parent ahead of its own proven parent, at both doors, as parent first.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    const g = parentAt(900000)
+    const p = { raw: tx([[hash(g.raw), 0, Buffer.alloc(0)]], [[1000, NEWER_ONLY]]) }
+    const s = subjectOf(p.raw)
+    for (const [name, wire] of [['parent first', [g, p, s]], ['the subject ahead of its parent', [g, s, p]],
+      ['the parent ahead of its proven parent', [p, g, s]], ['the subject first', [s, p, g]]]) {
+      for (const form of ['at rest', 'inline']) {
+        await check(`4 ${name}, ${form}: not judged (coinEraUnsettled)`, async () => {
+          const v = await door(form, wire, s)
+          console.log(`  ${name}, ${form}: ${v}`)
+          assert.equal(v, 'ERR_NOT_JUDGED coinEraUnsettled')
+        })
+      }
+    }
+    // A transaction written twice: a coin proven before Chronicle with two outputs, a child
+    // spending one written twice, an unproven parent spending the other and the child, its
+    // output passing only under the newer era. As the same bytes without the repeat.
+    const p2 = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE], [1000, OP_TRUE]]), height: 700000 }
+    const t1 = { raw: tx([[hash(p2.raw), 0, Buffer.alloc(0)]], [[1000, OP_TRUE]]) }
+    const u = { raw: tx([[hash(p2.raw), 1, Buffer.alloc(0)], [hash(t1.raw), 0, Buffer.alloc(0)]], [[2000, NEWER_ONLY]]) }
+    const s2 = subjectOf(u.raw)
+    for (const [name, wire] of [['written once', [p2, t1, u, s2]], ['a child written twice', [p2, t1, t1, u, s2]]]) {
+      for (const form of ['at rest', 'inline']) {
+        await check(`4 ${name}, ${form}: not judged (coinEraUnsettled)`, async () => {
+          const v = await door(form, wire, s2)
+          console.log(`  ${name}, ${form}: ${v}`)
+          assert.equal(v, 'ERR_NOT_JUDGED coinEraUnsettled')
+        })
+      }
+    }
+  }
+
+  // 5. The other readings inside the transaction's work budget. A lock that hashes about 1.2e9
+  // units and passes in every era (OP_1 <3,999,900> OP_NUM2BIN, 300 times OP_DUP OP_SHA256
+  // OP_DROP, OP_DROP OP_1); two pass a transaction's total of 2^31. A parent over a coin proven
+  // before Chronicle with n such outputs, unproven; the subject spends them all.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    const heavy = Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x9c, 0x08, 0x3d]), Buffer.from([0x80]),
+      Buffer.concat(Array.from({ length: 300 }, () => Buffer.from([0x76, 0xa8, 0x75]))), Buffer.from([0x75, 0x51])])
+    const heavyPayment = (n, lockTime = 0, sequence = 0xffffffff) => {
+      const g = parentAt(900000 - n - (lockTime ? 7 : 0))
+      const p = { raw: tx([[hash(g.raw), 0, Buffer.alloc(0)]], Array.from({ length: n }, () => [1000 / n | 0, heavy])) }
+      const x = { raw: tx(Array.from({ length: n }, (_, v) => [hash(p.raw), v, Buffer.alloc(0)]), [[100 + (++marker % 50), OP_TRUE]], lockTime, sequence) }
+      return [g, p, x]
+    }
+    const [one, msOne] = await timed(() => door('at rest', heavyPayment(1)))
+    const [six, msSix] = await timed(() => door('at rest', heavyPayment(6)))
+    const [late, msLate] = await timed(() => door('at rest', heavyPayment(6, 990000, 0xfffffffe)))
+    console.log(`  one heavy input: ${one} in ${msOne} ms; six: ${six} in ${msSix} ms; six, not final: ${late} in ${msLate} ms`)
+    await check('5a one heavy input: taken', async () => assert.equal(one, 'taken'))
+    await check('5b six heavy inputs pass the total at the second: not judged, at about the cost of one', async () => {
+      assert.equal(six, 'ERR_NOT_JUDGED workBudget')
+      assert.ok(msSix < msOne * 2, `six ${msSix} ms, one ${msOne} ms`)
+    })
+    await check('5c six heavy inputs in a transaction not final: refused for that at once', async () => {
+      assert.equal(late, 'ERR_NOT_FINAL')
+      assert.ok(msLate < msOne / 2, `not final ${msLate} ms, one heavy input ${msOne} ms`)
+    })
+  }
+
+  // 6. A tip read begun before a newer root is checked, answering after it. A fresh isolate,
+  // the header service at H: a payment starts the tip's read, which the service holds; a payment
+  // proving a block at H + 1 is checked meanwhile and taken; then the read answers H. The next
+  // honest payment, a lock time at H + 1 over a coin proven at H - 100, is taken.
+  {
+    const H = 985000
+    door = await boot()
+    served = tipAt(H + 1)
+    heldHeaders = tipAt(H)
+    let asked
+    tipUntilRoot = { tip: heldHeaders, asked: new Promise(r => { asked = r }) }
+    rootAsked.set(H + 1, asked)
+    // The second payment once the first has asked for the tip.
+    const first = new Promise(r => { onTipAsk = r })
+    const a = door('inline', ordinary(H - 50))
+    await first
+    const b = door('at rest', ordinary(H + 1, 0, 0xffffffff, true))
+    const [va, vb] = await Promise.all([a, b])
+    heldHeaders = null
+    served = tipAt(H)
+    await check('6 the read that answered below a height seen is not held: the next honest payment at H + 1 is taken', async () => {
+      const vc = await door('inline', ordinary(H - 100, H + 1, 0xfffffffe))
+      console.log(`  the payment whose read was held: ${va}; the payment proving H + 1: ${vb}; then a lock time at H + 1: ${vc}`)
+      assert.equal(va, 'taken')
+      assert.equal(vb, 'taken')
+      assert.equal(vc, 'taken')
+    })
+  }
 } finally {
   for (const mf of instances) await mf.dispose()
 }

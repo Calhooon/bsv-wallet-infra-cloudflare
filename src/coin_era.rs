@@ -12,9 +12,10 @@
 //!   among the creators of its own inputs, an unproven one of those giving
 //!   its own floor, recursively (a transaction is mined no earlier than any
 //!   coin it spends). With none, the floor is unknown: below Genesis.
-//! - **ceiling**, for an unproven creator: the spend's height (the tip plus
-//!   one), never below the floor; with no tip, the latest activation the
-//!   chain's parameters know, never below the floor.
+//! - **ceiling**, for an unproven creator: the spend's height, never below
+//!   the floor: the tip plus one (with no tip, the latest activation the
+//!   chain's parameters know), and never below the highest height the
+//!   payment's checked proofs give plus one ([`spend_height`]).
 //! - **readings**: the eras from the floor's to the ceiling's. One era is
 //!   one reading. Several are each run: all pass, the spend is taken; all
 //!   fail, it is refused; otherwise it is not judged
@@ -25,8 +26,10 @@
 //!
 //! A height feeds a floor only from a path whose root was checked against
 //! the headers before any judgment, never from a path proving a 64-byte
-//! transaction; a door whose root check is off takes no floor at all. The
-//! functions here are the rule alone; `crate::beef_at_rest` holds the
+//! transaction; a door whose root check is off takes no floor at all. A
+//! floor is read from every transaction the payment carries, whatever their
+//! order on the wire and however often one is repeated: a creator the
+//! payment does not carry gives none. The functions here are the rule alone; `crate::beef_at_rest` holds the
 //! payment's heights and runs the readings through the library.
 
 use bsv_sdk::block::ChainParams;
@@ -112,10 +115,22 @@ pub struct Interval {
     pub high: u32,
 }
 
-/// The interval of `creator` for a spend at the door's `tip` (`None`: no
-/// tip) under `chain`.
+/// The spend's own height: the greater of the door's tip plus one (with no
+/// tip, the latest activation the chain's parameters know) and the highest
+/// height the payment's checked proofs give plus one. A payment's proof is
+/// of a block the chain already holds, so the next block is above it.
 #[must_use]
-pub fn interval(creator: Creator, tip: Option<u32>, chain: &ChainParams) -> Interval {
+pub fn spend_height(tip: Option<u32>, highest: Option<u32>, chain: &ChainParams) -> u32 {
+    let by_tip = match tip {
+        Some(t) => t.saturating_add(1),
+        None => chain.genesis_height.max(chain.chronicle_height),
+    };
+    by_tip.max(highest.map_or(0, |h| h.saturating_add(1)))
+}
+
+/// The interval of `creator` for a spend at `spend` ([`spend_height`]).
+#[must_use]
+pub fn interval(creator: Creator, spend: u32) -> Interval {
     match creator {
         Creator::Proven(h) => Interval {
             floor: Some(h),
@@ -124,10 +139,6 @@ pub fn interval(creator: Creator, tip: Option<u32>, chain: &ChainParams) -> Inte
         },
         Creator::Unproven { floor } => {
             let low = floor.unwrap_or(0);
-            let spend = match tip {
-                Some(t) => t.saturating_add(1),
-                None => chain.genesis_height.max(chain.chronicle_height),
-            };
             Interval {
                 floor,
                 low,
@@ -188,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_proven_creator_is_one_height_and_one_reading() {
-        let i = interval(Creator::Proven(900_000), Some(960_000), &main());
+        let i = interval(Creator::Proven(900_000), 960_001);
         assert_eq!((i.low, i.high), (900_000, 900_000));
         assert_eq!(readings(i, &main()), vec![Era::AfterGenesis]);
     }
@@ -199,8 +210,7 @@ mod tests {
             Creator::Unproven {
                 floor: Some(943_816),
             },
-            Some(943_814),
-            &main(),
+            spend_height(Some(943_814), None, &main()),
         );
         assert_eq!((i.low, i.high), (943_816, 943_816));
         assert_eq!(readings(i, &main()), vec![Era::AfterChronicle]);
@@ -208,7 +218,10 @@ mod tests {
 
     #[test]
     fn an_unknown_floor_reaches_before_genesis_and_is_not_judged() {
-        let i = interval(Creator::Unproven { floor: None }, None, &main());
+        let i = interval(
+            Creator::Unproven { floor: None },
+            spend_height(None, None, &main()),
+        );
         assert_eq!(i.low, 0);
         assert_eq!(i.high, 943_816);
         let eras = readings(i, &main());
@@ -217,6 +230,16 @@ mod tests {
             verdict(&eras, |_| true),
             Verdict::NotJudged(crate::node_word::BEFORE_GENESIS)
         );
+    }
+
+    #[test]
+    fn the_spend_is_above_the_tip_and_above_every_proof() {
+        let c = main();
+        assert_eq!(spend_height(Some(943_810), Some(943_815), &c), 943_816);
+        assert_eq!(spend_height(Some(967_896), Some(700_000), &c), 967_897);
+        assert_eq!(spend_height(None, Some(700_000), &c), 943_816);
+        assert_eq!(spend_height(None, Some(950_000), &c), 950_001);
+        assert_eq!(spend_height(None, None, &c), 943_816);
     }
 
     #[test]

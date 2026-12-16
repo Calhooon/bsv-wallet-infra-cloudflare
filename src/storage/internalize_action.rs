@@ -678,9 +678,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
         // Step 1b: BEEF verification (Phase 3)
         // Mode is controlled by the BEEF_VERIFICATION env var:
-        //   "skip"     — no verification (default, safe while ChainTracks is down)
-        //   "log_only" — verify and log failures, but accept all payments
-        //   "strict"   — reject payments with invalid BEEF proofs
+        //   "strict"   — every root checked; a payment whose root is not
+        //                carried is refused (the default, and any word not
+        //                named below)
+        //   "log_only" — roots checked and a failure logged, never refused
+        //   "skip"     — no check here
+        // Under either of the last two no height feeds a coin's era, so a
+        // spend of an unproven parent's output is not judged.
         {
             let mode = self.beef_verification_mode;
             let provider = self.header_provider;

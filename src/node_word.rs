@@ -207,6 +207,9 @@ thread_local! {
     /// The read in flight in this isolate, which every request waiting on a
     /// tip shares.
     static READING: RefCell<Option<Rc<RefCell<Reading>>>> = const { RefCell::new(None) };
+    /// The highest height this isolate has seen confirmed: a root the
+    /// header client checked, or a tip it read.
+    static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// How often a request waiting on another request's read looks for its
@@ -279,8 +282,11 @@ pub fn now_ms() -> i64 {
 }
 
 /// The invalidation of the held tip: a header at `height` above it, which the
-/// server has learned of (a root the header client confirmed), ends it.
+/// server has learned of (a root the header client confirmed), ends it, and
+/// the height is the highest seen if it is above it ([`mining_tip`] never
+/// holds a tip below that).
 pub fn saw_header_at(height: u32) {
+    SEEN.with(|seen| seen.set(seen.get().max(height)));
     HELD_TIP.with(|held| {
         let mut held = held.borrow_mut();
         if held.is_some_and(|(tip, _)| height > tip.height) {
@@ -292,6 +298,7 @@ pub fn saw_header_at(height: u32) {
 /// Forget the held tip and a remembered silence (a test's fresh isolate).
 pub fn forget_tip() {
     HELD_TIP.with(|held| *held.borrow_mut() = None);
+    SEEN.with(|seen| seen.set(0));
     SILENT_SINCE.with(|s| *s.borrow_mut() = None);
 }
 
@@ -314,12 +321,17 @@ pub fn no_older_than(tip: Option<ChainTip>, highest: Option<u32>) -> Option<Chai
 /// The mining tip at `clock`'s time (ms): the held one while it is younger than
 /// [`TIP_LIFETIME_MS`]; none while a failed read is younger than
 /// [`TIP_SILENT_MS`]; else the read in flight, which every request waiting
-/// on it shares for at most [`TIP_READ_LIMIT_MS`], or one read of `headers`
-/// (two calls, bounded by [`TIP_READ_LIMIT_MS`] where they are made), held
-/// if it stands. A read in flight longer than twice the limit is not waited
-/// on (its request may have ended without answering). `None` when the
-/// header service does not answer or its headers do not make a tip
-/// ([`tip_of`]). A failed read's silence is counted from when it ended.
+/// on it shares for at most [`TIP_READ_LIMIT_MS`] by `clock`, or one read
+/// of `headers` (two calls, bounded by [`TIP_READ_LIMIT_MS`] where they are
+/// made). A read in flight longer than twice the limit is not waited on
+/// (its request may have ended without answering). `None` when the header
+/// service does not answer or its headers do not make a tip ([`tip_of`]).
+/// A failed read's silence is counted from when it ended. A tip is never
+/// below the highest height this isolate has seen confirmed
+/// ([`saw_header_at`]): a read that answers below it (one begun before a
+/// newer root was checked) is not held, and its answer is lifted to that
+/// height for the payments in hand, as a payment's own proofs lift its tip
+/// ([`no_older_than`]).
 pub async fn mining_tip<H: HeaderService>(
     headers: &H,
     clock: impl Fn() -> i64,
@@ -338,16 +350,14 @@ pub async fn mining_tip<H: HeaderService>(
     let fresh = |r: &Rc<RefCell<Reading>>| now - r.borrow().started < 2 * TIP_READ_LIMIT_MS as i64;
     let in_flight = READING.with(|r| r.borrow().clone()).filter(fresh);
     if let Some(reading) = in_flight {
-        let mut waited = 0;
         loop {
             if let Some(tip) = reading.borrow().answer {
                 return tip;
             }
-            if waited >= TIP_READ_LIMIT_MS {
+            if clock() - now >= TIP_READ_LIMIT_MS as i64 {
                 return None;
             }
             pause(TIP_WAIT_STEP_MS).await;
-            waited += TIP_WAIT_STEP_MS;
         }
     }
     let reader = Reader(Rc::new(RefCell::new(Reading {
@@ -355,10 +365,16 @@ pub async fn mining_tip<H: HeaderService>(
         answer: None,
     })));
     READING.with(|r| *r.borrow_mut() = Some(reader.0.clone()));
-    let tip = headers.tip_headers().await.ok().and_then(|t| tip_of(&t));
-    HELD_TIP.with(|held| *held.borrow_mut() = tip.map(|tip| (tip, now)));
+    let read = headers.tip_headers().await.ok().and_then(|t| tip_of(&t));
+    let seen = SEEN.with(std::cell::Cell::get);
+    let current = read.filter(|t| t.height >= seen);
+    HELD_TIP.with(|held| *held.borrow_mut() = current.map(|tip| (tip, now)));
+    if let Some(t) = current {
+        SEEN.with(|s| s.set(s.get().max(t.height)));
+    }
+    let tip = no_older_than(read, (seen > 0).then_some(seen));
     let ended = clock();
-    SILENT_SINCE.with(|s| *s.borrow_mut() = if tip.is_none() { Some(ended) } else { None });
+    SILENT_SINCE.with(|s| *s.borrow_mut() = if read.is_none() { Some(ended) } else { None });
     reader.answer(tip);
     tip
 }
@@ -641,6 +657,99 @@ mod tests {
         assert_eq!(held.asked.get(), 1, "one read, three requests");
         assert!(tips.iter().all(|t| *t == Some(ChainTip::new(H, 5))));
         forget_tip();
+    }
+
+    /// A read begun before a newer root is checked, answering after it with
+    /// the older tip: the older tip is not held, and the payment in hand,
+    /// and the next one, meet a tip at the newer height.
+    #[test]
+    fn a_read_that_answers_below_a_height_seen_is_not_held() {
+        forget_tip();
+        let open = std::rc::Rc::new(Cell::new(false));
+        let held = Held {
+            answer: chain([5; 11]),
+            asked: Cell::new(0),
+            open: open.clone(),
+        };
+        let first = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let read = mining_tip(&held, || 0);
+                let newer_root = async {
+                    saw_header_at(H + 1);
+                    open.set(true);
+                };
+                futures_util::join!(read, newer_root).0
+            });
+        assert_eq!(first.map(|t| t.height), Some(H + 1), "the payment in hand");
+        let next = block_on(mining_tip(&held, || 1_000));
+        assert_eq!(next.map(|t| t.height), Some(H + 1), "the next payment");
+        assert_eq!(held.asked.get(), 2, "the older tip was not held");
+        forget_tip();
+    }
+
+    /// A header service whose answer comes after `polls` polls.
+    struct Slow {
+        answer: TipHeaders,
+        polls: Cell<u32>,
+    }
+
+    struct After<'a>(&'a Cell<u32>);
+
+    impl Future for After<'_> {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0.get() == 0 {
+                return Poll::Ready(());
+            }
+            self.0.set(self.0.get() - 1);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    impl HeaderService for Slow {
+        async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn tip_headers(&self) -> Result<TipHeaders, String> {
+            After(&self.polls).await;
+            Ok(self.answer.clone())
+        }
+    }
+
+    /// The wait on another request's read is bounded by the clock: a waiter
+    /// whose clock has not passed the limit keeps waiting however many times
+    /// its timer fires, and one whose clock has passed it stops.
+    #[test]
+    fn the_wait_on_a_read_in_flight_is_bounded_by_the_clock() {
+        let run = |step: i64| {
+            forget_tip();
+            let slow = Slow {
+                answer: chain([5; 11]),
+                polls: Cell::new(400),
+            };
+            let ticks = Cell::new(0i64);
+            let tip = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let reader = mining_tip(&slow, || 0);
+                    let waiter = mining_tip(&slow, || {
+                        ticks.set(ticks.get() + 1);
+                        ticks.get() * step
+                    });
+                    futures_util::join!(reader, waiter).1
+                });
+            forget_tip();
+            tip
+        };
+        // A millisecond of clock a timer step: 400 steps are 400 ms, inside
+        // the limit; the waiter has the reader's tip.
+        assert_eq!(run(1), Some(ChainTip::new(H, 5)));
+        // A hundred milliseconds a step: past the limit in sixteen steps.
+        assert_eq!(run(100), None);
     }
 
     #[test]

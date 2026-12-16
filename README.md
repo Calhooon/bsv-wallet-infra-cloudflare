@@ -142,7 +142,13 @@ cron trigger in [wrangler.toml](wrangler.toml) (`*/5 * * * *`) runs the monitor.
 [wrangler.toml](wrangler.toml) binds D1 `DB`, R2 `BLOBS` and `BEEF_AT_REST`,
 and KV `AUTH_SESSIONS`. Its `[vars]` are `CHAINTRACKS_URL`,
 `BEEF_VERIFICATION`, `INTERNALIZE_ZERO_CONF`, `BROADCASTER`,
-`ARCADE_CALLBACK_URL` and `BEEF_AT_REST_BUCKET`. The code also reads
+`ARCADE_CALLBACK_URL` and `BEEF_AT_REST_BUCKET`. `BEEF_VERIFICATION` is
+`strict` unless set otherwise (any word it does not name is `strict`):
+every root of a payment's BEEF is checked against the header service. Set to
+`log_only` (a failing root is logged) or `skip` (no root is checked), no
+proof height is trusted for a coin's era, so a payment that spends an
+unproven parent's output is refused `ERR_NOT_JUDGED` (`beforeGenesis`), an
+honest chained payment included. The code also reads
 `ARCADE_URL`, `WOC_API_KEY`, `ARCADE_CALLBACK_TOKEN`, `MONITOR_TRIGGER_KEY` and
 `SERVER_PRIVATE_KEY` when they are set as secrets.
 

@@ -21,7 +21,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
   read** (`src/coin_era.rs`). Its floor is the highest height its
   creator's ancestry in the BEEF proves (a proven creator's own height; an
   unproven creator's, the highest its own inputs' creators give, followed
-  back); its ceiling is the spend's era, never below the floor. A coin
+  back); its ceiling is the spend's height, never below the floor: the tip
+  plus one, and never below the highest height the payment proves plus
+  one. Floors and readings are settled from every transaction the payment
+  carries, whatever their order on the wire: a transaction written ahead
+  of its parent is read as written after it, and one written twice is one
+  transaction, as bsv-rs reads it. A creator the payment does not carry
+  gives no floor; a spend of its output is refused by the verifier as an
+  output not there, never taken. A coin
   whose interval is one era is read once, as before. One whose interval
   spans eras is read in each, by bsv-rs's one-input door at that era's
   first height, beside the stream verifier's reading in the spend's era:
@@ -34,6 +41,13 @@ are named by their program and their date, and the manifest then read 0.1.0.
   from a root checked against the header service before the payment is
   accepted, never from the proof of a 64-byte transaction, and not at all
   where `BEEF_VERIFICATION` is not strict.
+- **`BEEF_VERIFICATION` is `strict` unless set otherwise**, and any word
+  it does not name is `strict`: every root of a payment is checked against
+  the header service. Set to `log_only` (a failing root is logged) or
+  `skip` (no root is checked), no proof height is trusted for a coin's era,
+  so every payment that spends an unproven parent's output is refused
+  `ERR_NOT_JUDGED`, `cause: "beforeGenesis"`, an honest chained payment
+  included. Both deployments set `strict`.
 - **Finality and a coinbase's maturity are judged as the node judges them,
   at the mining tip**: a lock time against the tip's height plus one, or
   against the tip's median time past for a time lock, when a sequence is
@@ -51,10 +65,16 @@ are named by their program and their date, and the manifest then read 0.1.0.
   warm one none. **The tip is never older than the payment's own proofs**:
   both doors check the BEEF's roots first, a root above the held tip ends
   that tip, and only then is the tip taken; a tip still below the highest
-  height the payment proves is lifted to it. **The tip's read is bounded
+  height the payment proves is lifted to it. **A tip is never below a
+  height the server has seen**: the server keeps the highest height it has
+  seen confirmed (a root its header client checked, or a tip it read); a
+  read that answers below it (one begun before a newer root was checked)
+  is not held, and its answer is lifted to that height for the payments
+  waiting on it. **The tip's read is bounded
   and shared**: its two calls together have
   `node_word::TIP_READ_LIMIT_MS` (1,500 ms), past which there is no tip;
-  one read in flight serves every payment waiting on it; a read that ends
+  one read in flight serves every payment waiting on it, each waiting at
+  most that limit by the clock; a read that ends
   with no tip is remembered for `node_word::TIP_SILENT_MS` (10,000 ms), in
   which no payment asks again and every payment meets the header service
   as silent; no tip past its age is ever kept. A tip that lags judges a lock time and a coinbase's depth
@@ -79,7 +99,17 @@ are named by their program and their date, and the manifest then read 0.1.0.
   run would pass 2^31 units is stopped there, and a transaction whose inputs
   together pass 2^31 units is stopped after the input that crosses it; either
   is refused `ERR_NOT_JUDGED`, `cause: "workBudget"`, naming the transaction
-  and that input, never as invalid and never taken. 2^31 units is a figure
+  and that input, never as invalid and never taken. Each other reading of a
+  coin's era is bounded the same way: one reading of a transaction, its
+  inputs charged in order to one total under both bounds. So one
+  transaction costs at most two passes (the spend's era, and the one older
+  era its coins' intervals can touch), each stopped after the input that
+  crosses 2^31 units. The other readings run only once the verifier has
+  read the whole payment and has not refused it for a reason every era
+  shares (its structure, an output's shape, finality, a coinbase's depth,
+  a budget, a script whose coin has one era). The bounds hold for one
+  transaction; nothing bounds the work of a whole request across its
+  transactions. 2^31 units is a figure
   of this stack's, not a constant of the node's: it is anchored on the
   node's own bound of about one second for validating a non-standard
   transaction. The most an input of the stored production bundles spends
@@ -111,7 +141,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - **`processAction` judges what it sends in the call once, before anything
   is written**: the action it sends, and each held action a `sendWith` sends
   with it, each with its stored input BEEF, by the payment doors' own
-  judgment under the node's word at the tip. A coin's height is the one its
+  judgment under the node's word at the tip, the tip never below the
+  highest height its input BEEF proves, as the doors take theirs. A coin's height is the one its
   input BEEF proves. A refusal refuses the call with the payment doors'
   member, `-32602`: `ERR_SPEND_REFUSED` (a script fails, or the transaction
   pays a P2SH output, creates value or spends an output not there),
@@ -171,13 +202,19 @@ are named by their program and their date, and the manifest then read 0.1.0.
   stack's coin-era vectors (`tests/fixtures/coin-era-vectors.json`), and
   those rows through both doors; an unproven parent over old coins with a
   lock only the newer era passes, an honest chain over a newer coin, an
-  honest key-hash parent over old coins; and a property over a coin of
+  honest key-hash parent over old coins; a property over a coin of
   every true height in its interval, where the doors never take what the
-  node at that height refuses.
+  node at that height refuses; each case and each row written in every
+  order of its transactions and with each written twice, and a payment of
+  eleven transactions in 480 orders shuffled from a named seed, the verdict
+  never moving; and the work budget of the other readings, by time.
 - `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
   its limit, one read shared by concurrent payments, a silent header
   service remembered and asked again, a proof above the held tip at both
-  doors, and the coin-era rows at both doors.
+  doors, and the coin-era rows at both doors; a payment in four orders and
+  with a transaction written twice at both doors; six heavy inputs and a
+  transaction not final against one heavy input, by time; and a tip read
+  that answers below a root checked while it was in flight.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 

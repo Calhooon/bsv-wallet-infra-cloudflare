@@ -1674,6 +1674,25 @@ fn mining_rows() -> Vec<(Case, V, V)> {
     ]
 }
 
+/// `processAction`'s one judgment takes its tip as the payment doors take
+/// theirs: never below the highest height its input bundle proves. A coin
+/// proven a block above the held tip, spent with that block's height as the
+/// lock time and one sequence not final: final for the next block, taken at
+/// every door and by the signer.
+#[test]
+fn the_signers_tip_is_never_below_its_bundles_proofs() {
+    let c = mining_case(
+        "a lock time at the height the bundle proves, a block above the held tip",
+        Coin::Proven(NOW + 1),
+        NOW + 1,
+        0xFFFF_FFFE,
+    );
+    let b = build(&c);
+    assert_eq!(inline(&b, Some(NOW)), V::Taken, "the inline door");
+    assert_eq!(at_rest(&b, Some(NOW)).0, V::Taken, "the at-rest door");
+    assert_eq!(process(&b, Some(NOW)), V::Taken, "processAction");
+}
+
 #[test]
 fn the_mining_tip_cases_at_every_door() {
     let mut differ = Vec::new();

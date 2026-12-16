@@ -61,6 +61,8 @@ pub enum V {
     Taken,
     Refused,
     NotJudged(String),
+    /// Any other refusal, by its code.
+    Other(String),
 }
 
 impl V {
@@ -71,7 +73,8 @@ impl V {
                 Some("ERR_NOT_JUDGED") => {
                     V::NotJudged(data["cause"].as_str().unwrap_or("").to_string())
                 }
-                other => panic!("a refusal this test does not expect: {other:?} ({e})"),
+                Some(other) => V::Other(other.to_string()),
+                None => panic!("a refusal with no code: {e}"),
             },
             other => panic!("a door's error this test does not expect: {other}"),
         }
@@ -82,6 +85,7 @@ impl V {
             V::Taken => "taken".into(),
             V::Refused => "refused".into(),
             V::NotJudged(c) => format!("not judged ({c})"),
+            V::Other(c) => c.clone(),
         }
     }
 }
@@ -151,8 +155,17 @@ pub struct Built {
 /// A BEEF of `shape`, every transaction's output 0 locked by `ANY_ERA` but
 /// `coin`'s, locked by `lock`; the subject spends `coin`'s output 0 and is
 /// unproven. A transaction with no input spends a coin from outside the
-/// BEEF (it is then proven by the shapes that build it).
+/// BEEF (it is then proven by the shapes that build it). Its transactions
+/// are written in the shape's order, the subject last.
 pub fn build(shape: &[Tx], coin: usize, lock: &[u8]) -> Built {
+    let wire: Vec<usize> = (0..=shape.len()).collect();
+    build_wire(shape, coin, lock, &wire)
+}
+
+/// [`build`] with its transactions written in the order `wire` names: a
+/// position in the shape, or `shape.len()` for the subject; a position named
+/// twice is the same transaction written twice.
+pub fn build_wire(shape: &[Tx], coin: usize, lock: &[u8], wire: &[usize]) -> Built {
     let mut bumps = Vec::new();
     let mut entries = Vec::new();
     let mut ids: Vec<[u8; 32]> = Vec::new();
@@ -193,12 +206,42 @@ pub fn build(shape: &[Tx], coin: usize, lock: &[u8]) -> Built {
     };
     let subject = raw_tx(&[(ids[coin], 0, unlock)], &[ANY_ERA.to_vec()]);
     entries.push(Entry::Raw(subject.clone()));
-    let bundle = beef(V2, &bumps, &entries);
+    let written: Vec<Entry> = wire.iter().map(|k| entries[*k].clone()).collect();
+    let bundle = beef(V2, &bumps, &written);
     Built {
         bytes: atomic(id(&subject), &bundle),
         subject,
         lock: lock.to_vec(),
     }
+}
+
+/// Every order of `0..n`.
+pub fn orders(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for rest in orders(n - 1) {
+        for at in 0..=rest.len() {
+            let mut o = rest.clone();
+            o.insert(at, n - 1);
+            all.push(o);
+        }
+    }
+    all
+}
+
+/// `order` with each transaction but the last written a second time, right
+/// after its first copy.
+pub fn repeated(order: &[usize]) -> Vec<usize> {
+    let mut wire = Vec::new();
+    for (k, t) in order.iter().enumerate() {
+        wire.push(*t);
+        if k + 1 < order.len() {
+            wire.push(*t);
+        }
+    }
+    wire
 }
 
 /// The unlock of a P2PKH coin `prev:0` by the subject (one input, one
@@ -341,11 +384,16 @@ fn the_rule_itself_on_every_row_of_the_stacks_coin_era_vectors() {
     };
     let file = vectors();
     let rows = file["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 10);
     let mut wrong = Vec::new();
     for row in rows {
         let name = row["name"].as_str().unwrap();
         let shape = row["beef"].as_array().unwrap();
+        let highest = shape
+            .iter()
+            .filter_map(|t| t["checked_height"].as_u64())
+            .max()
+            .map(|h| h as u32);
         // Each transaction's creator, in order: proven at its checked height,
         // or unproven with the floor its inputs' creators give.
         let mut creators: Vec<Creator> = Vec::new();
@@ -366,7 +414,14 @@ fn the_rule_itself_on_every_row_of_the_stacks_coin_era_vectors() {
         }
         let coin = creators[row["coin"].as_u64().unwrap() as usize];
         let tip = row["door_tip"].as_u64().map(|t| t as u32);
-        let interval = coin_era::interval(coin, tip, &chain);
+        let spend = coin_era::spend_height(tip, highest, &chain);
+        if u64::from(spend) != row["spend_height"].as_u64().unwrap() {
+            wrong.push(format!(
+                "{name}: spend height {spend}, the row's {}",
+                row["spend_height"]
+            ));
+        }
+        let interval = coin_era::interval(coin, spend);
         let readings = coin_era::readings(interval, &chain);
         let judgment: Vec<Era> = row["judgment"]
             .as_array()
@@ -415,27 +470,11 @@ fn the_rule_itself_on_every_row_of_the_stacks_coin_era_vectors() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// What the doors answer for the three rows whose hypothesis does not hold
-/// (the door's held tip behind the node's), with the tip never older than
-/// the payment's own proofs.
-fn pinned(name: &str) -> V {
-    match name {
-        // The proof at Chronicle's height lifts the door's tip to it: one
-        // reading, after Chronicle, as the node's.
-        "coin-era-c2-tip-lag" => V::Taken,
-        // The door's tip is the payment's own proof's height; the node's is
-        // past Chronicle. One reading at the door, before Chronicle.
-        "lag-taken" => V::Taken,
-        "lag-refused" => V::Refused,
-        other => panic!("not a row outside the hypothesis: {other}"),
-    }
-}
-
 #[test]
 fn the_stacks_coin_era_vectors_through_both_doors() {
     let file = vectors();
     let rows = file["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 10);
     let mut report = Vec::new();
     let mut wrong = Vec::new();
     for row in rows {
@@ -486,43 +525,50 @@ fn the_stacks_coin_era_vectors_through_both_doors() {
         } else {
             shape
         };
-        let b = build(&shape, coin, &lock);
-        let inline = doors::inline(&b, tip, !no_floor);
-        let rest = if no_floor {
-            None
-        } else {
-            Some(doors::at_rest(&b, tip))
-        };
-        let want = if hypothesis {
-            expected(row)
-        } else {
-            pinned(name)
-        };
+        // A row whose hypothesis is false is replayed for the rule's verdict
+        // alone; the door never answers the held tip's verdict where the
+        // payment's own proofs lift the spend above it.
+        let want = expected(row);
+        let mut answers = Vec::new();
+        for wire in orders(shape.len() + 1) {
+            let b = build_wire(&shape, coin, &lock, &wire);
+            let inline = doors::inline(&b, tip, !no_floor);
+            let rest = if no_floor {
+                None
+            } else {
+                Some(doors::at_rest(&b, tip))
+            };
+            for (door, got) in [("inline", Some(&inline)), ("at rest", rest.as_ref())] {
+                let Some(got) = got else { continue };
+                if *got != want {
+                    wrong.push(format!(
+                        "{name} {door} order {wire:?}: {} where {} is wanted",
+                        got.short(),
+                        want.short()
+                    ));
+                }
+                if hypothesis
+                    && row["node_verdict"] == "fail"
+                    && *got == V::Taken
+                    && built_as == "exact"
+                {
+                    wrong.push(format!(
+                        "{name} {door} order {wire:?}: taken where the node fails"
+                    ));
+                }
+            }
+            answers.push((inline, rest));
+        }
+        let (inline, rest) = &answers[0];
         report.push(format!(
-            "{name}: lock {built_as}; rule {}; inline {}; at rest {}; node {}",
+            "{name}: lock {built_as}; rule {}; inline {}; at rest {}; node {}; {} orders",
             expected(row).short(),
             inline.short(),
             rest.as_ref()
                 .map_or("(not a BEEF at rest)".into(), V::short),
-            row["node_verdict"]
+            row["node_verdict"],
+            answers.len()
         ));
-        for (door, got) in [("inline", Some(&inline)), ("at rest", rest.as_ref())] {
-            let Some(got) = got else { continue };
-            if *got != want {
-                wrong.push(format!(
-                    "{name} {door}: {} where {} is wanted",
-                    got.short(),
-                    want.short()
-                ));
-            }
-            if hypothesis
-                && row["node_verdict"] == "fail"
-                && *got == V::Taken
-                && built_as == "exact"
-            {
-                wrong.push(format!("{name} {door}: taken where the node fails"));
-            }
-        }
     }
     println!("{}", report.join("\n"));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -606,6 +652,174 @@ fn an_honest_parent_over_old_coins_paying_to_a_key_hash_is_taken() {
     assert_eq!(both(&b, None), (V::Taken, V::Taken));
 }
 
+/// The same payment whatever the order of its transactions on the wire: a
+/// parent mined before Chronicle carried without its proof, over a coin
+/// proven before Chronicle, its output passing only under the newer era.
+/// Written in every order (the subject ahead of its parent, the parent
+/// ahead of its own proven parent), each door answers as for the bytes
+/// written parent first: not judged, the readings differ.
+#[test]
+fn a_payment_is_judged_alike_whatever_the_order_of_its_transactions() {
+    let shape = [
+        Tx {
+            inputs: vec![None],
+            proven: Some(900_000),
+        },
+        Tx {
+            inputs: vec![Some(0)],
+            proven: None,
+        },
+    ];
+    let unsettled = V::NotJudged("coinEraUnsettled".into());
+    assert!(!node(&build(&shape, 1, &NEWER_ONLY), Some(900_001), NOW));
+    let mut wrong = Vec::new();
+    for wire in orders(3) {
+        let b = build_wire(&shape, 1, &NEWER_ONLY, &wire);
+        for tip in [Some(NOW), None] {
+            let got = both(&b, tip);
+            if got != (unsettled.clone(), unsettled.clone()) {
+                wrong.push(format!("order {wire:?} tip {tip:?}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A transaction written twice is one transaction: what the doors know of
+/// a creator is never dropped or replaced by a repeat. The library takes a
+/// repeat's first copy and runs it once; the doors read the payment the
+/// same way. A coin proven before Chronicle with two outputs, a child
+/// spending one written twice, an unproven parent spending the other and
+/// the child, its output passing only under the newer era: not judged, as
+/// the same bytes without the repeat.
+#[test]
+fn a_transaction_carried_twice_changes_nothing() {
+    let p = raw_tx(
+        &[([0xA0; 32], 0, Vec::new())],
+        &[ANY_ERA.to_vec(), ANY_ERA.to_vec()],
+    );
+    let t1 = raw_tx(
+        &[(id(&p), 0, Vec::new())],
+        &[ANY_ERA.to_vec(), ANY_ERA.to_vec()],
+    );
+    let u = raw_tx(
+        &[(id(&p), 1, Vec::new()), (id(&t1), 0, Vec::new())],
+        &[NEWER_ONLY.to_vec(), ANY_ERA.to_vec()],
+    );
+    let s = raw_tx(&[(id(&u), 0, Vec::new())], &[ANY_ERA.to_vec()]);
+    let bumps = [bump_of(700_000, id(&p))];
+    let at = |entries: &[Entry]| Built {
+        bytes: atomic(id(&s), &beef(V2, &bumps, entries)),
+        subject: s.clone(),
+        lock: NEWER_ONLY.to_vec(),
+    };
+    let proven = Entry::Proven(0, p.clone());
+    let once = at(&[
+        proven.clone(),
+        Entry::Raw(t1.clone()),
+        Entry::Raw(u.clone()),
+        Entry::Raw(s.clone()),
+    ]);
+    let twice = at(&[
+        proven,
+        Entry::Raw(t1.clone()),
+        Entry::Raw(t1),
+        Entry::Raw(u),
+        Entry::Raw(s.clone()),
+    ]);
+    assert!(!node(&once, Some(700_001), NOW), "the node refuses it");
+    let unsettled = V::NotJudged("coinEraUnsettled".into());
+    for tip in [Some(NOW), None] {
+        assert_eq!(both(&once, tip), (unsettled.clone(), unsettled.clone()));
+        assert_eq!(both(&twice, tip), both(&once, tip), "tip {tip:?}");
+    }
+}
+
+/// A lock that hashes about 1.2e9 units of work and passes in every era a
+/// door runs: `OP_1 <3,999,900> OP_NUM2BIN`, then 300 times `OP_DUP
+/// OP_SHA256 OP_DROP`, then `OP_DROP OP_1`. Two of them pass a transaction's
+/// total of 2^31.
+fn heavy_lock() -> Vec<u8> {
+    let mut s = vec![0x51, 0x03];
+    s.extend_from_slice(&3_999_900u32.to_le_bytes()[..3]);
+    s.push(0x80);
+    for _ in 0..300 {
+        s.extend_from_slice(&[0x76, 0xa8, 0x75]);
+    }
+    s.extend_from_slice(&[0x75, 0x51]);
+    s
+}
+
+/// A parent over a coin proven before Chronicle, carried without its proof,
+/// with `n` outputs locked by [`heavy_lock`], and the subject spending all
+/// of them (lock time `lock_time`, every sequence `sequence`): each of the
+/// subject's inputs touches two eras.
+fn heavy_payment(n: usize, lock_time: u32, sequence: u32) -> Built {
+    let g = raw_tx(
+        &[([0xA0; 32], 0, Vec::new())],
+        &[ANY_ERA.to_vec(), ANY_ERA.to_vec()],
+    );
+    let p = raw_tx(&[(id(&g), 0, Vec::new())], &vec![heavy_lock(); n]);
+    let mut x = 1u32.to_le_bytes().to_vec();
+    varint(n as u64, &mut x);
+    for vout in 0..n as u32 {
+        x.extend_from_slice(&id(&p));
+        x.extend_from_slice(&vout.to_le_bytes());
+        x.push(0);
+        x.extend_from_slice(&sequence.to_le_bytes());
+    }
+    varint(1, &mut x);
+    x.extend_from_slice(&1_000u64.to_le_bytes());
+    varint(1, &mut x);
+    x.push(0x51);
+    x.extend_from_slice(&lock_time.to_le_bytes());
+    let bumps = [bump_of(900_000, id(&g))];
+    let entries = [Entry::Proven(0, g), Entry::Raw(p), Entry::Raw(x.clone())];
+    Built {
+        bytes: atomic(id(&x), &beef(V2, &bumps, &entries)),
+        subject: x,
+        lock: heavy_lock(),
+    }
+}
+
+fn timed(b: &Built) -> ((V, V), std::time::Duration) {
+    let t = std::time::Instant::now();
+    let v = both(b, Some(NOW));
+    (v, t.elapsed())
+}
+
+/// The other readings of a transaction are inside its work budget, and run
+/// only for a payment the verifier's own pass has not refused. One heavy
+/// input costs its two readings at each door. Six heavy inputs pass the
+/// transaction's total at the second input: the verifier stops there, not
+/// judged, and no other reading runs, so the payment costs about what the
+/// one-input payment costs, never one reading per input. The same six
+/// inputs in a transaction not final are refused for that at once, no
+/// reading run.
+#[test]
+fn the_other_readings_are_inside_the_transactions_work_budget() {
+    let budget = V::NotJudged("workBudget".into());
+    let (one, t_one) = timed(&heavy_payment(1, 0, u32::MAX));
+    assert_eq!(one, (V::Taken, V::Taken));
+    let (six, t_six) = timed(&heavy_payment(6, 0, u32::MAX));
+    assert_eq!(six, (budget.clone(), budget));
+    let (late, t_late) = timed(&heavy_payment(6, NOW + 100, 0xFFFF_FFFE));
+    println!("one input {t_one:?}; six inputs {t_six:?}; six, not final {t_late:?}");
+    assert!(
+        matches!(&late.0, V::Other(c) if c == "ERR_NOT_FINAL")
+            && matches!(&late.1, V::Other(c) if c == "ERR_NOT_FINAL"),
+        "{late:?}"
+    );
+    assert!(
+        t_six < t_one * 2,
+        "six inputs past the total cost {t_six:?}, one input {t_one:?}"
+    );
+    assert!(
+        t_late < t_one / 2,
+        "a transaction not final cost {t_late:?}, one heavy input {t_one:?}"
+    );
+}
+
 // =============================================================================
 // The property
 // =============================================================================
@@ -616,7 +830,8 @@ fn an_honest_parent_over_old_coins_paying_to_a_key_hash_is_taken() {
 /// boundary: a door never takes what the node, at the true height, refuses;
 /// never answers "refused" for what the node takes at some height in the
 /// interval; and takes every case whose interval touches one era where the
-/// node takes it.
+/// node takes it. Each case is also written in every order of its
+/// transactions, and with each written twice: the verdict never moves.
 #[test]
 fn a_coin_of_any_true_height_in_its_interval() {
     let chain = ChainParams::mainnet();
@@ -641,6 +856,7 @@ fn a_coin_of_any_true_height_in_its_interval() {
         ("key hash", p2pkh()),
     ];
     let mut cases = 0;
+    let mut orders_run = 0;
     let mut wrong = Vec::new();
     for floor in floors {
         for newer in newers {
@@ -679,10 +895,24 @@ fn a_coin_of_any_true_height_in_its_interval() {
                     let node_says: Vec<bool> = heights.iter().map(|h| node(&b, *h, tip)).collect();
                     let one_era =
                         (low >= chain.chronicle_height) == (tip + 1 >= chain.chronicle_height);
-                    for (door, got) in [
-                        ("inline", doors::inline(&b, Some(tip), true)),
-                        ("at rest", doors::at_rest(&b, Some(tip))),
-                    ] {
+                    let in_order = both(&b, Some(tip));
+                    // Every order of the payment's transactions, and the
+                    // payment with each one written twice: one verdict.
+                    let n = shape.len() + 1;
+                    let mut wires = orders(n);
+                    wires.push(repeated(&(0..n).collect::<Vec<_>>()));
+                    wires.push(repeated(&(0..n).rev().collect::<Vec<_>>()));
+                    for wire in &wires {
+                        orders_run += 1;
+                        let other = both(&build_wire(&shape, coin, lock, wire), Some(tip));
+                        if other != in_order {
+                            wrong.push(format!(
+                                "floor {floor} newer {newer:?} tip {tip} lock {lname}: \
+                                 order {wire:?} {other:?}, in order {in_order:?}"
+                            ));
+                        }
+                    }
+                    for (door, got) in [("inline", in_order.0), ("at rest", in_order.1)] {
                         cases += 1;
                         let at =
                             format!("floor {floor} newer {newer:?} tip {tip} lock {lname} {door}");
@@ -707,11 +937,93 @@ fn a_coin_of_any_true_height_in_its_interval() {
             }
         }
     }
-    println!("{cases} cases");
+    println!("{cases} cases; {orders_run} payments written in another order");
     assert!(
         wrong.is_empty(),
         "{} of {cases}:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// The seed of the shuffled orders below, named so a run can be repeated.
+const ORDER_SEED: u64 = 0x0084_0841_6A5D_C0DE;
+
+/// A payment of many transactions (three proven, all before Chronicle or
+/// one after it, eight unproven spending them and each other) written in forty
+/// orders shuffled from [`ORDER_SEED`], with each lock: the verdict at
+/// each door is the verdict of the bytes written parent first.
+#[test]
+fn a_payment_of_many_transactions_in_shuffled_orders() {
+    let mut state = ORDER_SEED;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let mut shape = Vec::new();
+    // Each unproven transaction spends one or two outputs no other spends;
+    // the last spends every one left, so each is the subject's ancestor.
+    let mut unspent: Vec<usize> = vec![0, 1, 2];
+    for k in 3..11 {
+        let take = if k == 10 {
+            unspent.len()
+        } else {
+            1 + next(2).min(unspent.len() - 1)
+        };
+        let mut inputs = Vec::new();
+        for _ in 0..take {
+            inputs.push(Some(unspent.remove(next(unspent.len()))));
+        }
+        shape.push(inputs);
+        unspent.push(k);
+    }
+    let mut wrong = Vec::new();
+    let mut runs = 0;
+    // The proven three all before Chronicle (the coin's readings differ
+    // under the newer-only lock), or one after it (one reading).
+    for heights in [
+        [700_000, 800_000, CHRONICLE - 10],
+        [700_000, CHRONICLE - 10, CHRONICLE + 10],
+    ] {
+        let mut txs: Vec<Tx> = heights
+            .iter()
+            .map(|h| Tx {
+                inputs: vec![None],
+                proven: Some(*h),
+            })
+            .collect();
+        txs.extend(shape.iter().map(|inputs| Tx {
+            inputs: inputs.clone(),
+            proven: None,
+        }));
+        let coin = txs.len() - 1;
+        let n = txs.len() + 1;
+        for (lname, lock) in [
+            ("newer only", NEWER_ONLY.to_vec()),
+            ("any era", ANY_ERA.to_vec()),
+        ] {
+            for tip in [Some(NOW), Some(CHRONICLE - 1), None] {
+                let in_order = both(&build(&txs, coin, &lock), tip);
+                for _ in 0..40 {
+                    let mut wire: Vec<usize> = (0..n).collect();
+                    for i in (1..n).rev() {
+                        wire.swap(i, next(i + 1));
+                    }
+                    runs += 1;
+                    let got = both(&build_wire(&txs, coin, &lock, &wire), tip);
+                    if got != in_order {
+                        wrong.push(format!(
+                            "proven {heights:?} lock {lname} tip {tip:?} order {wire:?}: \
+                             {got:?}, in order {in_order:?}"
+                        ));
+                    }
+                }
+                println!("proven {heights:?} lock {lname} tip {tip:?}: {in_order:?}");
+            }
+        }
+    }
+    println!("{runs} shuffled orders, seed {ORDER_SEED:#x}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

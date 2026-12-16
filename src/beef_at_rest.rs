@@ -555,37 +555,45 @@ pub enum TipFrom {
     Held(Option<ChainTip>),
 }
 
-/// What the other readings of an unsettled input answered, run while the
-/// bytes streamed: every era its coin's interval touches but the spend's.
-#[derive(Debug)]
+/// What the other readings of an unsettled input answered: every era its
+/// coin's interval touches but the spend's (the stream verifier's run).
+#[derive(Debug, Clone)]
 enum Others {
     AllPass,
     AllFail,
     Mixed,
     /// The interval reaches before Genesis: no reading is run.
     BeforeGenesis,
-    /// A run the library's one-input door declined (a budget).
+    /// A run the library's one-input door declined, or a reading of the
+    /// transaction that passed a bound of the work budget.
     Declined(node_word::NotJudged),
 }
 
 /// An input whose coin's interval touches more than one era.
+#[derive(Clone)]
 struct Unsettled {
-    /// The spending transaction's place in the stream and its txid.
-    offset: u64,
+    /// The spending transaction's txid and its place in the stream.
     txid: Hash32,
+    offset: u64,
     vin: u32,
-    /// The spend's era is one of the coin's readings: the stream verifier's
-    /// run is that reading.
-    spend_in: bool,
-    others: Others,
+    /// The eras the coin's interval touches.
+    eras: Vec<coin_era::Era>,
+    /// The coin: its amount and its lock.
+    coin: Option<(u64, Vec<u8>)>,
 }
 
 impl Unsettled {
-    /// The rule's verdict, given the stream verifier's reading in the
-    /// spend's era.
-    fn verdict(&self, stream_pass: bool) -> coin_era::Verdict {
+    /// The rule's verdict, given the other readings and the stream
+    /// verifier's reading in the spend's era.
+    fn verdict(
+        &self,
+        others: &Others,
+        spend_era: coin_era::Era,
+        stream_pass: bool,
+    ) -> coin_era::Verdict {
         use coin_era::Verdict as V;
-        match (&self.others, self.spend_in, stream_pass) {
+        let spend_in = self.eras.contains(&spend_era);
+        match (others, spend_in, stream_pass) {
             (Others::BeforeGenesis, ..) => V::NotJudged(node_word::BEFORE_GENESIS),
             (Others::Declined(n), ..) => V::NotJudged(n.cause),
             (Others::AllPass, false, _) | (Others::AllPass, true, true) => V::Taken,
@@ -594,15 +602,40 @@ impl Unsettled {
         }
     }
 }
+
+/// A transaction the walk has placed whose unsettled inputs wait for their
+/// other readings.
+struct Walked {
+    txid: Hash32,
+    raw: Vec<u8>,
+    inputs: Vec<Unsettled>,
+}
+
+/// A creator the walk has placed: what a floor reads of it, and which of
+/// its outputs no transaction placed so far spends (each output once, so a
+/// transaction written twice spends nothing twice).
+struct Live {
+    creator: coin_era::Creator,
+    unspent: Vec<bool>,
+    left: usize,
+}
+
 /// The source as the verifier reads it, with a second decoder watching the
-/// same chunks for the subject, the BUMPs and each coin's era. Every BUMP's
-/// root is asked of the header service before the chunk that holds it is
-/// handed on, and the tip is taken once the BUMPs are read, before any
+/// same chunks for the subject, the BUMPs and every transaction. Every
+/// BUMP's root is asked of the header service before the chunk that holds
+/// it is handed on, and the tip is taken once the BUMPs are read, before any
 /// transaction is judged: so no height the verifier or a floor uses is
 /// unchecked, and the tip a judgment uses is no older than the payment's
-/// own proofs. An input whose coin's interval touches more than one era has
-/// its other readings run here, as its transaction passes; only what they
-/// answered is kept.
+/// own proofs.
+///
+/// The walk places each transaction as the library folds it: one the
+/// payment does not prove waits until every creator it spends is placed,
+/// whatever their order on the wire, so each floor is read from the whole of
+/// its ancestry; a transaction written twice is placed once. An input whose
+/// coin's interval touches more than one era has its other readings run
+/// only once the verifier has read two chunks past its transaction, or at
+/// the end once the verifier has accepted the payment ([`Tee::settle`]):
+/// never for a transaction the verifier has refused.
 struct Tee<'s, 'h, S, H> {
     inner: &'s mut S,
     decoder: BeefDecoder,
@@ -619,18 +652,21 @@ struct Tee<'s, 'h, S, H> {
     tip_from: TipFrom,
     /// The judgment's tip, once taken; shared with the verifier's tracker.
     tip: std::sync::Arc<std::sync::Mutex<Option<Option<ChainTip>>>>,
-    /// Transactions decoded and not yet held.
-    pending: Vec<(u64, Hash32, TxBody, Option<u64>)>,
-    /// The creators whose era is before Chronicle (proven there, or
-    /// unproven with a floor there or none), each with its outputs not yet
-    /// spent, until none is left. A creator not held here gives a floor at
-    /// Chronicle or after, or is not in the BEEF (or its outputs are all
-    /// spent), and then the verifier refuses the transaction spending it.
-    held: HashMap<Hash32, (coin_era::Creator, u32)>,
+    /// Transactions decoded and not yet placed.
+    decoded: Vec<(u64, Hash32, TxBody)>,
+    /// Transactions that wait for a creator not yet placed.
+    waiting: Vec<(u64, Hash32, TxBody)>,
+    /// The creators placed with an output not yet spent.
+    live: HashMap<Hash32, Live>,
     /// The outputs of each unproven creator whose interval touches more than
     /// one era, until spent.
     coins: HashMap<(Hash32, u32), (u64, Vec<u8>)>,
-    unsettled: Vec<Unsettled>,
+    /// Placed transactions waiting for their other readings: placed during
+    /// the last chunk, and during the one before it.
+    fresh: Vec<Walked>,
+    ready: Vec<Walked>,
+    /// The first input, in txid order, whose readings did not take it.
+    worst: Option<(Unsettled, Others)>,
     chain: bsv_sdk::block::ChainParams,
     /// Why the stream was stopped before the verifier's verdict.
     stopped: Option<AtRestError>,
@@ -654,7 +690,7 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
                     if self.decoder.subject() == Some(txid) {
                         self.subject = Some((txid, body.clone(), bump_index.is_some()));
                     }
-                    self.pending.push((offset, txid, body, bump_index));
+                    self.decoded.push((offset, txid, body));
                 }
                 Ok(Step::Element(Element::Bump(bump))) => {
                     let proven = bump.proven().copied().collect();
@@ -730,155 +766,362 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
         tip
     }
 
-    /// The creator `txid` as a floor reads it.
-    fn creator(&self, txid: &Hash32) -> coin_era::Creator {
-        self.held.get(txid).map_or(
-            coin_era::Creator::Proven(self.chain.chronicle_height),
-            |h| h.0,
-        )
+    /// The judgment's tip, its spend's height ([`coin_era::spend_height`])
+    /// and the spend's era.
+    fn spend(&self) -> (Option<ChainTip>, u32, coin_era::Era) {
+        let tip = self.tip.lock().expect("one thread").flatten();
+        let spend = coin_era::spend_height(tip.map(|t| t.height), self.highest, &self.chain);
+        (tip, spend, coin_era::Era::at(spend, &self.chain))
     }
 
-    /// Hold each decoded transaction as a coin's creator, and run the other
-    /// readings of each of its inputs whose coin's interval touches more
-    /// than one era.
-    fn hold_pending(&mut self, tip: Option<ChainTip>) {
-        let word = NodeWord::at(tip);
-        let tip_height = tip.map(|t| t.height);
-        let spend_era = coin_era::Era::at(
-            tip_height.map_or(
-                self.chain.genesis_height.max(self.chain.chronicle_height),
-                |t| t.saturating_add(1),
-            ),
-            &self.chain,
-        );
-        for (offset, txid, body, bump_index) in std::mem::take(&mut self.pending) {
-            let proof = bump_index
-                .and_then(|i| self.bumps.get(usize::try_from(i).ok()?))
-                .filter(|(.., proven)| proven.contains(&txid))
-                .filter(|_| bump_proves_subject(&body.raw, true))
-                .map(|(_, height, ..)| u32::try_from(*height).unwrap_or(0));
-            let creator = match (proof, self.roots) {
-                (Some(h), _) => coin_era::Creator::Proven(h),
-                (None, Roots::Checked) => coin_era::Creator::Unproven {
-                    floor: coin_era::floor_of(
-                        body.inputs.iter().map(|i| Some(self.creator(&i.prev))),
+    /// Place every decoded transaction whose creators are placed, and every
+    /// waiting one they release.
+    fn place_decoded(&mut self) {
+        let (_, spend, _) = self.spend();
+        for (offset, txid, body) in std::mem::take(&mut self.decoded) {
+            self.place(offset, txid, body, spend);
+        }
+        loop {
+            let before = self.waiting.len();
+            for (offset, txid, body) in std::mem::take(&mut self.waiting) {
+                self.place(offset, txid, body, spend);
+            }
+            if self.waiting.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Place one transaction: proven at the height of the first BUMP that
+    /// carries it (the library's coin height; never a 64-byte
+    /// transaction's), or unproven once every creator it spends is placed,
+    /// its floor the greatest height they give. A transaction already placed
+    /// or waiting is the same bytes again, and is not placed twice.
+    fn place(&mut self, offset: u64, txid: Hash32, body: TxBody, spend: u32) {
+        if self.live.contains_key(&txid) || self.waiting.iter().any(|w| w.1 == txid) {
+            return;
+        }
+        let proven = self
+            .bumps
+            .iter()
+            .find(|(.., carried)| carried.contains(&txid))
+            .filter(|_| bump_proves_subject(&body.raw, true))
+            .map(|(_, height, ..)| u32::try_from(*height).unwrap_or(0));
+        let creator = match proven {
+            Some(h) => coin_era::Creator::Proven(h),
+            None => {
+                if body.inputs.iter().any(|i| !self.live.contains_key(&i.prev)) {
+                    self.waiting.push((offset, txid, body));
+                    return;
+                }
+                let floor = match self.roots {
+                    Roots::Checked => coin_era::floor_of(
+                        body.inputs
+                            .iter()
+                            .map(|i| self.live.get(&i.prev).map(|l| l.creator)),
                     ),
-                },
-                // No checked height feeds a floor.
-                (None, Roots::Unchecked) => coin_era::Creator::Unproven { floor: None },
-            };
-            if matches!(creator, coin_era::Creator::Unproven { .. }) {
+                    // No checked height feeds a floor.
+                    Roots::Unchecked => None,
+                };
+                let mut unsettled = Vec::new();
                 for (vin, input) in body.inputs.iter().enumerate() {
-                    let coin = self.creator(&input.prev);
-                    if matches!(coin, coin_era::Creator::Proven(_)) {
+                    let Some(coin @ coin_era::Creator::Unproven { .. }) =
+                        self.live.get(&input.prev).map(|l| l.creator)
+                    else {
                         continue;
-                    }
-                    let eras = coin_era::readings(
-                        coin_era::interval(coin, tip_height, &self.chain),
-                        &self.chain,
-                    );
-                    if eras.len() < 2 {
-                        continue;
-                    }
-                    let others = if eras.contains(&coin_era::Era::BeforeGenesis) {
-                        Others::BeforeGenesis
-                    } else {
-                        // An output not there: the verifier refuses it.
-                        let Some((sats, lock)) = self.coins.remove(&(input.prev, input.vout))
-                        else {
-                            continue;
-                        };
-                        other_readings(&word, &eras, spend_era, &body.raw, vin, &lock, sats)
                     };
-                    self.unsettled.push(Unsettled {
-                        offset,
+                    let eras = coin_era::readings(coin_era::interval(coin, spend), &self.chain);
+                    if eras.len() > 1 {
+                        unsettled.push(Unsettled {
+                            txid,
+                            offset,
+                            vin: vin as u32,
+                            eras,
+                            coin: self.coins.get(&(input.prev, input.vout)).cloned(),
+                        });
+                    }
+                }
+                if !unsettled.is_empty() {
+                    self.fresh.push(Walked {
                         txid,
-                        vin: vin as u32,
-                        spend_in: eras.contains(&spend_era),
-                        others,
+                        raw: body.raw.clone(),
+                        inputs: unsettled,
                     });
                 }
+                coin_era::Creator::Unproven { floor }
             }
-            // Each output spent here is one fewer its creator holds.
-            for input in &body.inputs {
-                if let Some(held) = self.held.get_mut(&input.prev) {
-                    held.1 = held.1.saturating_sub(1);
-                    if held.1 == 0 {
-                        self.held.remove(&input.prev);
+        };
+        // Each output this spends is spent once.
+        for input in &body.inputs {
+            self.coins.remove(&(input.prev, input.vout));
+            if let Some(live) = self.live.get_mut(&input.prev) {
+                if let Some(o) = live.unspent.get_mut(input.vout as usize) {
+                    if std::mem::take(o) {
+                        live.left -= 1;
                     }
                 }
+                if live.left == 0 {
+                    self.live.remove(&input.prev);
+                }
             }
-            let era = coin_era::Era::at(creator.gives().unwrap_or(0), &self.chain);
-            if era < coin_era::Era::AfterChronicle && !body.outputs.is_empty() {
-                self.held.insert(txid, (creator, body.outputs.len() as u32));
+        }
+        let n = body.outputs.len();
+        if n == 0 {
+            return;
+        }
+        let several = matches!(creator, coin_era::Creator::Unproven { .. })
+            && coin_era::readings(coin_era::interval(creator, spend), &self.chain).len() > 1;
+        if several {
+            for (vout, o) in body.outputs.iter().enumerate() {
+                self.coins.insert(
+                    (txid, vout as u32),
+                    (o.satoshis, body.raw[o.script.clone()].to_vec()),
+                );
             }
-            let unsettled = matches!(creator, coin_era::Creator::Unproven { .. })
-                && coin_era::readings(
-                    coin_era::interval(creator, tip_height, &self.chain),
-                    &self.chain,
-                )
-                .len()
-                    > 1;
-            if unsettled && self.roots == Roots::Checked {
-                for (vout, o) in body.outputs.iter().enumerate() {
-                    self.coins.insert(
-                        (txid, vout as u32),
-                        (o.satoshis, body.raw[o.script.clone()].to_vec()),
-                    );
+        }
+        self.live.insert(
+            txid,
+            Live {
+                creator,
+                unspent: vec![true; n],
+                left: n,
+            },
+        );
+    }
+
+    /// Run the other readings of `walked`, keeping the first input, in txid
+    /// order, they do not take.
+    fn read_walked(&mut self, walked: Vec<Walked>) {
+        let (tip, _, spend_era) = self.spend();
+        let word = NodeWord::at(tip);
+        for w in walked {
+            // A coin the payment holds no more is a repeat's: the spend was
+            // read with its first copy.
+            let inputs: Vec<&Unsettled> = w.inputs.iter().filter(|u| u.coin.is_some()).collect();
+            let read = other_readings(
+                &word,
+                node_word::SCRIPT_WORK_BUDGET,
+                spend_era,
+                &w.raw,
+                &inputs,
+            );
+            for (u, others) in inputs.into_iter().zip(read) {
+                if u.verdict(&others, spend_era, true) == coin_era::Verdict::Taken {
+                    continue;
+                }
+                let first = self
+                    .worst
+                    .as_ref()
+                    .is_none_or(|(k, _)| (u.txid, u.vin) < (k.txid, k.vin));
+                if first {
+                    let mut kept = u.clone();
+                    kept.coin = None;
+                    self.worst = Some((kept, others));
                 }
             }
         }
     }
-}
 
-/// The readings of an unsettled input but the spend's era (the stream
-/// verifier's), each a run of the library's one-input door at that era's
-/// first height, under the same word and budgets
-/// ([`NodeWord::input_rules`]).
-fn other_readings(
-    word: &NodeWord,
-    eras: &[coin_era::Era],
-    spend_era: coin_era::Era,
-    raw: &[u8],
-    vin: usize,
-    lock: &[u8],
-    sats: u64,
-) -> Others {
-    let (mut pass, mut fail) = (0, 0);
-    for era in eras.iter().filter(|e| **e != spend_era) {
-        let Some(h) = era.first_height(word.chain()) else {
-            return Others::BeforeGenesis;
-        };
-        let rules = match word.input_rules(Some(h)) {
-            Ok(rules) => rules,
-            Err(n) => return Others::Declined(n),
-        };
-        match bsv_sdk::transaction::verify_input(lock, sats, raw, vin, &rules) {
-            Ok(_) => pass += 1,
-            Err(bsv_sdk::transaction::InputRefusal::Invalid(_)) => fail += 1,
-            Err(bsv_sdk::transaction::InputRefusal::Declined(e)) => {
-                return Others::Declined(node_word::NotJudged::of_budget(
-                    e.resource_limit,
-                    e.message.clone(),
-                ))
+    /// The stream's verdict with each coin's era settled. A payment the
+    /// verifier refused for anything but a failing script at an unsettled
+    /// input keeps that refusal: its structure, an output's shape, finality,
+    /// a coinbase's depth, a budget, and a script whose coin has one era are
+    /// each what the node says in every era. A failing script at an
+    /// unsettled input is that input's reading in the spend's era, and its
+    /// other readings settle it. An accepted payment has every unsettled
+    /// input's other readings run; the first, in txid order, that is not
+    /// taken is the payment's answer.
+    fn settle(
+        &mut self,
+        judged: Result<Vec<(u64, Hash32)>, AtRestError>,
+    ) -> Result<Vec<(u64, Hash32)>, AtRestError> {
+        let (_, _, spend_era) = self.spend();
+        let (u, others, stream_pass) = match &judged {
+            Ok(_) => {
+                let rest: Vec<Walked> = std::mem::take(&mut self.ready)
+                    .into_iter()
+                    .chain(std::mem::take(&mut self.fresh))
+                    .collect();
+                self.read_walked(rest);
+                match self.worst.take() {
+                    Some((u, others)) => (u, others, true),
+                    None => return judged,
+                }
             }
-            Err(e) => {
-                return Others::Declined(node_word::NotJudged {
-                    cause: node_word::OTHER,
-                    detail: e.to_string(),
+            Err(e @ AtRestError::SpendRefused { input: Some(_), .. }) => {
+                let Some((txid, _, Some(vin))) = place_of(e) else {
+                    return judged;
+                };
+                let found = self
+                    .ready
+                    .iter()
+                    .chain(&self.fresh)
+                    .find(|w| w.txid == txid)
+                    .and_then(|w| {
+                        let u = w.inputs.iter().find(|u| u.vin == vin && u.coin.is_some())?;
+                        Some((u.clone(), w.raw.as_slice()))
+                    });
+                let Some((u, raw)) = found else {
+                    return judged;
+                };
+                let (tip, _, _) = self.spend();
+                let others = other_readings(
+                    &NodeWord::at(tip),
+                    node_word::SCRIPT_WORK_BUDGET,
+                    spend_era,
+                    raw,
+                    &[&u],
+                )
+                .remove(0);
+                (u, others, false)
+            }
+            Err(_) => return judged,
+        };
+        match u.verdict(&others, spend_era, stream_pass) {
+            coin_era::Verdict::Taken => judged,
+            // Every reading refuses: the stream's refusal stands.
+            coin_era::Verdict::Refused if !stream_pass => judged,
+            coin_era::Verdict::Refused => Err(AtRestError::SpendRefused {
+                offset: u.offset,
+                txid: display_hex(&u.txid),
+                input: Some(u.vin),
+                why: "the scripts fail in every era the coin's height can lie in".to_string(),
+            }),
+            coin_era::Verdict::NotJudged(word) => {
+                let cause = match (&others, word) {
+                    (Others::Declined(n), _) => n.detail.clone(),
+                    (_, coin_era::COIN_ERA_UNSETTLED) => {
+                        "the coin's creator is not proven and the eras its height can lie in \
+                         read the coin differently: present the creator's proof, or present \
+                         the payment again once the creator is mined"
+                            .to_string()
+                    }
+                    _ => "the coin's creator is not proven and its height can lie before \
+                          Genesis: present the creator's proof"
+                        .to_string(),
+                };
+                Err(AtRestError::NotJudged {
+                    offset: u.offset,
+                    txid: display_hex(&u.txid),
+                    input: Some(u.vin),
+                    cause,
+                    word,
                 })
             }
         }
     }
-    match (pass, fail) {
-        (_, 0) => Others::AllPass,
-        (0, _) => Others::AllFail,
-        _ => Others::Mixed,
+}
+
+/// The other readings of one transaction's unsettled inputs (`inputs`, in
+/// order; `raw` the transaction): for each era but the spend's, one reading
+/// of the transaction, each input a run of the library's one-input door at
+/// that era's first height under the same word and memory budget
+/// ([`NodeWord::input_rules`]), bounded as the verifier's own pass is by the
+/// work budget's two bounds: each input's run, and the reading's total
+/// charged after each input in order by the library's own rule
+/// (`budget`: [`node_word::SCRIPT_WORK_BUDGET`]). An input a reading does not reach
+/// past a bound is not judged (`workBudget`), never taken.
+fn other_readings(
+    word: &NodeWord,
+    budget: bsv_sdk::transaction::WorkBudget,
+    spend_era: coin_era::Era,
+    raw: &[u8],
+    inputs: &[&Unsettled],
+) -> Vec<Others> {
+    use coin_era::Era;
+    // (passes, fails) of each input, or why it is not judged.
+    let mut tally: Vec<Result<(u32, u32), Others>> = inputs
+        .iter()
+        .map(|u| {
+            if u.eras.contains(&Era::BeforeGenesis) {
+                Err(Others::BeforeGenesis)
+            } else if u.coin.is_none() {
+                Err(Others::Declined(node_word::NotJudged {
+                    cause: node_word::OTHER,
+                    detail: "the coin's output is not in the payment".to_string(),
+                }))
+            } else {
+                Ok((0, 0))
+            }
+        })
+        .collect();
+    for era in [Era::AfterGenesis, Era::AfterChronicle] {
+        if era == spend_era {
+            continue;
+        }
+        let Some(h) = era.first_height(word.chain()) else {
+            continue;
+        };
+        let mut total = 0;
+        let mut stopped: Option<node_word::NotJudged> = None;
+        for (u, t) in inputs.iter().zip(tally.iter_mut()) {
+            if !u.eras.contains(&era) || t.is_err() {
+                continue;
+            }
+            if let Some(n) = &stopped {
+                *t = Err(Others::Declined(n.clone()));
+                continue;
+            }
+            let Some((sats, lock)) = &u.coin else {
+                continue;
+            };
+            let rules = match word.input_rules(Some(h)) {
+                Ok(rules) => rules,
+                Err(n) => {
+                    *t = Err(Others::Declined(n));
+                    continue;
+                }
+            };
+            match bsv_sdk::transaction::verify_input(lock, *sats, raw, u.vin as usize, &rules) {
+                Ok(done) => match budget.charge(&mut total, u.vin, done.work_spent) {
+                    Ok(()) => {
+                        if let Ok((pass, _)) = t {
+                            *pass += 1;
+                        }
+                    }
+                    Err(cause) => {
+                        let n = node_word::NotJudged::of(&cause);
+                        *t = Err(Others::Declined(n.clone()));
+                        stopped = Some(n);
+                    }
+                },
+                Err(bsv_sdk::transaction::InputRefusal::Invalid(_)) => {
+                    if let Ok((_, fail)) = t {
+                        *fail += 1;
+                    }
+                }
+                Err(bsv_sdk::transaction::InputRefusal::Declined(e)) => {
+                    let n = node_word::NotJudged::of_budget(e.resource_limit, e.message.clone());
+                    *t = Err(Others::Declined(n.clone()));
+                    stopped = Some(n);
+                }
+                Err(e) => {
+                    *t = Err(Others::Declined(node_word::NotJudged {
+                        cause: node_word::OTHER,
+                        detail: e.to_string(),
+                    }))
+                }
+            }
+        }
     }
+    tally
+        .into_iter()
+        .map(|t| match t {
+            Err(others) => others,
+            Ok((_, 0)) => Others::AllPass,
+            Ok((0, _)) => Others::AllFail,
+            Ok(_) => Others::Mixed,
+        })
+        .collect()
 }
 
 impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H> {
     async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // The verifier asks for more: it has read the chunks handed on
+        // without a refusal. The transactions placed two chunks back have
+        // their other readings now.
+        let ready = std::mem::replace(&mut self.ready, std::mem::take(&mut self.fresh));
+        self.read_walked(ready);
         let chunk = self.inner.next_chunk().await?;
         self.ended |= chunk.is_none();
         if let Some(chunk) = &chunk {
@@ -886,10 +1129,6 @@ impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H>
             if self.read > self.named {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, OVER_NAMED));
             }
-            // A taken reading is kept only while the verifier may still stop
-            // at its input: the transactions of the chunk it reads last.
-            self.unsettled
-                .retain(|u| !matches!(u.others, Others::AllPass));
             self.watch(chunk);
         }
         // Every root this chunk carries is checked before the verifier reads
@@ -898,9 +1137,9 @@ impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H>
             self.stopped = Some(e);
             return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
         }
-        if !self.pending.is_empty() || self.ended || !self.watching {
-            let tip = self.take_tip().await;
-            self.hold_pending(tip);
+        if !self.decoded.is_empty() || self.ended || !self.watching {
+            self.take_tip().await;
+            self.place_decoded();
         }
         Ok(chunk)
     }
@@ -1079,11 +1318,14 @@ async fn judge_with<S: AsyncByteSource>(
 /// BUMPs are read, a checked height above the held tip ends it, and the tip
 /// is taken ([`TipFrom`]), never below the highest height the payment
 /// proves; then the structure and the scripts are judged as the bytes
-/// stream ([`judge`]), and each input whose coin's creator the payment does
-/// not prove is judged under every era its interval of heights touches
-/// ([`crate::coin_era`]): the stream verifier's run is the spend's era, the
-/// others are run by the library's one-input door under the same word and
-/// budgets. What is handed back is the subject alone.
+/// stream ([`judge`]); then, from every transaction the payment carries
+/// whatever their order on the wire, each input whose coin's creator the
+/// payment does not prove is judged under every era its interval of heights
+/// touches ([`crate::coin_era`]): the stream verifier's run is the spend's
+/// era, the others are run by the library's one-input door under the same
+/// word, each reading of a transaction inside the work budget's two bounds,
+/// and only for a payment the verifier has not refused for a reason every
+/// era shares. What is handed back is the subject alone.
 pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
     source: &mut S,
     headers: Option<&H>,
@@ -1105,10 +1347,13 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         roots,
         tip_from,
         tip,
-        pending: Vec::new(),
-        held: HashMap::new(),
+        decoded: Vec::new(),
+        waiting: Vec::new(),
+        live: HashMap::new(),
         coins: HashMap::new(),
-        unsettled: Vec::new(),
+        fresh: Vec::new(),
+        ready: Vec::new(),
+        worst: None,
         chain: bsv_sdk::block::ChainParams::mainnet(),
         stopped: None,
         read: 0,
@@ -1134,7 +1379,7 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         // object the verifier came to it; each heights it used was checked.
         judged => judged,
     };
-    let roots = settle(&tee.unsettled, judged)?;
+    let roots = tee.settle(judged)?;
     // Every root the verifier used was asked as its BUMP was read; one it
     // hands back that was not (none should be) is asked now.
     if tee.roots == Roots::Checked {
@@ -1220,81 +1465,6 @@ fn place_of(e: &AtRestError) -> Option<(Hash32, u64, Option<u32>)> {
     let mut wire: Hash32 = hex::decode(txid).ok()?.try_into().ok()?;
     wire.reverse();
     Some((wire, offset, input))
-}
-
-/// The stream's verdict with each coin's era settled: every input before
-/// the verdict's place (all of them, for an acceptance) whose coin's
-/// interval touches more than one era is judged under each; the first that
-/// is not taken is the payment's answer. At the refused input itself, the
-/// stream's refusal is its reading in the spend's era.
-fn settle(
-    unsettled: &[Unsettled],
-    judged: Result<Vec<(u64, Hash32)>, AtRestError>,
-) -> Result<Vec<(u64, Hash32)>, AtRestError> {
-    if unsettled.is_empty() {
-        return judged;
-    }
-    let at = match &judged {
-        Ok(_) => None,
-        Err(e) => match place_of(e) {
-            Some(at) => Some(at),
-            None => return judged,
-        },
-    };
-    let refused_here = matches!(
-        judged,
-        Err(AtRestError::SpendRefused { input: Some(_), .. })
-    );
-    for u in unsettled {
-        let here = match at {
-            None => false,
-            Some((txid, _, input)) if txid == u.txid => match input {
-                Some(i) if u.vin < i => false,
-                Some(i) if u.vin == i => true,
-                _ => break,
-            },
-            Some((_, offset, _)) if u.offset > offset => break,
-            Some(_) => false,
-        };
-        if here && !refused_here {
-            break;
-        }
-        match u.verdict(!here) {
-            coin_era::Verdict::Taken => {}
-            // Every reading refuses: the stream's refusal stands.
-            coin_era::Verdict::Refused if here => return judged,
-            coin_era::Verdict::Refused => {
-                return Err(AtRestError::SpendRefused {
-                    offset: u.offset,
-                    txid: display_hex(&u.txid),
-                    input: Some(u.vin),
-                    why: "the scripts fail in every era the coin's height can lie in".to_string(),
-                })
-            }
-            coin_era::Verdict::NotJudged(word) => {
-                let cause = match (&u.others, word) {
-                    (Others::Declined(n), _) => n.detail.clone(),
-                    (_, coin_era::COIN_ERA_UNSETTLED) => {
-                        "the coin's creator is not proven and the eras its height can lie in \
-                         read the coin differently: present the creator's proof, or present \
-                         the payment again once the creator is mined"
-                            .to_string()
-                    }
-                    _ => "the coin's creator is not proven and its height can lie before \
-                          Genesis: present the creator's proof"
-                        .to_string(),
-                };
-                return Err(AtRestError::NotJudged {
-                    offset: u.offset,
-                    txid: display_hex(&u.txid),
-                    input: Some(u.vin),
-                    cause,
-                    word,
-                });
-            }
-        }
-    }
-    judged
 }
 
 // =============================================================================
@@ -1494,6 +1664,67 @@ pub async fn read_small(
 #[cfg(test)]
 mod tests {
     use super::bump_proves_subject;
+
+    /// Each other reading of a transaction is bounded as the verifier's own
+    /// pass is: its inputs charged in order to one total, and an input past
+    /// the total, and every input after it, not judged (`workBudget`),
+    /// never taken.
+    #[test]
+    fn a_reading_of_a_transaction_stops_at_its_total() {
+        use super::{coin_era, node_word, other_readings, ChainTip, NodeWord, Others, Unsettled};
+        use bsv_sdk::transaction::WorkBudget;
+        let mut raw = 1u32.to_le_bytes().to_vec();
+        raw.push(3);
+        for vout in 0..3u32 {
+            raw.extend_from_slice(&[7u8; 32]);
+            raw.extend_from_slice(&vout.to_le_bytes());
+            raw.push(0);
+            raw.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        raw.push(1);
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.extend_from_slice(&[1, 0x51]);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        let eras = vec![coin_era::Era::AfterGenesis, coin_era::Era::AfterChronicle];
+        // `OP_1 OP_DROP` four times, then `OP_1`.
+        let mut lock = [0x51, 0x75].repeat(4);
+        lock.push(0x51);
+        let inputs: Vec<Unsettled> = (0..3)
+            .map(|vin| Unsettled {
+                txid: [7; 32],
+                offset: 0,
+                vin,
+                eras: eras.clone(),
+                coin: Some((10, lock.clone())),
+            })
+            .collect();
+        let refs: Vec<&Unsettled> = inputs.iter().collect();
+        let word = NodeWord::at(Some(ChainTip::new(967_896, 1_700_000_000)));
+        let spend = coin_era::Era::AfterChronicle;
+        let all = other_readings(&word, node_word::SCRIPT_WORK_BUDGET, spend, &raw, &refs);
+        assert!(all.iter().all(|o| matches!(o, Others::AllPass)), "{all:?}");
+        // A total of one input's work stops the reading at the second.
+        let rules = word.input_rules(Some(620_538)).unwrap();
+        let one = bsv_sdk::transaction::verify_input(&lock, 10, &raw, 0, &rules)
+            .unwrap()
+            .work_spent;
+        assert!(one > 0);
+        let narrow = WorkBudget::new()
+            .with_per_input(Some(1 << 31))
+            .with_per_transaction(Some(one));
+        let read = other_readings(&word, narrow, spend, &raw, &refs);
+        assert!(matches!(read[0], Others::AllPass), "{read:?}");
+        for o in &read[1..] {
+            assert!(
+                matches!(o, Others::Declined(n) if n.cause == node_word::WORK_BUDGET),
+                "{read:?}"
+            );
+        }
+        assert_eq!(
+            inputs[1].verdict(&read[1], spend, true),
+            coin_era::Verdict::NotJudged(node_word::WORK_BUDGET)
+        );
+    }
 
     // Both payment doors judge under this per-stack memory budget, the opt-in
     // of GHSA-752g-c73c-cpq3: 8,000,000 bytes, a sixteenth of a 128 MB
