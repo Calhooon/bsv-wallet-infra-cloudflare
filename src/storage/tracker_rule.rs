@@ -1,8 +1,7 @@
 //! The server's script verdict and request history (#72, #73).
-//! A post result is a hint. Missing bytes, era context or resources never fail a tx.
-use bsv_sdk::primitives::bsv::sighash::{TxInput, TxOutput};
-use bsv_sdk::script::{ProtocolEra, ScriptFlags, Spend, SpendParams};
-use bsv_sdk::transaction::{Transaction, TransactionOutput};
+//! A post result is a hint. Missing bytes never fail a tx; a spend not
+//! judged is refused as not judged, never as a failed script.
+use bsv_sdk::transaction::{InputRefusal, SpendingTransaction, TransactionOutput};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -10,29 +9,7 @@ use serde_json::{json, Value};
 use super::StorageD1;
 use crate::d1::{batch::BatchCollector, QVal, Query};
 use crate::error::{Error, Result};
-
-/// The stack-memory budget of the local script check, in bytes, on the
-/// interpreter's own count under a flag word: one budget over the main and the
-/// alt stack, each element's bytes plus a fixed per-element overhead, every
-/// growth charged before it happens. A script whose stacks would pass it is
-/// declined by the interpreter as a resource limit, which
-/// [`script_refusal`] answers as no verdict, so the broadcaster's answer decides.
-/// A host that verifies a caller's script in a memory-limited isolate sets such
-/// a budget at or below a sixteenth of the isolate's ceiling (GHSA-7vx5-cf5p-5c48).
-const SCRIPT_MEMORY_LIMIT: usize = 1_000_000;
-
-/// The rules a local script check judges an input by.
-#[derive(Debug, Clone)]
-pub enum Rules {
-    /// With no stored creation heights: refuse only a script that fails
-    /// under every supported block era and both UTXO eras. Policy flags are
-    /// never applied. The inline door and `processAction` judge by these.
-    EveryEra,
-    /// The node's word of the spend's era and each coin's
-    /// (`crate::node_word`), the word the at-rest door judges by; a coin
-    /// whose height has no word is refused.
-    Node(crate::node_word::NodeWord),
-}
+use crate::node_word::{NodeWord, NotJudged};
 
 /// An input's coin: the output it spends and the height its transaction is
 /// proven at, if it is (`None`: unproven, or not known here).
@@ -42,95 +19,65 @@ pub struct Coin {
     pub proven_height: Option<u32>,
 }
 
-/// [`refusal`] under [`Rules::EveryEra`], each source's height unknown.
-/// A local resource refusal or absent input context is no consensus verdict.
-pub fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option<String> {
-    let coins: Vec<Coin> = sources
-        .iter()
-        .map(|output| Coin {
-            output: output.clone(),
-            proven_height: None,
-        })
-        .collect();
-    refusal(&Rules::EveryEra, tx, &coins)
+/// Why the local script check does not take a signed transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptRefusal {
+    /// An input's scripts fail under the node's word: `input N: <the
+    /// interpreter's words>`.
+    Fails(String),
+    /// An input this server did not judge (a coin or a spend before Genesis,
+    /// a budget passed).
+    NotJudged { input: usize, not_judged: NotJudged },
 }
 
-/// The local script check: each input of `tx` against its coin under
-/// `rules`. A local resource refusal or absent input context is no verdict.
-pub fn refusal(rules: &Rules, tx: &Transaction, coins: &[Coin]) -> Option<String> {
-    if tx.inputs().is_empty() || coins.len() != tx.inputs().len() {
+impl ScriptRefusal {
+    /// The refusal in words, as the request's history keeps them.
+    pub fn words(&self) -> String {
+        match self {
+            ScriptRefusal::Fails(reason) => reason.clone(),
+            ScriptRefusal::NotJudged { input, not_judged } => format!(
+                "input {input}: not judged ({}: {})",
+                not_judged.cause, not_judged.detail
+            ),
+        }
+    }
+}
+
+/// The local script check of `processAction`: each input of the signed
+/// transaction `raw_tx` against its coin, by the library's one-input door
+/// under the node's `word` of the spend's era and the coin's, and this
+/// server's two budgets ([`NodeWord::input_rules`]), each input once. Absent
+/// input context (a coin per input, a coin's amount, bytes that are one
+/// transaction) is no verdict.
+pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<ScriptRefusal> {
+    let tx = SpendingTransaction::from_bytes(raw_tx).ok()?;
+    if tx.input_count() == 0 || coins.len() != tx.input_count() {
         return None;
     }
-    let inputs: Vec<TxInput> = tx
-        .inputs()
-        .iter()
-        .map(|i| {
-            Some(TxInput {
-                txid: i.get_source_txid_bytes().ok()?,
-                output_index: i.source_output_index,
-                script: i.unlocking_script.as_ref()?.to_binary(),
-                sequence: i.sequence,
-            })
-        })
-        .collect::<Option<_>>()?;
-    let outputs: Vec<TxOutput> = tx
-        .outputs()
-        .iter()
-        .map(|o| {
-            Some(TxOutput {
-                satoshis: o.satoshis?,
-                script: o.locking_script.to_binary(),
-            })
-        })
-        .collect::<Option<_>>()?;
-    for (vin, (input, coin)) in tx.inputs().iter().zip(coins).enumerate() {
-        let source = &coin.output;
-        let words: Vec<(ScriptFlags, Option<bool>)> = match rules {
-            Rules::EveryEra => [ProtocolEra::PostGenesis, ProtocolEra::PostChronicle]
-                .into_iter()
-                .flat_map(|era| [false, true].map(|after| (ScriptFlags::block(era), Some(after))))
-                .collect(),
-            Rules::Node(word) => match word.for_input(coin.proven_height) {
-                Ok(flags) => vec![(flags, None)],
-                Err(cause) => return Some(format!("input {vin}: {cause}")),
-            },
+    for (vin, coin) in coins.iter().enumerate() {
+        let satoshis = coin.output.satoshis?;
+        let rules = match word.input_rules(coin.proven_height) {
+            Ok(rules) => rules,
+            Err(not_judged) => {
+                return Some(ScriptRefusal::NotJudged {
+                    input: vin,
+                    not_judged,
+                })
+            }
         };
-        let mut refused = true;
-        let mut reason = String::new();
-        for (flags, after) in words {
-            let mut spend = Spend::new(SpendParams {
-                source_txid: inputs[vin].txid,
-                source_output_index: input.source_output_index,
-                source_satoshis: source.satoshis?,
-                locking_script: source.locking_script.clone(),
-                transaction_version: tx.version() as i32,
-                other_inputs: inputs
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != vin)
-                    .map(|(_, i)| i.clone())
-                    .collect(),
-                outputs: outputs.clone(),
-                input_index: vin,
-                unlocking_script: input.unlocking_script.as_ref()?.clone(),
-                input_sequence: input.sequence,
-                lock_time: tx.lock_time(),
-                memory_limit: Some(SCRIPT_MEMORY_LIMIT),
-                work_limit: None,
-            });
-            spend.set_flags(flags);
-            if let Some(after) = after {
-                spend.set_utxo_after_chronicle(after);
+        let lock = coin.output.locking_script.to_binary();
+        match tx.verify_input(vin, &lock, satoshis, &rules) {
+            Ok(_) => {}
+            Err(InputRefusal::Invalid(e)) => {
+                return Some(ScriptRefusal::Fails(format!("input {vin}: {}", e.message)))
             }
-            match spend.validate() {
-                Ok(true) => refused = false,
-                Ok(false) => reason = "script did not succeed".into(),
-                Err(e) if e.is_resource_limit() => return None,
-                Err(e) => reason = e.message,
+            Err(InputRefusal::Declined(e)) => {
+                return Some(ScriptRefusal::NotJudged {
+                    input: vin,
+                    not_judged: NotJudged::of_budget(e.resource_limit, e.message.clone()),
+                })
             }
-        }
-        if refused {
-            return Some(format!("input {vin}: {reason}"));
+            Err(_) => return None,
         }
     }
     None
@@ -159,7 +106,8 @@ pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = j
 
 /// Why a broadcast request was marked refused (`invalid`, `doubleSpend`),
 /// under the history's own `refusal` key: `{when, by, outcome, detail,
-/// secondSource}`. `outcome` is `invalidTx`, `doubleSpend` or `aborted`;
+/// secondSource}`. `outcome` is `invalidTx`, `doubleSpend`, `aborted` or
+/// `notJudged` (the local script check did not judge a spend);
 /// `detail` the broadcaster's words as `kept_words` keeps them, the check's
 /// or the monitor's, at most `REFUSAL_DETAIL_MAX` characters, none for an
 /// abort; `secondSource` what the second source
@@ -297,23 +245,25 @@ pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value
 }
 
 impl<B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'_, B> {
-    /// Only locally stored parents are read, never a network index or explorer.
-    pub(super) async fn local_script_refusal(&self, raw: &[u8]) -> Result<Option<String>> {
-        let Ok(tx) = Transaction::from_binary(raw) else {
+    /// Only locally stored parents are read, never a network index or
+    /// explorer; each parent's proven height is its stored proof's.
+    pub(super) async fn local_script_refusal(&self, raw: &[u8]) -> Result<Option<ScriptRefusal>> {
+        let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
             return Ok(None);
         };
-        let mut sources = Vec::with_capacity(tx.inputs().len());
+        let mut coins = Vec::with_capacity(tx.inputs().len());
         #[derive(Deserialize)]
         struct Source {
             transaction_id: f64,
             raw_tx: String,
+            height: Option<f64>,
         }
         for input in tx.inputs() {
             let Some(txid) = input.source_txid.map(|t| t.to_string()) else {
                 return Ok(None);
             };
             let txid = txid.as_str();
-            let row: Option<Source> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx FROM transactions WHERE txid = ? ORDER BY transaction_id LIMIT 1")
+            let row: Option<Source> = Query::new("SELECT t.transaction_id, hex(t.raw_tx) AS raw_tx, p.height FROM transactions t LEFT JOIN proven_txs p ON p.proven_tx_id = t.proven_tx_id WHERE t.txid = ? ORDER BY t.transaction_id LIMIT 1")
                 .bind(txid).fetch_optional(self.db).await?;
             let Some(row) = row else { return Ok(None) };
             let inline =
@@ -326,7 +276,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
                 Some(inline)
             };
             let Some(bytes) = bytes else { return Ok(None) };
-            let Ok(parent) = Transaction::from_binary(&bytes) else {
+            let Ok(parent) = bsv_sdk::transaction::Transaction::from_binary(&bytes) else {
                 return Ok(None);
             };
             if parent.id() != txid {
@@ -335,9 +285,12 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             let Some(output) = parent.outputs().get(input.source_output_index as usize) else {
                 return Ok(None);
             };
-            sources.push(output.clone());
+            coins.push(Coin {
+                output: output.clone(),
+                proven_height: row.height.and_then(|h| u32::try_from(h as i64).ok()),
+            });
         }
-        Ok(script_refusal(&tx, &sources))
+        Ok(script_refusal(&NodeWord::of_this_server(), raw, &coins))
     }
 
     pub(super) async fn record_hint(
@@ -373,12 +326,19 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         &self,
         user_id: i64,
         txid: &str,
-        reason: &str,
+        refusal: &ScriptRefusal,
         by: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let reason = refusal.words();
+        let reason = reason.as_str();
+        // A spend not judged is refused as not judged, never as invalid.
+        let (note, outcome) = match refusal {
+            ScriptRefusal::Fails(_) => ("invalid", "invalidTx"),
+            ScriptRefusal::NotJudged { .. } => ("notJudged", "notJudged"),
+        };
         let mut batch = BatchCollector::new(self.db);
-        batch.add(APPEND_NOTE_SQL, vec![QVal::Text(json!({"when": now, "what": "localScriptVerdict", "outcome": "invalid", "words": [reason]}).to_string()), QVal::Text(txid.into())])?;
+        batch.add(APPEND_NOTE_SQL, vec![QVal::Text(json!({"when": now, "what": "localScriptVerdict", "outcome": note, "words": [reason]}).to_string()), QVal::Text(txid.into())])?;
         // A checked proof or an earlier host retirement stands. All book writes
         // share the same status guard, in one D1 batch.
         const IDS: &str = "SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ? AND status IN ('unsigned', 'unprocessed', 'sending', 'nosend', 'nonfinal') AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.txid = transactions.txid AND r.status IN ('completed', 'doubleSpend'))";
@@ -396,7 +356,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         batch.add(&format!("UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? WHERE txid = ? AND status NOT IN ('completed', 'doubleSpend') AND EXISTS (SELECT 1 FROM transactions WHERE transaction_id IN ({IDS}))"), vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
         batch.add(
             RECORD_REFUSAL_SQL,
-            refusal_record(&now, by, "invalidTx", Some(reason), None, txid, "invalid"),
+            refusal_record(&now, by, outcome, Some(reason), None, txid, "invalid"),
         )?;
         batch.add(&format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id IN ({IDS})"), vec![QVal::Text(now), QVal::Text(txid.into()), QVal::Int(user_id)])?;
         batch.execute().await?;
@@ -423,9 +383,10 @@ mod tests {
         );
         assert!(kept_words(&"word ".repeat(100)).chars().count() <= KEPT_WORDS_MAX);
     }
-    use bsv_sdk::transaction::TransactionInput;
+    use crate::node_word::{MEMORY_BUDGET, SCRIPT_MEMORY_BUDGET};
+    use bsv_sdk::transaction::{Transaction, TransactionInput};
 
-    fn subject(unlock: &[u8]) -> Transaction {
+    fn subject(unlock: &[u8]) -> Vec<u8> {
         Transaction::with_params(
             1,
             vec![TransactionInput {
@@ -442,14 +403,22 @@ mod tests {
             }],
             0,
         )
+        .to_binary()
     }
 
-    fn source(lock: &[u8]) -> TransactionOutput {
-        TransactionOutput {
-            satoshis: Some(1000),
-            locking_script: LockingScript::from_binary(lock).unwrap(),
-            change: false,
+    fn coin(lock: &[u8]) -> Coin {
+        Coin {
+            output: TransactionOutput {
+                satoshis: Some(1000),
+                locking_script: LockingScript::from_binary(lock).unwrap(),
+                change: false,
+            },
+            proven_height: None,
         }
+    }
+
+    fn check(unlock: &[u8], lock: &[u8]) -> Option<ScriptRefusal> {
+        script_refusal(&NodeWord::of_this_server(), &subject(unlock), &[coin(lock)])
     }
 
     /// A minimal push of a positive script number.
@@ -474,39 +443,58 @@ mod tests {
         lock
     }
 
+    fn not_judged_for_memory(r: Option<ScriptRefusal>) -> bool {
+        matches!(r, Some(ScriptRefusal::NotJudged { input: 0, ref not_judged }) if not_judged.cause == MEMORY_BUDGET)
+    }
+
     #[test]
-    fn a_stack_over_the_budget_is_no_verdict() {
-        // `<8 KB> (OP_DUP OP_CAT) x 8 OP_DROP OP_0`: the stack passes the
-        // budget, so the check gives no verdict instead of the script's own.
+    fn a_stack_over_the_budget_is_not_judged() {
+        // `<8 KB> (OP_DUP OP_CAT) x 11 OP_DROP OP_0`: the stack passes the
+        // budget, so the check refuses it as not judged, never as a failed
+        // script and never as taken (the rule keeper's ruling of 2026-12-16).
         let mut unlock = vec![0x4d, 0x00, 0x20];
         unlock.extend_from_slice(&[0x42; 8 * 1024]);
         let mut lock = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..11 {
             lock.extend_from_slice(&[0x76, 0x7e]);
         }
         lock.extend_from_slice(&[0x75, 0x00]);
-        assert_eq!(script_refusal(&subject(&unlock), &[source(&lock)]), None);
+        assert!(not_judged_for_memory(check(&unlock, &lock)));
     }
 
     #[test]
     fn a_small_script_keeps_its_verdict_under_the_budget() {
-        // The honest verdicts are pinned in tests/tracker_rule.rs
-        // (`true_script_is_not_a_refusal`, `false_source_script_is_a_local_refusal`);
-        // a small element is judged on its own result.
-        assert_eq!(script_refusal(&subject(&[]), &[source(&[0x51])]), None);
-        assert!(script_refusal(&subject(&[]), &[source(&element_then_false(1024))]).is_some());
+        assert_eq!(check(&[], &[0x51]), None);
+        assert!(matches!(
+            check(&[], &element_then_false(1024)),
+            Some(ScriptRefusal::Fails(_))
+        ));
     }
 
     #[test]
     fn the_check_runs_under_the_named_budget() {
         // One element and its per-element overhead fill the budget exactly; one
-        // byte more is declined. Fails if the call site passes another budget.
+        // byte more is not judged. Fails if the call passes another budget.
         let overhead = bsv_sdk::script::flags::STACK_ELEMENT_OVERHEAD;
-        let at = SCRIPT_MEMORY_LIMIT - overhead;
-        assert!(script_refusal(&subject(&[]), &[source(&element_then_false(at))]).is_some());
-        assert_eq!(
-            script_refusal(&subject(&[]), &[source(&element_then_false(at + 1))]),
-            None
+        let at = SCRIPT_MEMORY_BUDGET - overhead;
+        assert!(matches!(
+            check(&[], &element_then_false(at)),
+            Some(ScriptRefusal::Fails(_))
+        ));
+        assert!(not_judged_for_memory(check(
+            &[],
+            &element_then_false(at + 1)
+        )));
+    }
+
+    #[test]
+    fn a_coin_from_before_genesis_is_not_judged() {
+        let mut old = coin(&[0x51]);
+        old.proven_height = Some(600_000);
+        let r = script_refusal(&NodeWord::of_this_server(), &subject(&[]), &[old]);
+        assert!(
+            matches!(r, Some(ScriptRefusal::NotJudged { input: 0, ref not_judged }) if not_judged.cause == crate::node_word::BEFORE_GENESIS),
+            "{r:?}"
         );
     }
 }

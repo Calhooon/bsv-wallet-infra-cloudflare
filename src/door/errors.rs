@@ -53,13 +53,16 @@ pub fn rpc_error(id: Value, e: &Error) -> Value {
 /// The argument a refusal names, as the reference names it in
 /// `WERR_INVALID_PARAMETER`: the outpoint of an unavailable input
 /// (`createAction.ts:1062-1065` at ts-stack 57c5f13), `tx` for a payment the
-/// network refused or one over the payment figure.
+/// network refused, one over the payment figure, or one whose spend the node's
+/// word refuses or this server did not judge.
 fn parameter_of(e: &Error) -> Option<String> {
     match e {
         Error::PaymentSize { .. } => Some("tx".to_string()),
         Error::Refused { data, .. } => match data["code"].as_str() {
             Some("ERR_INPUT_UNAVAILABLE") => data["outpoint"].as_str().map(str::to_string),
-            Some("ERR_TX_REFUSED") => Some("tx".to_string()),
+            Some("ERR_TX_REFUSED" | "ERR_SPEND_REFUSED" | "ERR_NOT_JUDGED") => {
+                Some("tx".to_string())
+            }
             _ => None,
         },
         _ => None,

@@ -37,19 +37,19 @@
 use std::collections::HashMap;
 use std::io;
 
+use bsv_sdk::transaction::beef_stream::SpendRefusal;
 use bsv_sdk::transaction::beef_stream::{
     display_hex, AsyncVerifyError, ChainTip, Hash32, Step, TxBody,
 };
 use bsv_sdk::transaction::{
-    AsyncByteSource, AsyncStreamVerifier, BeefDecoder, ChainTracker, ChainTrackerError, Element,
-    Verdict,
+    AsyncByteSource, BeefDecoder, ChainTracker, ChainTrackerError, Element, Verdict,
 };
 use bsv_sdk::wallet::InternalizeActionArgs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::node_word::NodeWord;
+use crate::node_word::{self, NodeWord};
 use crate::services::chaintracker::HeaderService;
 
 /// Whether the door takes a subject as proven by the BUMP its entry names
@@ -268,14 +268,16 @@ pub enum AtRestError {
         input: Option<u32>,
         check: String,
     },
-    /// The library declines to judge a spend (its work budget spent, a coin
-    /// or a spend before Genesis, a verdict this build does not name). Never
-    /// a verdict on the bytes; nothing is written.
+    /// The library declines to judge a spend (a budget passed, a coin or a
+    /// spend before Genesis, a verdict this build does not name). Never a
+    /// verdict on the bytes; refused, and nothing is written. `word` is the
+    /// cause's word on the wire (`crate::node_word::NotJudged`).
     NotJudged {
         offset: u64,
         txid: String,
         input: Option<u32>,
         cause: String,
+        word: &'static str,
     },
     /// No BRC-95 prefix names a subject.
     NotAtomic,
@@ -289,12 +291,78 @@ pub enum AtRestError {
     Headers(String),
 }
 
+/// `data.code` of a payment whose spend the node's word refuses: a script
+/// fails, or the spend breaks the transaction's own rule (it pays a P2SH
+/// output, creates value, spends an output twice or one not there).
+pub const SPEND_REFUSED_CODE: &str = "ERR_SPEND_REFUSED";
+/// `data.code` of a payment whose spend this server did not judge (a coin or
+/// a spend before Genesis, a budget passed, a check only a mining tip
+/// answers); `data.cause` says which.
+pub const NOT_JUDGED_CODE: &str = "ERR_NOT_JUDGED";
+
 impl AtRestError {
     /// The refusal's reason with its data, when it is a refusal of the bytes.
     pub fn reason(&self) -> String {
         match self {
             AtRestError::Refused { reason, .. } => reason.clone(),
             _ => String::new(),
+        }
+    }
+
+    /// The refusal's `data` on the wire, for a spend refused under the node's
+    /// word (`ERR_SPEND_REFUSED`) or not judged (`ERR_NOT_JUDGED`, with its
+    /// `cause`), each with the transaction and the input it names; `None` for
+    /// every other arm. One shape at both payment doors.
+    pub fn wire_data(&self) -> Option<Value> {
+        match self {
+            AtRestError::SpendRefused { txid, input, .. } => Some(serde_json::json!({
+                "code": SPEND_REFUSED_CODE, "txid": txid, "input": input,
+            })),
+            AtRestError::NotJudged {
+                txid, input, word, ..
+            } => Some(serde_json::json!({
+                "code": NOT_JUDGED_CODE, "cause": word, "txid": txid, "input": input,
+            })),
+            AtRestError::Unverifiable { txid, input, .. } => Some(serde_json::json!({
+                "code": NOT_JUDGED_CODE, "cause": node_word::NEEDS_TIP, "txid": txid, "input": input,
+            })),
+            _ => None,
+        }
+    }
+
+    /// This refusal as the server answers it, under `message`: a typed
+    /// refusal where it has [`Self::wire_data`], else a refused argument.
+    pub fn into_error(self, message: String) -> Error {
+        if matches!(self, AtRestError::Source(_) | AtRestError::Headers(_)) {
+            return Error::InternalError(message);
+        }
+        match self.wire_data() {
+            Some(data) => Error::Refused { message, data },
+            None => Error::ValidationError(message),
+        }
+    }
+
+    /// The spend's verdict in words, with no door named: what a door writes
+    /// after its own prefix.
+    pub fn verdict_words(&self) -> String {
+        let at = |input: &Option<u32>, txid: &str| match input {
+            Some(i) => format!("input {i} of {txid}"),
+            None => txid.to_string(),
+        };
+        match self {
+            AtRestError::SpendRefused {
+                txid, input, why, ..
+            } => format!("{} does not spend ({why})", at(input, txid)),
+            AtRestError::NotJudged {
+                txid, input, cause, ..
+            } => format!("{} is not judged ({cause})", at(input, txid)),
+            AtRestError::Unverifiable {
+                txid, input, check, ..
+            } => format!(
+                "{} cannot be judged without the mining tip ({check}); not judged",
+                at(input, txid)
+            ),
+            other => other.to_string(),
         }
     }
 }
@@ -345,6 +413,7 @@ impl std::fmt::Display for AtRestError {
                 txid,
                 input,
                 cause,
+                ..
             } => match input {
                 Some(i) => write!(
                     f,
@@ -373,10 +442,23 @@ impl std::fmt::Display for AtRestError {
 
 impl From<AtRestError> for Error {
     fn from(e: AtRestError) -> Self {
-        match e {
-            AtRestError::Source(_) | AtRestError::Headers(_) => Error::InternalError(e.to_string()),
-            _ => Error::ValidationError(e.to_string()),
+        let message = e.to_string();
+        e.into_error(message)
+    }
+}
+
+/// A payment's bytes in hand, handed to [`judge`] in chunks of 64 KiB, so
+/// no second copy of the whole is made.
+pub struct SliceSource<'a>(pub &'a [u8]);
+
+impl AsyncByteSource for SliceSource<'_> {
+    async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.0.is_empty() {
+            return Ok(None);
         }
+        let (chunk, rest) = self.0.split_at(self.0.len().min(64 * 1024));
+        self.0 = rest;
+        Ok(Some(chunk.to_vec()))
     }
 }
 
@@ -436,9 +518,6 @@ impl<S: AsyncByteSource> AsyncByteSource for Tee<'_, S> {
 
 const OVER_NAMED: &str = "more bytes than the reference names";
 
-/// Per-stack memory budget for the at-rest scripts pass: the opt-in of GHSA-752g-c73c-cpq3 (a sixteenth of a 128 MB isolate's ceiling).
-const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
-
 /// What the stream verifier asks of the chain while the bytes stream: every
 /// root is carried (each is asked of the header service after the stream,
 /// whose future is not `Send`), and the mining tip is the word's.
@@ -459,10 +538,112 @@ impl ChainTracker for WhileStreaming {
     }
 }
 
+/// The one judgment of a payment's BEEF, at both payment doors: the
+/// library's stream verifier under the node's `word` and this server's two
+/// budgets ([`NodeWord::verifier`]) reads `source` to its end; every
+/// transaction the BEEF does not prove is run, each input once, and one it
+/// proves is not (its roots are handed back, for the caller to ask of the
+/// header service). A spend the word refuses is [`AtRestError::SpendRefused`];
+/// one the library does not judge (a budget passed, a coin or a spend before
+/// Genesis) is [`AtRestError::NotJudged`]; a check only a mining tip answers
+/// is [`AtRestError::Unverifiable`]. None is an acceptance.
+pub async fn judge<S: AsyncByteSource>(
+    source: &mut S,
+    word: &NodeWord,
+) -> Result<Vec<(u64, Hash32)>, AtRestError> {
+    // Every root is carried while the bytes stream; the caller asks each one
+    // where the header service's own future runs (it is not `Send`).
+    let tracker = WhileStreaming(word.tip());
+    let verdict = match word.verifier().run(source, &tracker).await {
+        Ok(verdict) => verdict,
+        Err(AsyncVerifyError::Source(e)) => return Err(AtRestError::Source(e.to_string())),
+        Err(AsyncVerifyError::Headers(e)) => return Err(AtRestError::Headers(e.to_string())),
+        // An error this build does not name is no verdict on the bytes.
+        Err(e) => return Err(AtRestError::Source(e.to_string())),
+    };
+    match verdict {
+        Verdict::Valid {
+            subject: Some(_),
+            roots,
+        } => Ok(roots),
+        Verdict::Valid { subject: None, .. } => Err(AtRestError::NotAtomic),
+        Verdict::Invalid {
+            offset,
+            kind,
+            reason,
+        } => Err(AtRestError::Refused {
+            offset,
+            kind: format!("{kind:?}"),
+            reason: format!("{reason:?}"),
+        }),
+        Verdict::Unverifiable {
+            offset,
+            txid,
+            input,
+            check,
+        } => Err(AtRestError::Unverifiable {
+            offset,
+            txid: display_hex(&txid),
+            input,
+            check: format!("{check:?}"),
+        }),
+        // A local budget passed is a decline, never a verdict on the script.
+        Verdict::SpendRefused {
+            offset,
+            txid,
+            input,
+            why,
+        } if why.is_decline() => Err(AtRestError::NotJudged {
+            offset,
+            txid: display_hex(&txid),
+            input,
+            word: match &why {
+                SpendRefusal::Resource(limit) => {
+                    node_word::NotJudged::of_budget(Some(*limit), String::new()).cause
+                }
+                SpendRefusal::NotJudged { cause, .. } => node_word::NotJudged::of(cause).cause,
+                _ => node_word::OTHER,
+            },
+            cause: why.to_string(),
+        }),
+        Verdict::SpendRefused {
+            offset,
+            txid,
+            input,
+            why,
+        } => Err(AtRestError::SpendRefused {
+            offset,
+            txid: display_hex(&txid),
+            input,
+            why: format!("{why:?}"),
+        }),
+        Verdict::NotJudged {
+            offset,
+            txid,
+            input,
+            cause,
+        } => Err(AtRestError::NotJudged {
+            offset,
+            txid: display_hex(&txid),
+            input: Some(input),
+            word: node_word::NotJudged::of(&cause).cause,
+            cause: cause.to_string(),
+        }),
+        // A verdict a later release adds is not an acceptance.
+        other => Err(AtRestError::NotJudged {
+            offset: 0,
+            txid: String::new(),
+            input: None,
+            cause: format!("{other:?}"),
+            word: node_word::OTHER,
+        }),
+    }
+}
+
 /// Read an AtomicBEEF from `source`, `named` bytes long, and verify it: the
-/// structure and the scripts as it streams, each spend's scripts under the
-/// node's `word` of the spend's era, then each root against `headers`.
-/// What is handed back is the subject alone.
+/// structure and the scripts as it streams ([`judge`], under the node's
+/// `word`), then each root against `headers`. What is handed back is the
+/// subject alone.
 pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
     source: &mut S,
     headers: &H,
@@ -478,95 +659,18 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         read: 0,
         named,
     };
-    // Every root is carried while the bytes stream; each is asked below,
-    // where the header service's own future runs (it is not `Send`).
-    let tracker = WhileStreaming(word.tip());
-    let mut verifier = AsyncStreamVerifier::new(None).with_chain_params(word.chain().clone());
-    verifier.set_memory_limit(Some(SCRIPT_MEMORY_BUDGET));
-    let verdict = match verifier.run(&mut tee, &tracker).await {
-        Ok(verdict) => verdict,
-        Err(AsyncVerifyError::Source(e)) if e.to_string() == OVER_NAMED => {
-            return Err(AtRestError::Size {
-                named,
-                read: tee.read,
-            })
-        }
-        Err(AsyncVerifyError::Source(e)) => return Err(AtRestError::Source(e.to_string())),
-        Err(AsyncVerifyError::Headers(e)) => return Err(AtRestError::Headers(e.to_string())),
-        // An error this build does not name is no verdict on the bytes.
-        Err(e) => return Err(AtRestError::Source(e.to_string())),
+    let judged = judge(&mut tee, word).await;
+    let size = AtRestError::Size {
+        named,
+        read: tee.read,
     };
-    if tee.read != named {
-        return Err(AtRestError::Size {
-            named,
-            read: tee.read,
-        });
-    }
-    let roots = match verdict {
-        Verdict::Valid {
-            subject: Some(_),
-            roots,
-        } => roots,
-        Verdict::Valid { subject: None, .. } => return Err(AtRestError::NotAtomic),
-        Verdict::Invalid {
-            offset,
-            kind,
-            reason,
-        } => {
-            return Err(AtRestError::Refused {
-                offset,
-                kind: format!("{kind:?}"),
-                reason: format!("{reason:?}"),
-            })
-        }
-        Verdict::Unverifiable {
-            offset,
-            txid,
-            input,
-            check,
-        } => {
-            return Err(AtRestError::Unverifiable {
-                offset,
-                txid: display_hex(&txid),
-                input,
-                check: format!("{check:?}"),
-            })
-        }
-        Verdict::SpendRefused {
-            offset,
-            txid,
-            input,
-            why,
-        } => {
-            return Err(AtRestError::SpendRefused {
-                offset,
-                txid: display_hex(&txid),
-                input,
-                why: format!("{why:?}"),
-            })
-        }
-        Verdict::NotJudged {
-            offset,
-            txid,
-            input,
-            cause,
-        } => {
-            return Err(AtRestError::NotJudged {
-                offset,
-                txid: display_hex(&txid),
-                input: Some(input),
-                cause: cause.to_string(),
-            })
-        }
-        // A verdict a later release adds is not an acceptance.
-        other => {
-            return Err(AtRestError::NotJudged {
-                offset: tee.read,
-                txid: String::new(),
-                input: None,
-                cause: format!("{other:?}"),
-            })
-        }
+    let roots = match judged {
+        Err(AtRestError::Source(e)) if e == OVER_NAMED => return Err(size),
+        // A verdict of the scripts or the structure stands, wherever in the
+        // object the verifier came to it.
+        Err(e) => return Err(e),
+        Ok(_) if tee.read != named => return Err(size),
+        Ok(roots) => roots,
     };
     let mut asked: Vec<(u64, Hash32)> = Vec::new();
     for (height, root) in roots {
@@ -817,12 +921,13 @@ pub async fn read_small(
 mod tests {
     use super::bump_proves_subject;
 
-    // `read_at_rest` runs the at-rest scripts pass under this per-stack memory
-    // budget, the opt-in of GHSA-752g-c73c-cpq3: 8,000,000 bytes, a sixteenth of
-    // a 128 MB isolate's ceiling. Fails if the call passes another figure.
+    // Both payment doors judge under this per-stack memory budget, the opt-in
+    // of GHSA-752g-c73c-cpq3: 8,000,000 bytes, a sixteenth of a 128 MB
+    // isolate's ceiling (the calls themselves are pinned by
+    // `tests/payment_doors_agree.rs`).
     #[test]
-    fn the_at_rest_scripts_pass_runs_under_the_advisory_budget() {
-        assert_eq!(super::SCRIPT_MEMORY_BUDGET, 8_000_000);
+    fn the_payment_doors_judge_under_the_owners_memory_figure() {
+        assert_eq!(crate::node_word::SCRIPT_MEMORY_BUDGET, 8_000_000);
     }
 
     #[test]

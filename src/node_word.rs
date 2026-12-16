@@ -10,15 +10,33 @@
 //! and an unproven coin takes the spend's era. A spend or a coin from before
 //! Genesis has no word here, and a door refuses it.
 //!
-//! [`NodeWord::of_this_server`] is the one place this server builds it. The
-//! at-rest door hands its chain parameters and its tip to the library's
-//! stream verifier (`crate::beef_at_rest::read_at_rest`), which resolves the
-//! word for each input itself; [`NodeWord::for_input`] resolves the same word
-//! for one input, for a door that judges inputs one at a time.
+//! [`NodeWord::of_this_server`] is the one place this server builds it, and
+//! the two budgets below are the only figures of the server's own in a
+//! script's judgment. Both payment doors hand the word and the budgets to the
+//! library's stream verifier ([`NodeWord::verifier`], run by
+//! `crate::beef_at_rest::judge`), which resolves the word for each input
+//! itself; `processAction`'s local check, which holds a signed transaction
+//! and its stored parents rather than a BEEF, asks the library's one-input
+//! door under the same word and budgets ([`NodeWord::input_rules`]).
 
 use bsv_sdk::block::ChainParams;
-use bsv_sdk::script::{NotJudgedCause, ScriptFlags, Word};
+use bsv_sdk::script::{NotJudgedCause, ScriptFlags, ScriptResource, ScriptResourceLimit, Word};
 use bsv_sdk::transaction::beef_stream::ChainTip;
+use bsv_sdk::transaction::{AsyncStreamVerifier, InputRules};
+
+/// The stack-memory budget of a payment's scripts, in bytes per input, on
+/// the interpreter's own count: one budget over the main and the alt stack,
+/// each element's bytes plus a fixed per-element overhead, every growth
+/// charged before it happens. The owner's figure for both payment doors
+/// (2026-12-09): a sixteenth of a 128 MB isolate's ceiling. A run that would
+/// pass it is not judged, and the payment is refused as not judged.
+pub const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
+
+/// The work budget of a payment's scripts, per input, in the library's units
+/// (`Spend::work_spent`: one per reached opcode, plus each byte hashed). A
+/// run that would pass it is not judged, and the payment is refused as not
+/// judged.
+pub const SCRIPT_WORK_BUDGET: u64 = 64_000_000;
 
 /// The chain's parameters and the mining tip a payment is judged at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +79,39 @@ impl NodeWord {
         self.tip
     }
 
+    /// The library's stream verifier under this word and both budgets: the
+    /// chain's parameters (the library resolves the standard word of the
+    /// spend's era and each coin's from them, and from the tracker's tip), the
+    /// memory budget and the work budget, each named here.
+    #[must_use]
+    pub fn verifier(&self) -> AsyncStreamVerifier {
+        let mut verifier = AsyncStreamVerifier::new(None)
+            .with_chain_params(self.chain.clone())
+            .with_work_budget(Some(SCRIPT_WORK_BUDGET));
+        verifier.set_memory_limit(Some(SCRIPT_MEMORY_BUDGET));
+        verifier
+    }
+
+    /// The library's one-input door's rules for an input whose coin was
+    /// proven at `source_height` (`None`: unproven, or not known): the word
+    /// [`Self::for_input`] resolves, and both budgets.
+    ///
+    /// # Errors
+    /// [`NotJudged`]: the library's [`NotJudgedCause`], as
+    /// [`Self::for_input`]'s, or a word its door does not take.
+    pub fn input_rules(&self, source_height: Option<u32>) -> Result<InputRules, NotJudged> {
+        let word = self
+            .for_input(source_height)
+            .map_err(|c| NotJudged::of(&c))?;
+        let rules = InputRules::under(word).map_err(|e| NotJudged {
+            cause: OTHER,
+            detail: e.to_string(),
+        })?;
+        Ok(rules
+            .with_memory_limit(SCRIPT_MEMORY_BUDGET)
+            .with_work_limit(SCRIPT_WORK_BUDGET))
+    }
+
     /// The word for one input of an unmined spend whose coin was proven at
     /// `source_height` (`None`: an unproven coin).
     ///
@@ -78,6 +129,60 @@ impl NodeWord {
         };
         self.chain
             .word_for_input(Word::Standard, spend_height, source_height)
+    }
+}
+
+/// A spend this server did not judge: never "the script failed", never an
+/// acceptance. `cause` is the word a caller reads in the refusal's
+/// `data.cause`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotJudged {
+    pub cause: &'static str,
+    pub detail: String,
+}
+
+/// `data.cause` of a coin or a spend from before Genesis.
+pub const BEFORE_GENESIS: &str = "beforeGenesis";
+/// `data.cause` of a run that would pass [`SCRIPT_WORK_BUDGET`].
+pub const WORK_BUDGET: &str = "workBudget";
+/// `data.cause` of a run that would pass [`SCRIPT_MEMORY_BUDGET`].
+pub const MEMORY_BUDGET: &str = "memoryBudget";
+/// `data.cause` of a lock time or a coinbase's maturity, which only a mining
+/// tip judges, and this server names none.
+pub const NEEDS_TIP: &str = "needsTip";
+/// `data.cause` of any other reason the library gives.
+pub const OTHER: &str = "other";
+
+impl NotJudged {
+    /// The library's cause, with its word.
+    #[must_use]
+    pub fn of(cause: &NotJudgedCause) -> Self {
+        let word = match cause {
+            NotJudgedCause::PreGenesisCoin { .. } | NotJudgedCause::PreGenesisSpend { .. } => {
+                BEFORE_GENESIS
+            }
+            NotJudgedCause::WorkBudgetExceeded { .. }
+            | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => WORK_BUDGET,
+            _ => OTHER,
+        };
+        Self {
+            cause: word,
+            detail: cause.to_string(),
+        }
+    }
+
+    /// A local budget the interpreter stopped at, with its word.
+    #[must_use]
+    pub fn of_budget(limit: Option<ScriptResourceLimit>, detail: String) -> Self {
+        let word = match limit.map(|l| l.resource) {
+            Some(ScriptResource::Work) => WORK_BUDGET,
+            Some(_) => MEMORY_BUDGET,
+            None => OTHER,
+        };
+        Self {
+            cause: word,
+            detail,
+        }
     }
 }
 

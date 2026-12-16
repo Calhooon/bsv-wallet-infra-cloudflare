@@ -624,6 +624,32 @@ pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
         .map_err(|e| Error::ValidationError(format!("Failed to parse AtomicBEEF: {}", e)))
 }
 
+/// The inline door's script check of the AtomicBEEF `tx` whose subject is
+/// `txid`: the BEEF judged as the at-rest door judges it
+/// (`crate::beef_at_rest::judge`), under the node's `word` of the spend's era
+/// and each coin's, and this server's two budgets. Every transaction the BEEF
+/// does not prove is run, each input once; one it proves is not (its proof is
+/// checked against the headers by `verify_beef`). A spend the word refuses is
+/// refused with `data.code` `ERR_SPEND_REFUSED`; one not judged (a coin or a
+/// spend before Genesis, a budget passed, a check only a mining tip answers)
+/// with `ERR_NOT_JUDGED` and its `data.cause`.
+pub async fn inline_script_check(
+    tx: &[u8],
+    txid: &str,
+    word: &crate::node_word::NodeWord,
+) -> Result<()> {
+    match crate::beef_at_rest::judge(&mut crate::beef_at_rest::SliceSource(tx), word).await {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let message = format!(
+                "internalize: the local script check refuses {txid}: {}",
+                e.verdict_words()
+            );
+            Err(e.into_error(message))
+        }
+    }
+}
+
 // =============================================================================
 // Main Implementation
 // =============================================================================
@@ -685,42 +711,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 return Err(Error::ValidationError(VALID_ATOMIC_BEEF_TEXT.to_string()));
             }
 
-            // The local script check (#72, #50): each input against its parent
-            // in this BEEF, with the height its BUMP proves it at. A script that
-            // fails under every era is refused here, before any write and any
-            // broadcast; a missing parent is no verdict. The at-rest form checks
-            // the scripts as it streams, under the node's word
-            // (`Rules::Node`, `crate::node_word`).
-            let coins: Vec<_> = tx
-                .inputs()
-                .iter()
-                .map_while(|i| {
-                    let parent_id = i.get_source_txid().ok()?;
-                    let parent = beef.find_txid(parent_id)?.tx()?;
-                    let output = parent
-                        .outputs()
-                        .get(i.source_output_index as usize)
-                        .cloned()?;
-                    let proven_height = beef
-                        .find_bump(parent_id)
-                        .filter(|_| {
-                            crate::beef_at_rest::bump_proves_subject(&parent.to_binary(), true)
-                        })
-                        .map(|bump| bump.block_height);
-                    Some(super::tracker_rule::Coin {
-                        output,
-                        proven_height,
-                    })
-                })
-                .collect();
-            if let Some(reason) =
-                super::tracker_rule::refusal(&super::tracker_rule::Rules::EveryEra, tx, &coins)
-            {
-                return Err(Error::ValidationError(format!(
-                    "internalize: the local script check refuses {txid}: {reason}"
-                )));
-            }
-
             let raw_tx = tx.to_binary();
             Subject {
                 outputs: tx
@@ -739,6 +729,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         };
         drop(beef);
+
+        // The local script check (#72, #50), before any write and any
+        // broadcast.
+        inline_script_check(
+            &args.tx,
+            &subject.txid,
+            &crate::node_word::NodeWord::of_this_server(),
+        )
+        .await?;
 
         self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(&args.tx), false)
             .await

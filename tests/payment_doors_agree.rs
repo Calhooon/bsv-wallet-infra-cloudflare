@@ -2,25 +2,26 @@
 //! node's word for it (the stack's rule 22: every live door judges a
 //! payment's scripts under the node's word of the spend's era).
 //!
-//! - the inline door: `internalizeAction` reads the AtomicBEEF whole and asks
-//!   the local script check (`storage::tracker_rule::script_refusal`) of each
-//!   of the subject's inputs against its parent's output in the same BEEF, as
-//!   `src/storage/internalize_action.rs` gathers them;
+//! - the inline door: `internalizeAction`'s local script check
+//!   (`storage::internalize_action::inline_script_check`) over the AtomicBEEF
+//!   in hand;
 //! - the at-rest door: `beef_at_rest::read_at_rest` streams the same bytes
 //!   through the library's verifier;
 //! - the node's word: the library's own resolver,
 //!   `ChainParams::word_for_input(Word::Standard, tip + 1, source height)`
 //!   (the latest era the parameters know with no tip), each input of every
 //!   unproven transaction judged under it by the library's one-input door,
-//!   a coin from before Genesis a refusal, and an output of the
-//!   pay-to-script-hash shape a refusal after Genesis (the node's
-//!   transaction check).
+//!   at this server's two budgets (8,000,000 bytes of stack, 64,000,000 units
+//!   of work per input), a spend or a coin from before Genesis and a run past
+//!   a budget not judged, an output of the pay-to-script-hash shape refused
+//!   after Genesis (the node's transaction check), and a transaction the BEEF
+//!   proves not run.
 //!
-//! `the_rows_through_both_doors` writes the three verdicts of each row; the
-//! property `the_at_rest_door_says_the_nodes_word` runs every rule at heights
-//! on both sides of each era boundary the library names, and counts the
-//! cases where the inline door says otherwise (that door's verdicts are not
-//! changed here).
+//! Each door's verdict is one of three: taken, refused (`ERR_SPEND_REFUSED`)
+//! or not judged (`ERR_NOT_JUDGED`). `the_rows_through_both_doors` asserts the
+//! three verdicts of each row equal; the property
+//! `both_payment_doors_say_the_nodes_word` runs every rule at heights on both
+//! sides of each era boundary the library names and asserts the same.
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::primitives::bsv::sighash::{
@@ -30,11 +31,12 @@ use bsv_sdk::primitives::ec::PrivateKey;
 use bsv_sdk::primitives::hash::hash160;
 use bsv_sdk::script::Word;
 use bsv_sdk::transaction::beef_stream::ChainTip;
-use bsv_sdk::transaction::{verify_input, Beef, InputRefusal, InputRules, TransactionOutput};
-use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError};
+use bsv_sdk::transaction::{verify_input, InputRefusal, InputRules};
+use rust_wallet_infra::beef_at_rest::{read_at_rest, NOT_JUDGED_CODE, SPEND_REFUSED_CODE};
+use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
-use rust_wallet_infra::storage::tracker_rule::script_refusal;
+use rust_wallet_infra::storage::internalize_action::inline_script_check;
 
 #[path = "support/beef_shapes.rs"]
 mod beef_shapes;
@@ -48,6 +50,10 @@ const CHRONICLE: u32 = 943_816;
 const NOW: u32 = 950_000;
 const SATS: u64 = 10_000;
 const MTP: u32 = 1_700_000_000;
+/// The owner's stack-memory figure for both payment doors (2026-12-09).
+const MEMORY_BUDGET: usize = 8_000_000;
+/// The work figure both payment doors name, per input.
+const WORK_BUDGET: u64 = 64_000_000;
 
 // =============================================================================
 // Verdicts
@@ -55,18 +61,31 @@ const MTP: u32 = 1_700_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum V {
-    Accept,
-    Refuse,
-    /// A local budget stopped the check: no verdict on the scripts.
-    Decline,
+    Taken,
+    /// The node's word refuses a spend.
+    Refused,
+    /// Not judged (a spend or a coin before Genesis, a budget passed):
+    /// refused as such, never taken.
+    NotJudged,
 }
 
 impl V {
     fn word(self) -> &'static str {
         match self {
-            V::Accept => "accepts",
-            V::Refuse => "refuses",
-            V::Decline => "declines",
+            V::Taken => "taken",
+            V::Refused => "refused",
+            V::NotJudged => "not judged",
+        }
+    }
+
+    /// A door's refusal by its `data.code`.
+    fn of_data(data: Option<&serde_json::Value>) -> Self {
+        match data.and_then(|d| d["code"].as_str()) {
+            Some(c) if c == NOT_JUDGED_CODE => V::NotJudged,
+            Some(c) if c == SPEND_REFUSED_CODE => V::Refused,
+            // Every case here is well formed: a refusal of the bytes would be
+            // the test's own fault, and says so.
+            other => panic!("a refusal with no spend verdict: {other:?}"),
         }
     }
 }
@@ -115,6 +134,8 @@ struct Case {
     unlock: Unlock,
     /// The subject's own outputs' locking scripts.
     pays: Vec<Vec<u8>>,
+    /// The subject carries a proof of its own.
+    subject_proven: bool,
 }
 
 fn key() -> PrivateKey {
@@ -312,8 +333,13 @@ fn build(c: &Case) -> Built {
     };
     let unlock = unlock_bytes(c, &c.unlock, parent_id);
     let subject = raw_tx(c.version, &[(parent_id, 0, unlock)], &c.pays);
-    unproven.push((subject.clone(), vec![(c.lock.clone(), parent_height)]));
-    entries.push(Entry::Raw(subject.clone()));
+    if c.subject_proven {
+        bumps.push(bump_of(u64::from(NOW), id(&subject)));
+        entries.push(Entry::Proven(bumps.len() as u64 - 1, subject.clone()));
+    } else {
+        unproven.push((subject.clone(), vec![(c.lock.clone(), parent_height)]));
+        entries.push(Entry::Raw(subject.clone()));
+    }
     let bundle = beef(V2, &bumps, &entries);
     Built {
         bytes: atomic(id(&subject), &bundle),
@@ -359,28 +385,24 @@ fn unlock_bytes(c: &Case, u: &Unlock, parent_id: [u8; 32]) -> Vec<u8> {
 // The doors and the node
 // =============================================================================
 
-/// The inline door's check, as `internalize_action.rs` gathers it.
-fn inline(b: &Built) -> V {
-    let beef = Beef::from_binary(&b.bytes).expect("the BEEF parses");
-    let subject = beef.atomic_txid.expect("atomic");
-    let tx = beef
-        .find_txid(subject)
-        .and_then(|e| e.tx())
-        .expect("the subject");
-    let sources: Vec<TransactionOutput> = tx
-        .inputs()
-        .iter()
-        .map_while(|i| {
-            let parent = beef.find_txid(i.get_source_txid().ok()?)?.tx()?;
-            parent
-                .outputs()
-                .get(i.source_output_index as usize)
-                .cloned()
-        })
-        .collect();
-    match script_refusal(tx, &sources) {
-        None => V::Accept,
-        Some(_) => V::Refuse,
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+/// The inline door's check, `internalizeAction`'s own, at the chain's tip
+/// `tip` (`None`: no tip, as the server calls it).
+fn inline(b: &Built, tip: Option<u32>) -> V {
+    match block_on(inline_script_check(
+        &b.bytes,
+        "the subject",
+        &NodeWord::at(tip_at(tip)),
+    )) {
+        Ok(()) => V::Taken,
+        Err(Error::Refused { data, .. }) => V::of_data(Some(&data)),
+        Err(e) => panic!("the inline door: {e}"),
     }
 }
 
@@ -403,28 +425,23 @@ fn at_rest(b: &Built, tip: Option<u32>) -> (V, String) {
         inner: &b.bytes[..],
         size: 64 * 1024,
     };
-    let got = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(read_at_rest(
-            &mut source,
-            &EveryRoot,
-            b.bytes.len() as u64,
-            &NodeWord::at(tip_at(tip)),
-        ));
-    match got {
-        Ok(_) => (V::Accept, String::new()),
-        Err(AtRestError::SpendRefused { why, .. }) if why.contains("Resource") => (V::Decline, why),
-        Err(e) => (V::Refuse, format!("{e:?}")),
+    match block_on(read_at_rest(
+        &mut source,
+        &EveryRoot,
+        b.bytes.len() as u64,
+        &NodeWord::at(tip_at(tip)),
+    )) {
+        Ok(_) => (V::Taken, String::new()),
+        Err(e) => (V::of_data(e.wire_data().as_ref()), e.to_string()),
     }
 }
 
 /// The node's word: each input of every unproven transaction under the
-/// library's resolver of the spend's era and the coin's, at `tip`.
+/// library's resolver of the spend's era and the coin's, at `tip`, by the
+/// library's one-input door at this server's two budgets.
 fn node(b: &Built, tip: Option<u32>) -> V {
     let chain = ChainParams::mainnet();
     let spend_height = tip.map(|t| t + 1);
-    let mut declined = false;
     for (tx, coins) in &b.unproven {
         let parsed = bsv_sdk::transaction::Transaction::from_binary(tx).unwrap();
         // The node refuses creating an output of the P2SH shape after
@@ -436,24 +453,24 @@ fn node(b: &Built, tip: Option<u32>) -> V {
                 s.len() == 23 && s[0] == 0xa9 && s[1] == 0x14 && s[22] == 0x87
             })
         {
-            return V::Refuse;
+            return V::Refused;
         }
         for (i, (lock, height)) in coins.iter().enumerate() {
             let Ok(word) = chain.word_for_input(Word::Standard, spend_height, *height) else {
-                return V::Refuse;
+                return V::NotJudged;
             };
-            match verify_input(lock, SATS, tx, i, &InputRules::under(word).unwrap()) {
+            let rules = InputRules::under(word)
+                .unwrap()
+                .with_memory_limit(MEMORY_BUDGET)
+                .with_work_limit(WORK_BUDGET);
+            match verify_input(lock, SATS, tx, i, &rules) {
                 Ok(_) => {}
-                Err(InputRefusal::Declined(_)) => declined = true,
-                Err(_) => return V::Refuse,
+                Err(InputRefusal::Declined(_)) => return V::NotJudged,
+                Err(_) => return V::Refused,
             }
         }
     }
-    if declined {
-        V::Decline
-    } else {
-        V::Accept
-    }
+    V::Taken
 }
 
 // =============================================================================
@@ -484,6 +501,7 @@ fn case(
         lock,
         unlock,
         pays: vec![vec![0x51]],
+        subject_proven: false,
     }
 }
 
@@ -503,10 +521,11 @@ fn rows() -> Vec<Case> {
     let p = Coin::Proven(NOW);
     let mut big_number = push(&[0x01; 10_001]);
     big_number.extend_from_slice(&[0x8b, 0x75, 0x51]); // OP_1ADD OP_DROP OP_1
-    let mut nine_mb = push(&vec![0x42; 1_000_000]);
-    nine_mb.extend_from_slice(&[0x76; 8]); // OP_DUP x 8
-    nine_mb.extend_from_slice(&[0x75; 9]); // OP_DROP x 9
-    nine_mb.push(0x51);
+    // `OP_1 <9,000,000> OP_NUM2BIN OP_DROP OP_1`: one element of 9 MB, then
+    // true; a few hundred bytes, so the inline door's payment figure takes it.
+    let mut nine_mb = vec![0x51];
+    push_num(&mut nine_mb, 9_000_000);
+    nine_mb.extend_from_slice(&[0x80, 0x75, 0x51]);
     vec![
         case(
             "control",
@@ -744,7 +763,89 @@ fn rows() -> Vec<Case> {
             big_number,
             Unlock::Bytes(Vec::new()),
         ),
+        // The rule's own clauses: a subject with its own proof is not run;
+        // each budget is named in both doors' calls (a run at the budget is
+        // judged, one past it is not judged).
+        Case {
+            subject_proven: true,
+            ..case(
+                "b",
+                "a subject with its own proof, a false script",
+                2,
+                p.clone(),
+                vec![0x00],
+                Unlock::Bytes(Vec::new()),
+            )
+        },
+        case(
+            "b",
+            "a stack at the memory budget, then false",
+            2,
+            p.clone(),
+            element_then_false(MEMORY_BUDGET - STACK_ELEMENT_OVERHEAD),
+            Unlock::Bytes(Vec::new()),
+        ),
+        case(
+            "b",
+            "a stack one byte past the memory budget",
+            2,
+            p.clone(),
+            element_then_false(MEMORY_BUDGET - STACK_ELEMENT_OVERHEAD + 1),
+            Unlock::Bytes(Vec::new()),
+        ),
+        case(
+            "b",
+            "63 MB hashed, within the work budget",
+            2,
+            p.clone(),
+            hashing(63),
+            Unlock::Bytes(Vec::new()),
+        ),
+        case(
+            "b",
+            "64 MB hashed, past the work budget",
+            2,
+            p.clone(),
+            hashing(64),
+            Unlock::Bytes(Vec::new()),
+        ),
     ]
+}
+
+/// What one stack element costs beyond its bytes (the node's count).
+const STACK_ELEMENT_OVERHEAD: usize = 32;
+
+/// A minimal push of a positive script number.
+fn push_num(script: &mut Vec<u8>, n: usize) {
+    let mut bytes = n.to_le_bytes().to_vec();
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    if bytes.last().is_some_and(|b| b & 0x80 != 0) {
+        bytes.push(0);
+    }
+    script.push(bytes.len() as u8);
+    script.extend_from_slice(&bytes);
+}
+
+/// `OP_1 <size> OP_NUM2BIN OP_DROP OP_0`: one element of `size` bytes, then
+/// false.
+fn element_then_false(size: usize) -> Vec<u8> {
+    let mut lock = vec![0x51];
+    push_num(&mut lock, size);
+    lock.extend_from_slice(&[0x80, 0x75, 0x00]);
+    lock
+}
+
+/// `<1,000,000 bytes> (OP_DUP OP_SHA256 OP_DROP) x megabytes OP_DROP OP_1`:
+/// `megabytes` million bytes hashed, then true.
+fn hashing(megabytes: usize) -> Vec<u8> {
+    let mut lock = push(&vec![0x42; 1_000_000]);
+    for _ in 0..megabytes {
+        lock.extend_from_slice(&[0x76, 0xa8, 0x75]);
+    }
+    lock.extend_from_slice(&[0x75, 0x51]);
+    lock
 }
 
 #[test]
@@ -752,11 +853,11 @@ fn the_rows_through_both_doors() {
     let mut differ = Vec::new();
     for c in rows() {
         let b = build(&c);
-        let i = inline(&b);
+        let i = inline(&b, None);
         let (r, why) = at_rest(&b, None);
         let n = node(&b, None);
         println!(
-            "ROW {:<7} | {:<48} | inline {:<8} | at rest {:<8} | node {:<8} | {}",
+            "ROW {:<7} | {:<48} | inline {:<10} | at rest {:<10} | node {:<10} | {}",
             c.row,
             c.rule,
             i.word(),
@@ -764,20 +865,18 @@ fn the_rows_through_both_doors() {
             n.word(),
             why.chars().take(120).collect::<String>()
         );
-        // A local budget's decline is no verdict on the scripts: such a
-        // row is written above and judged by no rule here.
-        if r != n && r != V::Decline {
+        if i != n || r != n {
             differ.push(format!("{} {}", c.row, c.rule));
         }
     }
     assert!(
         differ.is_empty(),
-        "the at-rest door does not say the node's word: {differ:?}"
+        "a payment door does not say the node's word: {differ:?}"
     );
 }
 
 // =============================================================================
-// The property: the at-rest door says the node's word
+// The property: both payment doors say the node's word
 // =============================================================================
 
 /// `<count> OP_CHECKMULTISIG` with `nSigs` and the dummy from the unlock:
@@ -1013,12 +1112,16 @@ fn tips() -> Vec<Option<u32>> {
     ]
 }
 
+/// The cases where a payment door's verdict is not the node's word. Empty:
+/// a case added here fails the property.
+const DOORS_DIFFER: &[&str] = &[];
+
 #[test]
-fn the_at_rest_door_says_the_nodes_word() {
+fn both_payment_doors_say_the_nodes_word() {
     use std::collections::BTreeMap;
     let mut per_rule: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
-    let (mut cases, mut at_rest_differs, mut inline_differs, mut declined) = (0, 0, 0, 0);
-    let mut first = Vec::new();
+    let (mut cases, mut not_judged) = (0, 0);
+    let mut differ: Vec<String> = Vec::new();
     for (rule, lock, unlock, pays) in templates() {
         for version in VERSIONS {
             for coin in coins() {
@@ -1043,49 +1146,61 @@ fn the_at_rest_door_says_the_nodes_word() {
                         lock: lock.clone(),
                         unlock: unlock.clone(),
                         pays: pays.clone(),
+                        subject_proven: false,
                     };
                     let b = build(&c);
                     let n = node(&b, tip);
                     let (r, _) = at_rest(&b, tip);
-                    let i = inline(&b);
+                    let i = inline(&b, tip);
                     let e = per_rule.entry(rule).or_default();
                     cases += 1;
                     e[0] += 1;
-                    if r == V::Decline {
-                        declined += 1;
+                    if n == V::NotJudged {
+                        not_judged += 1;
                         e[3] += 1;
-                    } else if r != n {
-                        at_rest_differs += 1;
+                    }
+                    if r != n {
                         e[1] += 1;
-                        if first.len() < 12 {
-                            first.push(format!(
-                                "{rule} v{version:#x} coin {coin:?} tip {tip:?}: at rest {} node {}",
-                                r.word(),
-                                n.word()
-                            ));
-                        }
                     }
                     if i != n {
-                        inline_differs += 1;
                         e[2] += 1;
+                    }
+                    if r != n || i != n {
+                        differ.push(format!(
+                            "{rule} v{version:#x} coin {coin:?} tip {tip:?}: inline {} at rest {} node {}",
+                            i.word(),
+                            r.word(),
+                            n.word()
+                        ));
                     }
                 }
             }
         }
     }
-    println!("PROPERTY rule | cases | at rest differs | inline differs | at rest declines");
+    let heights: std::collections::BTreeSet<_> = coins()
+        .into_iter()
+        .flatten()
+        .chain(tips().into_iter().flatten().map(|t| t + 1))
+        .collect();
+    println!("PROPERTY rule | cases | at rest differs | inline differs | the node: not judged");
     for (rule, [c, r, i, d]) in &per_rule {
         println!("PROPERTY {rule} | {c} | {r} | {i} | {d}");
     }
     println!(
-        "PROPERTY TOTAL cases {cases} rules {} versions {} coins {} tips {} | at rest differs {at_rest_differs} | inline differs {inline_differs} | at rest declines {declined}",
+        "PROPERTY TOTAL cases {cases} rules {} versions {} coins {} tips {} heights {} | differ {} | not judged {not_judged}",
         per_rule.len(),
         VERSIONS.len(),
         coins().len(),
-        tips().len()
+        tips().len(),
+        heights.len(),
+        differ.len(),
     );
-    assert_eq!(declined, 0, "a rule's case is not declined");
-    assert_eq!(at_rest_differs, 0, "first cases: {first:#?}");
+    let first: Vec<_> = differ.iter().take(12).collect();
+    assert_eq!(differ.len(), DOORS_DIFFER.len(), "first cases: {first:#?}");
+    assert!(
+        DOORS_DIFFER.is_empty(),
+        "the table of differences is not empty"
+    );
 }
 
 // =============================================================================
@@ -1094,33 +1209,42 @@ fn the_at_rest_door_says_the_nodes_word() {
 
 const FIXTURES: &str = "tests/fixtures/payment_doors.json";
 
-/// Rows 1, 3 and 7 as `tests/worker_beef_at_rest.mjs` sends them: the
-/// AtomicBEEF, its proven parent's height and root (display hex), and the
-/// three verdicts the native run gives them at the head that holds this file.
+/// Rows 1, 3, 4, 6, 7 and 10 as `tests/worker_beef_at_rest.mjs` sends them:
+/// the AtomicBEEF, the height and root (display hex) of its one BUMP, and
+/// the node's word for it.
 fn worker_fixtures() -> String {
     let mut lines = Vec::new();
     for c in rows() {
         let wanted = matches!(
             (c.row, c.rule),
-            ("1", "no fork-id bit, v1") | ("3", "high S, v0x80000000") | ("7", _)
+            ("1", "no fork-id bit, v1")
+                | ("3", "high S, v0x80000000")
+                | ("4" | "6" | "7" | "10", _)
         );
         if !wanted {
             continue;
         }
         let b = build(&c);
-        let Coin::Proven(height) = c.coin else {
-            unreachable!()
+        // The one BUMP has one leaf: its root is the txid it proves, the
+        // parent's, or the grandparent's when the parent is unproven.
+        let (height, mut root) = match &c.coin {
+            Coin::Proven(h) => (*h, b.parent),
+            Coin::Unproven { grand_lock, .. } => {
+                let grand = raw_tx(
+                    1,
+                    &[([0xAB; 32], 0, Vec::new())],
+                    std::slice::from_ref(grand_lock),
+                );
+                (NOW, id(&grand))
+            }
         };
-        // The parent's BUMP has one leaf: its root is the parent's txid.
-        let mut parent = b.parent;
-        parent.reverse();
-        let parent = hex::encode(parent);
+        root.reverse();
         lines.push(format!(
             "  {{\"row\": \"{}\", \"rule\": \"{}\", \"height\": {}, \"root\": \"{}\", \"node\": \"{}\", \"beef\": \"{}\"}}",
             c.row,
             c.rule,
             height,
-            parent,
+            hex::encode(root),
             node(&b, None).word(),
             hex::encode(&b.bytes)
         ));

@@ -672,11 +672,14 @@ print(json.dumps(statements))
 
   // 6b. One payment through both doors (the stack's rule 22: every live door
   // judges a payment's scripts under the node's word of the spend's era):
-  // rows 1, 3 and 7 of tests/payment_doors_agree.rs, the same bytes inline and
-  // at rest; each door's verdict is the node's word the fixture carries.
+  // rows 1, 3, 4, 6, 7 and 10 of tests/payment_doors_agree.rs, the same bytes
+  // inline and at rest; each door's verdict is the node's word the fixture
+  // carries: taken, refused (data.code ERR_SPEND_REFUSED) or not judged
+  // (data.code ERR_NOT_JUDGED), told apart by the member alone.
   {
     const fixtures = JSON.parse(readFileSync('tests/fixtures/payment_doors.json', 'utf8'))
     const differ = []
+    const wire = []
     for (const [k, f] of fixtures.entries()) {
       rootAt.set(f.height, Buffer.from(f.root, 'hex').reverse())
       const beef = Buffer.from(f.beef, 'hex')
@@ -686,14 +689,20 @@ print(json.dumps(statements))
         ['at rest', async () => ({ beefAtRest: await upload(`02aa/w13-row-${k}.beef`, beef) })],
       ]) {
         const r = await internalize(await beefArg(), `row ${f.row}, ${form}`)
-        verdicts[form] = r.error ? 'refuses' : 'accepts'
-        if (r.error) assert.equal(r.error.code, -32602, `${form}: ${JSON.stringify(r.error).slice(0, 400)}`)
+        const code = r.error && r.error.data && r.error.data.code
+        verdicts[form] = !r.error ? 'taken' : code === 'ERR_NOT_JUDGED' ? 'not judged' : 'refused'
+        if (r.error) {
+          assert.equal(r.error.code, -32602, `${form}: ${JSON.stringify(r.error).slice(0, 400)}`)
+          wire.push([form, code || 'no member', r.error.data && r.error.data.cause, r.error.parameter].filter(Boolean).join(' '))
+        }
       }
       rootAt.delete(f.height)
       say(`row ${f.row} (${f.rule}): inline ${verdicts.inline}, at rest ${verdicts['at rest']}, the node ${f.node}`)
       if (verdicts.inline !== f.node || verdicts['at rest'] !== f.node) differ.push(`row ${f.row}: ${JSON.stringify(verdicts)}`)
     }
+    say(`the refusals' members: ${[...new Set(wire)].join('; ')}`)
     assert.deepEqual(differ, [], 'a door does not say the node\'s word')
+    for (const w of wire) assert.match(w, /^(inline|at rest) (ERR_SPEND_REFUSED|ERR_NOT_JUDGED( \w+)?) tx$/, w)
   }
 
   // 7. NL-7c: the monitor posts the subject at rest, which has no proof and
