@@ -4,6 +4,40 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.4, unreleased: both payment doors judge scripts under the node's word
+
+### Changed
+
+- **`internalizeAction` with a BEEF at rest (`beefAtRest`) judges each
+  spend's scripts under the node's word of the spend's era**: bsv-rs's
+  standard word from the chain's parameters (`ChainParams::word_for_input`),
+  the transaction's flags of the spend's era (with no mining tip, the latest
+  era the parameters know) and each coin's bits of the height its BUMP
+  proves it at. One place builds the parameters (`src/node_word.rs`). A
+  payment the node would refuse is refused at this door with
+  `-32602`, as the inline door refuses one; one the node takes is taken.
+- **A coin or a spend from before Genesis is refused** at the at-rest door,
+  `-32602`, naming the library's cause.
+- **The inline door's verdicts are unchanged.** Its local script check takes
+  its rules as one argument (`tracker_rule::Rules`) and reads each coin's
+  proven height beside its output.
+- **A payment stored at rest that the broadcaster refuses as an invalid
+  transaction is failed in the monitor's pass that got the refusal**, when
+  the second source says the network does not know it: the request
+  `invalid` with the refusal recorded, the action `failed`, none of its
+  outputs spendable, the inputs it held released. A refusal of policy (a
+  fee too low), a service fault, or a second source that knows the
+  transaction or does not answer keeps the retry.
+
+### Added
+
+- `tests/payment_doors_agree.rs`: one payment through both doors beside the
+  node's word, for each rule; and a property over every rule at six
+  transaction versions, coins and tips on both sides of each era boundary:
+  the at-rest door's verdict is the node's word in every case.
+- `tests/worker_beef_at_rest.mjs`: the same bytes inline and at rest in the
+  Worker runtime; the monitor's end of a refused payment at rest.
+
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 
 0.8.2 was never tagged; its changes are released here.
@@ -70,6 +104,15 @@ are named by their program and their date, and the manifest then read 0.1.0.
 ## 0.8.0, 2026-12-12: bsv-rs 0.9.8 and bsv-middleware-cloudflare 0.8.1
 
 ### Changed
+
+- **bsv-rs 0.8.16 and 0.8.17, crossed on the way to 0.9 with no line
+  until 0.8.4.** 0.8.16: a 64-byte transaction is never taken as proven by
+  a merkle path, and a 64-byte entry whose named BUMP does not carry it is
+  refused; a caller of `internalizeAction` meets a 64-byte subject recorded
+  unproven and broadcast, and the false claim refused `-32602`
+  (`TxidNotInBump`), inline and at rest. 0.8.17: a count, index or length
+  read from outside is judged at full width before it is narrowed; on the
+  Worker (wasm32) a caller meets the same verdicts as on a 64-bit host.
 
 - **bsv-rs `0.9.8`** (the caret, from `0.8.15`) and
   **bsv-middleware-cloudflare `=0.8.1`** (core `0.5.0`, from `=0.7.2` and
