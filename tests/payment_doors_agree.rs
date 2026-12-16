@@ -32,7 +32,9 @@ use bsv_sdk::primitives::hash::hash160;
 use bsv_sdk::script::Word;
 use bsv_sdk::transaction::beef_stream::ChainTip;
 use bsv_sdk::transaction::{verify_input, InputRefusal, InputRules};
-use rust_wallet_infra::beef_at_rest::{read_at_rest, NOT_JUDGED_CODE, SPEND_REFUSED_CODE};
+use rust_wallet_infra::beef_at_rest::{
+    read_at_rest, IMMATURE_COINBASE_CODE, NOT_FINAL_CODE, NOT_JUDGED_CODE, SPEND_REFUSED_CODE,
+};
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
@@ -64,9 +66,13 @@ enum V {
     Taken,
     /// The node's word refuses a spend.
     Refused,
-    /// Not judged (a spend or a coin before Genesis, a budget passed):
-    /// refused as such, never taken.
+    /// Not judged (a spend or a coin before Genesis, a budget passed, a
+    /// lock time or a coinbase with no tip): refused as such, never taken.
     NotJudged,
+    /// Not final for the next block under the tip.
+    NotFinal,
+    /// A coinbase output not matured for the next block.
+    Immature,
 }
 
 impl V {
@@ -75,6 +81,8 @@ impl V {
             V::Taken => "taken",
             V::Refused => "refused",
             V::NotJudged => "not judged",
+            V::NotFinal => "not final",
+            V::Immature => "immature coinbase",
         }
     }
 
@@ -83,6 +91,8 @@ impl V {
         match data.and_then(|d| d["code"].as_str()) {
             Some(c) if c == NOT_JUDGED_CODE => V::NotJudged,
             Some(c) if c == SPEND_REFUSED_CODE => V::Refused,
+            Some(c) if c == NOT_FINAL_CODE => V::NotFinal,
+            Some(c) if c == IMMATURE_COINBASE_CODE => V::Immature,
             // Every case here is well formed: a refusal of the bytes would be
             // the test's own fault, and says so.
             other => panic!("a refusal with no spend verdict: {other:?}"),
@@ -99,6 +109,8 @@ impl V {
 enum Coin {
     /// An output of a parent proven at a height (a BUMP in the bundle).
     Proven(u32),
+    /// An output of a coinbase proven at a height.
+    Coinbase(u32),
     /// An output of an unproven parent whose own input spends a proven
     /// grandparent's output locked by `grand_lock`, unlocked by `unlock`.
     Unproven {
@@ -136,6 +148,9 @@ struct Case {
     pays: Vec<Vec<u8>>,
     /// The subject carries a proof of its own.
     subject_proven: bool,
+    /// The subject's lock time and its one input's sequence.
+    lock_time: u32,
+    sequence: u32,
 }
 
 fn key() -> PrivateKey {
@@ -180,6 +195,17 @@ fn push(data: &[u8]) -> Vec<u8> {
 }
 
 fn raw_tx(version: u32, inputs: &[([u8; 32], u32, Vec<u8>)], outputs: &[Vec<u8>]) -> Vec<u8> {
+    raw_tx_at(version, inputs, outputs, u32::MAX, 0)
+}
+
+/// A transaction whose every input has `sequence`, with `lock_time`.
+fn raw_tx_at(
+    version: u32,
+    inputs: &[([u8; 32], u32, Vec<u8>)],
+    outputs: &[Vec<u8>],
+    sequence: u32,
+    lock_time: u32,
+) -> Vec<u8> {
     let mut o = version.to_le_bytes().to_vec();
     varint(inputs.len() as u64, &mut o);
     for (txid, vout, unlock) in inputs {
@@ -187,7 +213,7 @@ fn raw_tx(version: u32, inputs: &[([u8; 32], u32, Vec<u8>)], outputs: &[Vec<u8>]
         o.extend_from_slice(&vout.to_le_bytes());
         varint(unlock.len() as u64, &mut o);
         o.extend_from_slice(unlock);
-        o.extend_from_slice(&u32::MAX.to_le_bytes());
+        o.extend_from_slice(&sequence.to_le_bytes());
     }
     varint(outputs.len() as u64, &mut o);
     for lock in outputs {
@@ -195,7 +221,7 @@ fn raw_tx(version: u32, inputs: &[([u8; 32], u32, Vec<u8>)], outputs: &[Vec<u8>]
         varint(lock.len() as u64, &mut o);
         o.extend_from_slice(lock);
     }
-    o.extend_from_slice(&0u32.to_le_bytes());
+    o.extend_from_slice(&lock_time.to_le_bytes());
     o
 }
 
@@ -223,6 +249,7 @@ fn n_minus(s: &[u8; 32]) -> [u8; 32] {
 /// The signature's push for the subject's input 0, as `Unlock::Sig` says.
 fn signature(
     version: u32,
+    at: (u32, u32),
     prev: ([u8; 32], u32),
     lock: &[u8],
     pays: &[Vec<u8>],
@@ -233,7 +260,7 @@ fn signature(
         txid: prev.0,
         output_index: prev.1,
         script: Vec::new(),
-        sequence: u32::MAX,
+        sequence: at.0,
     }];
     let outputs: Vec<TxOutput> = pays
         .iter()
@@ -246,7 +273,7 @@ fn signature(
         version: version as i32,
         inputs: &inputs,
         outputs: &outputs,
-        locktime: 0,
+        locktime: at.1,
         input_index: 0,
         subscript: lock,
         satoshis: SATS,
@@ -278,9 +305,9 @@ fn der(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
     o
 }
 
-/// A coin an input spends: its locking script and its proven height, if
-/// proven.
-type Spent = (Vec<u8>, Option<u32>);
+/// A coin an input spends: its locking script, its proven height, if
+/// proven, and whether it is a coinbase's.
+type Spent = (Vec<u8>, Option<u32>, bool);
 
 /// A rule of the property: its name, the lock, the unlock, what it pays.
 type Template = (&'static str, Vec<u8>, Unlock, Vec<Vec<u8>>);
@@ -291,13 +318,28 @@ struct Built {
     unproven: Vec<(Vec<u8>, Vec<Spent>)>,
     /// The txid of the subject's parent, in an outpoint's byte order.
     parent: [u8; 32],
+    /// The BEEF of the subject's ancestors alone (`processAction`'s stored
+    /// input BEEF), and the subject.
+    input_beef: Vec<u8>,
+    subject: Vec<u8>,
 }
 
 fn build(c: &Case) -> Built {
     let mut bumps = Vec::new();
     let mut entries = Vec::new();
     let mut unproven = Vec::new();
-    let (parent_id, parent_height) = match &c.coin {
+    let (parent_id, parent_height, coinbase) = match &c.coin {
+        Coin::Coinbase(h) => {
+            let parent = raw_tx(
+                1,
+                &[([0; 32], u32::MAX, vec![0x03, 0x01, 0x02, 0x03])],
+                &[c.lock.clone(), vec![0x51]],
+            );
+            let pid = id(&parent);
+            bumps.push(bump_of(u64::from(*h), pid));
+            entries.push(Entry::Proven(0, parent));
+            (pid, Some(*h), true)
+        }
         Coin::Proven(h) => {
             // A second output, so no proven parent is 64 bytes long (the
             // library takes no 64-byte transaction as proven).
@@ -309,7 +351,7 @@ fn build(c: &Case) -> Built {
             let pid = id(&parent);
             bumps.push(bump_of(u64::from(*h), pid));
             entries.push(Entry::Proven(0, parent));
-            (pid, Some(*h))
+            (pid, Some(*h), false)
         }
         Coin::Unproven { grand_lock, unlock } => {
             let grand = raw_tx(
@@ -325,19 +367,29 @@ fn build(c: &Case) -> Built {
                 &[(gid, 0, unlock.clone())],
                 std::slice::from_ref(&c.lock),
             );
-            unproven.push((parent.clone(), vec![(grand_lock.clone(), Some(NOW))]));
+            unproven.push((parent.clone(), vec![(grand_lock.clone(), Some(NOW), false)]));
             let pid = id(&parent);
             entries.push(Entry::Raw(parent));
-            (pid, None)
+            (pid, None, false)
         }
     };
+    let input_beef = beef(V2, &bumps, &entries);
     let unlock = unlock_bytes(c, &c.unlock, parent_id);
-    let subject = raw_tx(c.version, &[(parent_id, 0, unlock)], &c.pays);
+    let subject = raw_tx_at(
+        c.version,
+        &[(parent_id, 0, unlock)],
+        &c.pays,
+        c.sequence,
+        c.lock_time,
+    );
     if c.subject_proven {
         bumps.push(bump_of(u64::from(NOW), id(&subject)));
         entries.push(Entry::Proven(bumps.len() as u64 - 1, subject.clone()));
     } else {
-        unproven.push((subject.clone(), vec![(c.lock.clone(), parent_height)]));
+        unproven.push((
+            subject.clone(),
+            vec![(c.lock.clone(), parent_height, coinbase)],
+        ));
         entries.push(Entry::Raw(subject.clone()));
     }
     let bundle = beef(V2, &bumps, &entries);
@@ -345,6 +397,8 @@ fn build(c: &Case) -> Built {
         bytes: atomic(id(&subject), &bundle),
         unproven,
         parent: parent_id,
+        input_beef,
+        subject,
     }
 }
 
@@ -358,6 +412,7 @@ fn unlock_bytes(c: &Case, u: &Unlock, parent_id: [u8; 32]) -> Vec<u8> {
         } => {
             let mut s = push(&signature(
                 c.version,
+                (c.sequence, c.lock_time),
                 (parent_id, 0),
                 &c.lock,
                 &c.pays,
@@ -455,7 +510,33 @@ fn node(b: &Built, tip: Option<u32>) -> V {
         {
             return V::Refused;
         }
-        for (i, (lock, height)) in coins.iter().enumerate() {
+        // The node's finality (`IsFinalTx`, `validation.cpp`): final when the
+        // lock time is 0 or every sequence is final, else when the lock time
+        // is under the next block's height (a height lock) or the tip's
+        // median time past (a time lock). With no tip it cannot be judged.
+        let lock_time = parsed.lock_time();
+        if lock_time != 0 && parsed.inputs().iter().any(|i| i.sequence != u32::MAX) {
+            let Some(t) = tip else {
+                return V::NotJudged;
+            };
+            let limit = if lock_time < 500_000_000 { t + 1 } else { MTP };
+            if lock_time >= limit {
+                return V::NotFinal;
+            }
+        }
+        // A coinbase's output matures 100 blocks on (`COINBASE_MATURITY`,
+        // `consensus.h`): spent in the next block, at the tip plus one.
+        for (_, height, coinbase) in coins {
+            if *coinbase {
+                let Some(t) = tip else {
+                    return V::NotJudged;
+                };
+                if (t + 1).saturating_sub(height.unwrap()) < 100 || height.unwrap() > t + 1 {
+                    return V::Immature;
+                }
+            }
+        }
+        for (i, (lock, height, _)) in coins.iter().enumerate() {
             let Ok(word) = chain.word_for_input(Word::Standard, spend_height, *height) else {
                 return V::NotJudged;
             };
@@ -502,6 +583,8 @@ fn case(
         unlock,
         pays: vec![vec![0x51]],
         subject_proven: false,
+        lock_time: 0,
+        sequence: u32::MAX,
     }
 }
 
@@ -1167,6 +1250,8 @@ fn both_payment_doors_say_the_nodes_word() {
                         unlock: unlock.clone(),
                         pays: pays.clone(),
                         subject_proven: false,
+                        lock_time: 0,
+                        sequence: u32::MAX,
                     };
                     let b = build(&c);
                     let n = node(&b, tip);
@@ -1248,7 +1333,7 @@ fn worker_fixtures() -> String {
         // The one BUMP has one leaf: its root is the txid it proves, the
         // parent's, or the grandparent's when the parent is unproven.
         let (height, mut root) = match &c.coin {
-            Coin::Proven(h) => (*h, b.parent),
+            Coin::Proven(h) | Coin::Coinbase(h) => (*h, b.parent),
             Coin::Unproven { grand_lock, .. } => {
                 let grand = raw_tx(
                     1,
@@ -1279,4 +1364,396 @@ fn the_worker_fixtures_are_these_payments() {
         std::fs::write(FIXTURES, &built).unwrap();
     }
     assert_eq!(std::fs::read_to_string(FIXTURES).unwrap(), built);
+}
+
+// =============================================================================
+// The mining tip: finality and a coinbase's maturity at every door
+// =============================================================================
+
+/// `processAction`'s check of the same transaction, signed, with its
+/// ancestors as its stored input BEEF: the mining tip's word on what it would
+/// send (`tracker_rule::mining_refusal`), then the script check of each input
+/// (`tracker_rule::script_refusal`), both under the word at `tip`.
+fn process(b: &Built, tip: Option<u32>) -> V {
+    use bsv_sdk::script::LockingScript;
+    use bsv_sdk::transaction::TransactionOutput;
+    use rust_wallet_infra::storage::tracker_rule::{
+        mining_refusal, script_refusal, Coin as Stored, ScriptRefusal,
+    };
+    let word = NodeWord::at(tip_at(tip));
+    match block_on(mining_refusal(&b.input_beef, &b.subject, &word)) {
+        Ok(()) => {}
+        Err(Error::Refused { data, .. }) => return V::of_data(Some(&data)),
+        Err(e) => panic!("processAction: {e}"),
+    }
+    let (_, coins) = b.unproven.last().unwrap();
+    let coins: Vec<Stored> = coins
+        .iter()
+        .map(|(lock, height, _)| Stored {
+            output: TransactionOutput::new(SATS, LockingScript::from_binary(lock).unwrap()),
+            proven_height: *height,
+        })
+        .collect();
+    match script_refusal(&word, &b.subject, &coins) {
+        None => V::Taken,
+        Some(ScriptRefusal::Fails(_)) => V::Refused,
+        Some(ScriptRefusal::NotJudged { .. }) => V::NotJudged,
+    }
+}
+
+/// A payment of the key's coin, signed, with `lock_time` and `sequence`.
+fn mining_case(rule: &'static str, coin: Coin, lock_time: u32, sequence: u32) -> Case {
+    Case {
+        lock_time,
+        sequence,
+        ..case("m", rule, 1, coin, p2pk(), sig(0x41))
+    }
+}
+
+/// The cases of the mining tip at the chain's tip `NOW`, each with the
+/// node's word at that tip and with none.
+fn mining_rows() -> Vec<(Case, V, V)> {
+    let not_final = 0xFFFF_FFFE;
+    let coin = Coin::Proven(NOW - 500);
+    vec![
+        (
+            mining_case(
+                "a height lock above the tip, one sequence not final",
+                coin.clone(),
+                NOW + 1,
+                not_final,
+            ),
+            V::NotFinal,
+            V::NotJudged,
+        ),
+        (
+            mining_case(
+                "a time lock at the median time past, one sequence not final",
+                coin.clone(),
+                MTP,
+                not_final,
+            ),
+            V::NotFinal,
+            V::NotJudged,
+        ),
+        (
+            mining_case(
+                "an honest lock time: the tip's height, one sequence not final",
+                coin.clone(),
+                NOW,
+                not_final,
+            ),
+            V::Taken,
+            V::NotJudged,
+        ),
+        (
+            mining_case(
+                "lock time 0, every sequence final",
+                coin.clone(),
+                0,
+                u32::MAX,
+            ),
+            V::Taken,
+            V::Taken,
+        ),
+        (
+            mining_case(
+                "lock time 0, sequence 0xFFFFFFFE",
+                coin.clone(),
+                0,
+                not_final,
+            ),
+            V::Taken,
+            V::Taken,
+        ),
+        (
+            mining_case(
+                "every sequence final, a lock time ahead",
+                coin.clone(),
+                NOW + 1_000,
+                u32::MAX,
+            ),
+            V::Taken,
+            V::Taken,
+        ),
+        (
+            mining_case(
+                "a coinbase output spent at depth 99",
+                Coin::Coinbase(NOW + 1 - 99),
+                0,
+                u32::MAX,
+            ),
+            V::Immature,
+            V::NotJudged,
+        ),
+        (
+            mining_case(
+                "a coinbase output spent at depth 100",
+                Coin::Coinbase(NOW + 1 - 100),
+                0,
+                u32::MAX,
+            ),
+            V::Taken,
+            V::NotJudged,
+        ),
+    ]
+}
+
+#[test]
+fn the_mining_tip_cases_at_every_door() {
+    let mut differ = Vec::new();
+    for (c, with_tip, without) in mining_rows() {
+        let b = build(&c);
+        for (tip, expected) in [(Some(NOW), with_tip), (None, without)] {
+            let i = inline(&b, tip);
+            let (r, why) = at_rest(&b, tip);
+            let p = process(&b, tip);
+            let n = node(&b, tip);
+            println!(
+                "MINING {:<64} | tip {:<8} | inline {:<17} | at rest {:<17} | processAction {:<17} | node {:<17} | row {:<17} | {}",
+                c.rule,
+                tip.map_or("none".to_string(), |t| t.to_string()),
+                i.word(),
+                r.word(),
+                p.word(),
+                n.word(),
+                expected.word(),
+                why.chars().take(110).collect::<String>()
+            );
+            if i != n || r != n || p != n || n != expected {
+                differ.push(format!("{} at tip {tip:?}", c.rule));
+            }
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "a door does not say the node's word: {differ:#?}"
+    );
+}
+
+/// Each refusal of the mining tip's cases as a caller meets it at both doors:
+/// the code, `-32602`, `parameter: "tx"`, and the member that tells it apart.
+#[test]
+fn the_three_refusals_are_told_apart_by_a_member() {
+    use rust_wallet_infra::door::errors::rpc_error;
+    let rows = mining_rows();
+    let words = [
+        (
+            &rows[0].0,
+            Some(NOW),
+            "ERR_NOT_FINAL",
+            "lockTime",
+            serde_json::json!(NOW + 1),
+        ),
+        (
+            &rows[6].0,
+            Some(NOW),
+            "ERR_IMMATURE_COINBASE",
+            "coinbaseHeight",
+            serde_json::json!(NOW + 1 - 99),
+        ),
+        (
+            &rows[2].0,
+            None,
+            "ERR_NOT_JUDGED",
+            "cause",
+            serde_json::json!("needsTip"),
+        ),
+    ];
+    for (c, tip, code, member, value) in words {
+        let b = build(c);
+        let word = NodeWord::at(tip_at(tip));
+        let inline_err = block_on(inline_script_check(&b.bytes, "s", &word)).unwrap_err();
+        let mut source = Chunked {
+            inner: &b.bytes[..],
+            size: 64 * 1024,
+        };
+        let rest_err: Error = block_on(read_at_rest(
+            &mut source,
+            &EveryRoot,
+            b.bytes.len() as u64,
+            &word,
+        ))
+        .unwrap_err()
+        .into();
+        let process_err = block_on(rust_wallet_infra::storage::tracker_rule::mining_refusal(
+            &b.input_beef,
+            &b.subject,
+            &word,
+        ))
+        .unwrap_err();
+        for (door, e) in [
+            ("inline", inline_err),
+            ("at rest", rest_err),
+            ("processAction", process_err),
+        ] {
+            let wire = rpc_error(serde_json::json!(1), &e);
+            println!("WIRE {door:<13} {code:<22} {}", wire["error"]);
+            assert_eq!(wire["error"]["code"], -32602, "{door}: {wire}");
+            assert_eq!(wire["error"]["data"]["code"], code, "{door}: {wire}");
+            assert_eq!(wire["error"]["data"][member], value, "{door}: {wire}");
+            assert_eq!(wire["error"]["parameter"], "tx", "{door}: {wire}");
+        }
+    }
+}
+
+/// The property's mining dimension: lock times on both sides of each tip's
+/// height and of the median time past, three sequences, a coin proven, an
+/// unproven one and coinbases on both sides of maturity, a script the node
+/// takes and one it refuses, at tips on both sides and none.
+#[test]
+fn both_payment_doors_say_the_nodes_word_on_finality_and_maturity() {
+    let tips = [Some(NOW - 1), Some(NOW), Some(NOW + 1), None];
+    let locks = [
+        0,
+        NOW - 1,
+        NOW,
+        NOW + 1,
+        NOW + 2,
+        499_999_999,
+        500_000_000,
+        MTP - 1,
+        MTP,
+        MTP + 1,
+    ];
+    let sequences = [u32::MAX, 0xFFFF_FFFE, 0];
+    let mut coins = vec![
+        Coin::Proven(NOW - 500),
+        Coin::Unproven {
+            grand_lock: vec![0x51],
+            unlock: Vec::new(),
+        },
+    ];
+    for depth in [98, 99, 100, 101] {
+        coins.push(Coin::Coinbase(NOW + 1 - depth));
+    }
+    let scripts: [(&str, Vec<u8>); 2] = [("p2pk", p2pk()), ("p2pk then OP_NOT", p2pk_not())];
+    let (mut cases, mut tally) = (0, std::collections::BTreeMap::<&str, usize>::new());
+    let mut differ = Vec::new();
+    for tip in tips {
+        for lock_time in locks {
+            for sequence in sequences {
+                for coin in &coins {
+                    if let (Coin::Coinbase(h) | Coin::Proven(h), Some(t)) = (coin, tip) {
+                        if *h > t {
+                            continue;
+                        }
+                    }
+                    for (name, lock) in &scripts {
+                        let c = Case {
+                            lock: lock.clone(),
+                            ..mining_case(name, coin.clone(), lock_time, sequence)
+                        };
+                        let b = build(&c);
+                        let n = node(&b, tip);
+                        let i = inline(&b, tip);
+                        let (r, _) = at_rest(&b, tip);
+                        cases += 1;
+                        *tally.entry(n.word()).or_default() += 1;
+                        if i != n || r != n {
+                            differ.push(format!(
+                                "{name} lock {lock_time} seq {sequence:#x} tip {tip:?}: inline {} at rest {} node {}",
+                                i.word(),
+                                r.word(),
+                                n.word()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "PROPERTY MINING cases {cases} | the node: {tally:?} | differ {}",
+        differ.len()
+    );
+    let first: Vec<_> = differ.iter().take(12).collect();
+    assert_eq!(differ.len(), DOORS_DIFFER.len(), "first cases: {first:#?}");
+}
+
+// =============================================================================
+// The Worker's mining cases, in `tests/fixtures/mining_tip.json`
+// =============================================================================
+
+const MINING_FIXTURES: &str = "tests/fixtures/mining_tip.json";
+
+/// The eleven headers that end at `NOW`, each linked to the one before, their
+/// times about `MTP` (their median), as the header service serves them; the
+/// tip's hash in display order.
+fn header_chain() -> (String, String) {
+    use bsv_sdk::block::BlockHeader;
+    let mut prev = [0u8; 32];
+    let mut bytes = Vec::new();
+    let mut hash = String::new();
+    for k in 0..11u32 {
+        let h = BlockHeader {
+            version: 0x2000_0000,
+            prev_hash: prev,
+            merkle_root: [k as u8; 32],
+            time: MTP - 5 + k,
+            bits: 0x1d00_ffff,
+            nonce: k,
+        };
+        bytes.extend_from_slice(&h.to_binary());
+        prev = h.hash();
+        hash = h.id();
+    }
+    (hex::encode(bytes), hash)
+}
+
+/// Two cases in the Worker runtime: a height lock above the tip, and the
+/// honest lock time at the tip's height; each with its BUMP's height and
+/// root, the node's word with the tip and with none, and the tip's headers.
+fn mining_fixtures() -> String {
+    let (headers, hash) = header_chain();
+    let mut lines = Vec::new();
+    for (c, with_tip, without) in mining_rows()
+        .into_iter()
+        .take(3)
+        .filter(|(c, ..)| c.lock_time != MTP)
+    {
+        let b = build(&c);
+        let Coin::Proven(height) = c.coin else {
+            unreachable!()
+        };
+        let mut root = b.parent;
+        root.reverse();
+        lines.push(format!(
+            "  {{\"rule\": \"{}\", \"height\": {height}, \"root\": \"{}\", \"withTip\": \"{}\", \"withoutTip\": \"{}\", \"lockTime\": {}, \"beef\": \"{}\"}}",
+            c.rule,
+            hex::encode(root),
+            with_tip.word(),
+            without.word(),
+            c.lock_time,
+            hex::encode(&b.bytes)
+        ));
+    }
+    format!(
+        "{{\"tip\": {{\"height\": {NOW}, \"hash\": \"{hash}\", \"headers\": \"{headers}\"}},\n\"cases\": [\n{}\n]}}\n",
+        lines.join(",\n")
+    )
+}
+
+#[test]
+fn the_worker_mining_fixtures_are_these_payments() {
+    let built = mining_fixtures();
+    if std::env::var_os("WRITE_PAYMENT_DOOR_FIXTURES").is_some() {
+        std::fs::write(MINING_FIXTURES, &built).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(MINING_FIXTURES).unwrap(), built);
+}
+
+/// The tip the header service's chain makes, by the server's own reading.
+#[test]
+fn the_header_chain_makes_the_tip() {
+    let (headers, hash) = header_chain();
+    let t = rust_wallet_infra::services::chaintracker::TipHeaders {
+        height: NOW,
+        hash,
+        headers: rust_wallet_infra::services::chaintracker::headers_of_hex(&headers).unwrap(),
+    };
+    assert_eq!(
+        rust_wallet_infra::node_word::tip_of(&t),
+        Some(ChainTip::new(NOW, MTP))
+    );
 }

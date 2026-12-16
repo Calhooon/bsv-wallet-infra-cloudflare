@@ -87,7 +87,7 @@ fn inline_verdict(bytes: &[u8]) -> Result<(), Error> {
         .block_on(inline_script_check(
             bytes,
             "the subject",
-            &NodeWord::of_this_server(),
+            &NodeWord::at(None),
         ))
 }
 
@@ -114,7 +114,7 @@ fn at_rest_verdict(bytes: &[u8], root: [u8; 32]) -> Result<(), AtRestError> {
             &mut source,
             &Carry(root),
             bytes.len() as u64,
-            &NodeWord::of_this_server(),
+            &NodeWord::at(None),
         ))
         .map(|_| ())
 }

@@ -83,6 +83,28 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
     None
 }
 
+/// [`StorageD1::mining_refusal`]'s judgment under `word`.
+pub async fn mining_refusal(input_beef: &[u8], raw_tx: &[u8], word: &NodeWord) -> Result<()> {
+    use crate::beef_at_rest::AtRestError;
+    let Ok(bytes) = bsv_sdk::transaction::Beef::from_binary(input_beef).and_then(|mut beef| {
+        beef.merge_raw_tx(raw_tx.to_vec(), None)?;
+        beef.to_binary()
+    }) else {
+        return Ok(());
+    };
+    match crate::beef_at_rest::judge(&mut crate::beef_at_rest::SliceSource(&bytes), word).await {
+        Err(
+            e @ (AtRestError::NotFinal { .. }
+            | AtRestError::ImmatureCoinbase { .. }
+            | AtRestError::Unverifiable { .. }),
+        ) => {
+            let message = format!("processAction: {}", e.verdict_words());
+            Err(e.into_error(message))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Append against the current DB value, so concurrent posts cannot lose notes.
 /// Preserve other history keys and keep the newest 32 notes, as toolbox v0.7.4.
 pub(crate) const APPEND_NOTE_SQL: &str = "UPDATE proven_tx_reqs SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), history = json_set(\
@@ -290,7 +312,28 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
                 proven_height: row.height.and_then(|h| u32::try_from(h as i64).ok()),
             });
         }
-        Ok(script_refusal(&NodeWord::of_this_server(), raw, &coins))
+        let word = NodeWord::of_this_server(self.header_provider).await;
+        Ok(script_refusal(&word, raw, &coins))
+    }
+
+    /// `processAction`'s word on the transaction it is about to send as the
+    /// mining tip judges it: the stored input BEEF with the signed
+    /// transaction merged (the bytes the broadcast sends), judged once by
+    /// the payment doors' judgment (`crate::beef_at_rest::judge`) under the
+    /// node's word at the tip. A lock time the tip has not passed
+    /// (`ERR_NOT_FINAL`), a coinbase not matured (`ERR_IMMATURE_COINBASE`),
+    /// or either with no tip to settle it (`ERR_NOT_JUDGED`, `needsTip`)
+    /// refuses the call before anything is written, in the payment doors'
+    /// shape. Every other verdict is the script check's
+    /// ([`Self::local_script_refusal`]), as before; with no input BEEF there
+    /// is no such verdict.
+    pub(super) async fn mining_refusal(&self, input_beef: &[u8], raw_tx: &[u8]) -> Result<()> {
+        mining_refusal(
+            input_beef,
+            raw_tx,
+            &NodeWord::of_this_server(self.header_provider).await,
+        )
+        .await
     }
 
     pub(super) async fn record_hint(
@@ -418,7 +461,7 @@ mod tests {
     }
 
     fn check(unlock: &[u8], lock: &[u8]) -> Option<ScriptRefusal> {
-        script_refusal(&NodeWord::of_this_server(), &subject(unlock), &[coin(lock)])
+        script_refusal(&NodeWord::at(None), &subject(unlock), &[coin(lock)])
     }
 
     /// A minimal push of a positive script number.
@@ -491,7 +534,7 @@ mod tests {
     fn a_coin_from_before_genesis_is_not_judged() {
         let mut old = coin(&[0x51]);
         old.proven_height = Some(600_000);
-        let r = script_refusal(&NodeWord::of_this_server(), &subject(&[]), &[old]);
+        let r = script_refusal(&NodeWord::at(None), &subject(&[]), &[old]);
         assert!(
             matches!(r, Some(ScriptRefusal::NotJudged { input: 0, ref not_judged }) if not_judged.cause == crate::node_word::BEFORE_GENESIS),
             "{r:?}"

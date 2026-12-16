@@ -158,7 +158,7 @@ fn the_payments_at_rest_are_read_one_element_in_hand_and_their_subject_handed_ov
             &mut source,
             &headers,
             size,
-            &NodeWord::of_this_server(),
+            &NodeWord::at(None),
         ))
         .expect("accepted");
         let peak = heap::peak_since(start);
@@ -209,7 +209,7 @@ fn a_proven_subject_is_handed_over_with_its_proof() {
         &mut source,
         &ChainHeaders::honest(),
         size,
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
     ))
     .unwrap();
     assert!(read.has_proof);
@@ -248,7 +248,7 @@ fn a_refusal_names_the_offset_and_the_kind_the_library_names() {
             &mut source,
             &ChainHeaders::honest(),
             bytes.len() as u64,
-            &NodeWord::of_this_server(),
+            &NodeWord::at(None),
         ))
         .unwrap_err();
         println!("{name}: {err}");
@@ -302,7 +302,7 @@ fn a_subject_that_needs_the_mining_tip_is_declined_not_refused() {
         &mut source,
         &ChainHeaders::honest(),
         bytes.len() as u64,
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
     ))
     .unwrap_err();
     println!("{err}");
@@ -330,7 +330,7 @@ fn a_root_the_headers_do_not_carry_is_refused_at_its_bump() {
         &mut source,
         &headers,
         size,
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
     ))
     .unwrap_err();
     println!("{err}");
@@ -355,7 +355,7 @@ fn a_header_service_that_cannot_answer_is_no_acceptance_and_no_refusal() {
         &mut source,
         &headers,
         size,
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
     ))
     .unwrap_err();
     assert!(matches!(err, AtRestError::Headers(_)), "{err}");
@@ -373,7 +373,7 @@ fn bytes_other_than_the_reference_names_are_not_read_as_it() {
             &mut source,
             &ChainHeaders::honest(),
             claimed,
-            &NodeWord::of_this_server(),
+            &NodeWord::at(None),
         ))
         .unwrap_err();
         println!("{err}");
@@ -395,7 +395,7 @@ fn a_beef_that_is_not_atomic_is_refused() {
         &mut source,
         &ChainHeaders::honest(),
         size,
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
     ))
     .unwrap_err();
     assert_eq!(err, AtRestError::NotAtomic);
@@ -454,7 +454,7 @@ fn a_64_byte_subject_naming_a_bump_that_does_not_carry_it_is_refused() {
         &mut source,
         &ChainHeaders::honest(),
         size,
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
     ))
     .unwrap_err()
     {
@@ -497,7 +497,7 @@ fn a_64_byte_subject_is_handed_over_without_a_proof() {
         &mut source,
         &EveryRoot,
         size,
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
     ))
     .unwrap();
     assert_eq!(read.txid, display(&subject_id));

@@ -259,8 +259,26 @@ pub enum AtRestError {
         input: Option<u32>,
         why: String,
     },
-    /// bsv-rs 0.6.0 declines for want of the mining tip (a non-final lock
-    /// time, a coinbase's maturity): no tip is supplied here, so the spend is
+    /// The transaction is not final for the next block under the mining
+    /// tip: its lock time is not passed (a height against the tip plus one,
+    /// a time against the tip's median time past) and an input's sequence
+    /// is not final. Never taken as paid; it may be presented again once
+    /// final.
+    NotFinal {
+        offset: u64,
+        txid: String,
+        lock_time: u32,
+    },
+    /// An input spends a coinbase output that has not matured for the next
+    /// block (100 blocks, counted from the tip plus one).
+    ImmatureCoinbase {
+        offset: u64,
+        txid: String,
+        input: Option<u32>,
+        coinbase_height: u64,
+    },
+    /// The library declines for want of the mining tip (a lock time, a
+    /// coinbase's maturity): the header service gave no tip, so the spend is
     /// not judged. Never a verdict on the bytes; nothing is written.
     Unverifiable {
         offset: u64,
@@ -295,6 +313,12 @@ pub enum AtRestError {
 /// fails, or the spend breaks the transaction's own rule (it pays a P2SH
 /// output, creates value, spends an output twice or one not there).
 pub const SPEND_REFUSED_CODE: &str = "ERR_SPEND_REFUSED";
+/// `data.code` of a payment not final for the next block under the mining
+/// tip; `data.lockTime` is its lock time.
+pub const NOT_FINAL_CODE: &str = "ERR_NOT_FINAL";
+/// `data.code` of a payment that spends a coinbase output not matured for
+/// the next block; `data.coinbaseHeight` is the coinbase's height.
+pub const IMMATURE_COINBASE_CODE: &str = "ERR_IMMATURE_COINBASE";
 /// `data.code` of a payment whose spend this server did not judge (a coin or
 /// a spend before Genesis, a budget passed, a check only a mining tip
 /// answers); `data.cause` says which.
@@ -322,6 +346,20 @@ impl AtRestError {
                 txid, input, word, ..
             } => Some(serde_json::json!({
                 "code": NOT_JUDGED_CODE, "cause": word, "txid": txid, "input": input,
+            })),
+            AtRestError::NotFinal {
+                txid, lock_time, ..
+            } => Some(serde_json::json!({
+                "code": NOT_FINAL_CODE, "txid": txid, "input": null, "lockTime": lock_time,
+            })),
+            AtRestError::ImmatureCoinbase {
+                txid,
+                input,
+                coinbase_height,
+                ..
+            } => Some(serde_json::json!({
+                "code": IMMATURE_COINBASE_CODE, "txid": txid, "input": input,
+                "coinbaseHeight": coinbase_height,
             })),
             AtRestError::Unverifiable { txid, input, .. } => Some(serde_json::json!({
                 "code": NOT_JUDGED_CODE, "cause": node_word::NEEDS_TIP, "txid": txid, "input": input,
@@ -356,6 +394,18 @@ impl AtRestError {
             AtRestError::NotJudged {
                 txid, input, cause, ..
             } => format!("{} is not judged ({cause})", at(input, txid)),
+            AtRestError::NotFinal {
+                txid, lock_time, ..
+            } => format!("{txid} is not final for the next block (lock time {lock_time})"),
+            AtRestError::ImmatureCoinbase {
+                txid,
+                input,
+                coinbase_height,
+                ..
+            } => format!(
+                "{} spends a coinbase of height {coinbase_height} not matured for the next block",
+                at(input, txid)
+            ),
             AtRestError::Unverifiable {
                 txid, input, check, ..
             } => format!(
@@ -393,6 +443,24 @@ impl std::fmt::Display for AtRestError {
                     "the BEEF at rest is refused at offset {offset}: {txid} does not spend ({why})"
                 ),
             },
+            AtRestError::NotFinal {
+                offset,
+                txid,
+                lock_time,
+            } => write!(
+                f,
+                "the BEEF at rest is refused at offset {offset}: {txid} is not final for the next block (lock time {lock_time})"
+            ),
+            AtRestError::ImmatureCoinbase {
+                offset,
+                txid,
+                input,
+                coinbase_height,
+            } => write!(
+                f,
+                "the BEEF at rest is refused at offset {offset}: input {} of {txid} spends a coinbase of height {coinbase_height} not matured for the next block",
+                input.map_or_else(|| "?".to_string(), |i| i.to_string())
+            ),
             AtRestError::Unverifiable {
                 offset,
                 txid,
@@ -548,8 +616,10 @@ impl ChainTracker for WhileStreaming {
 /// proves is not (its roots are handed back, for the caller to ask of the
 /// header service). A spend the word refuses is [`AtRestError::SpendRefused`];
 /// one the library does not judge (a budget passed, a coin or a spend before
-/// Genesis) is [`AtRestError::NotJudged`]; a check only a mining tip answers
-/// is [`AtRestError::Unverifiable`]. None is an acceptance.
+/// Genesis) is [`AtRestError::NotJudged`]; a lock time the tip has not
+/// passed is [`AtRestError::NotFinal`], a coinbase not matured
+/// [`AtRestError::ImmatureCoinbase`]; a check only a mining tip answers, with
+/// none given, is [`AtRestError::Unverifiable`]. None is an acceptance.
 pub async fn judge<S: AsyncByteSource>(
     source: &mut S,
     word: &NodeWord,
@@ -608,6 +678,29 @@ pub async fn judge<S: AsyncByteSource>(
                 _ => node_word::OTHER,
             },
             cause: why.to_string(),
+        }),
+        // Not final, or a coinbase not matured, under the tip: each its own
+        // word, never "the script failed".
+        Verdict::SpendRefused {
+            offset,
+            txid,
+            why: SpendRefusal::NonFinal { lock_time },
+            ..
+        } => Err(AtRestError::NotFinal {
+            offset,
+            txid: display_hex(&txid),
+            lock_time,
+        }),
+        Verdict::SpendRefused {
+            offset,
+            txid,
+            input,
+            why: SpendRefusal::PrematureCoinbase { height },
+        } => Err(AtRestError::ImmatureCoinbase {
+            offset,
+            txid: display_hex(&txid),
+            input,
+            coinbase_height: height,
         }),
         Verdict::SpendRefused {
             offset,

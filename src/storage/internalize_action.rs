@@ -735,7 +735,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         inline_script_check(
             &args.tx,
             &subject.txid,
-            &crate::node_word::NodeWord::of_this_server(),
+            &crate::node_word::NodeWord::of_this_server(self.header_provider).await,
         )
         .await?;
 
@@ -779,7 +779,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             &mut source,
             headers,
             reference.size,
-            &crate::node_word::NodeWord::of_this_server(),
+            &crate::node_word::NodeWord::of_this_server(Some(headers)).await,
         )
         .await?;
         drop(source);

@@ -14,7 +14,7 @@ fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option<Scr
         })
         .collect();
     rust_wallet_infra::storage::tracker_rule::script_refusal(
-        &NodeWord::of_this_server(),
+        &NodeWord::at(None),
         &tx.to_binary(),
         &coins,
     )

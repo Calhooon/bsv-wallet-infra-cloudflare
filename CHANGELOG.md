@@ -4,19 +4,40 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.4, unreleased: every payment door judges scripts under the node's word
+## 0.8.4, unreleased: every payment door judges a payment under the node's word at the mining tip
 
 ### Changed
 
 - **Both forms of `internalizeAction`, inline (`tx`) and at rest
   (`beefAtRest`), judge a payment's scripts once, by one function, under
   the node's word of the spend's era**: bsv-rs's stream verifier with the
-  chain's parameters, which resolves the standard word of the spend's era
-  (with no mining tip, the latest era the parameters know) and each coin's
+  chain's parameters and the mining tip, which resolves the standard word
+  of the spend's era (the tip plus one; with no tip, the latest era the
+  parameters know) and each coin's
   bits of the height its BUMP proves it at; an unproven coin takes the
   spend's era. One place builds the parameters and names the two budgets
   (`src/node_word.rs`). The same payment gets the same verdict at both
   doors, and it is the node's.
+- **Finality and a coinbase's maturity are judged as the node judges them,
+  at the mining tip**: a lock time against the tip's height plus one, or
+  against the tip's median time past for a time lock, when a sequence is
+  not final; a coinbase output's spend against 100 blocks from the tip plus
+  one. The tip is the header service's own: its tip route
+  (`/findChainTipHeaderHex`) and its range route (`/getHeaders`) give the
+  tip's height and the eleven headers that end at it, each linked to the
+  one before; the median time past is the library's `median_time_past`. No
+  explorer is asked for it.
+- **The tip is a cached chain fact, held one minute**
+  (`node_word::TIP_LIFETIME_MS`, 60,000 ms, the header service's own ingest
+  interval), in the isolate's memory, and ended sooner when the server
+  learns of a header above it (a root the header client confirms,
+  `node_word::saw_header_at`). A cold payment makes two calls for it, a
+  warm one none. A tip that lags judges a lock time and a coinbase's depth
+  more strictly, never less. When the header service does not answer, or
+  answers fewer than eleven linked headers, there is no tip: a payment with
+  lock time 0 or every sequence final and no coinbase spend is judged as
+  before; one whose lock time or coinbase spend only a tip settles is not
+  judged and refused (`needsTip`); a held tip past its age is never used.
 - **Every transaction of the BEEF that it does not prove is run, each input
   once; one it proves is not**, the subject included when it carries its
   own proof.
@@ -28,16 +49,23 @@ are named by their program and their date, and the manifest then read 0.1.0.
   bytes of stack per input, and 64,000,000 units of work per input (an
   opcode reached or a byte hashed; the most an input of the stored
   production bundles spends is 14,660).
-- **A refusal of a payment's scripts carries a typed member** at both
-  doors, beside its text, `-32602`, `parameter: "tx"`:
+- **A refusal carries a typed member** at both doors, beside its text,
+  `-32602`, `parameter: "tx"`, so a caller tells the refusals apart by the
+  member alone:
   - `data: { code: "ERR_SPEND_REFUSED", txid, input }`: the node's word
     refuses a spend (a script fails, or the transaction pays a P2SH output,
     creates value, or spends an output not there);
+  - `data: { code: "ERR_NOT_FINAL", txid, input: null, lockTime }`: the
+    transaction is not final for the next block at the tip; never taken as
+    paid, it may be presented again once final;
+  - `data: { code: "ERR_IMMATURE_COINBASE", txid, input, coinbaseHeight }`:
+    an input spends a coinbase output not matured for the next block;
   - `data: { code: "ERR_NOT_JUDGED", cause, txid, input }`: the server did
     not judge the spend, and refuses it: `cause` `beforeGenesis` (a coin or
     a spend from before Genesis), `memoryBudget` or `workBudget` (a run
     that would pass a budget), `needsTip` (a lock time or a coinbase's
-    maturity, which only a mining tip judges).
+    maturity, which only a mining tip judges, with the header service
+    silent).
   `txid` names the transaction whose spend it is, the subject or an
   ancestor; `input` its input, or `null` for a rule of the whole
   transaction.
@@ -46,7 +74,12 @@ are named by their program and their date, and the manifest then read 0.1.0.
   from its stored proof. A spend it does not judge fails the action as a
   refused script does, the request's history recording
   `refusal.outcome: "notJudged"` in place of `invalidTx`. A parent not held
-  here is still no verdict.
+  here is still no verdict. **Before anything is written, it judges the
+  bytes it is about to send** (the stored input BEEF with the signed
+  transaction) by the payment doors' one judgment at the tip: a transaction
+  not final, a coinbase not matured, or either with no tip to settle it, is
+  refused with the payment doors' member, nothing written and the action
+  left as it was; with no stored input BEEF there is no such verdict.
 - **A payment presented at rest that no broadcaster has taken stays
   `unproven`** and is sent again by the monitor on each pass, whatever a
   broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
@@ -61,9 +94,13 @@ are named by their program and their date, and the manifest then read 0.1.0.
   with its own proof; and a property over every rule at six transaction
   versions, coins and tips on both sides of each era boundary: the inline
   door's verdict, the at-rest door's and the node's word are equal in
-  every case, and the table of differences is empty.
+  every case, and the table of differences is empty; the property gains
+  lock times on both sides of each tip's height and of the median time
+  past, three sequences, coinbases on both sides of maturity and tips on
+  both sides and none (1,440 cases), and the three refusals at each door.
 - `tests/worker_beef_at_rest.mjs`: the same bytes inline and at rest in the
-  Worker runtime, each refusal's member.
+  Worker runtime, each refusal's member; a lock time above the tip and one
+  at the tip's height with the header service silent and serving its tip.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 

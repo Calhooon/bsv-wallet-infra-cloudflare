@@ -369,6 +369,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // it, here and by the monitor: both are measured before anything is
         // written, and a pair over the budget is refused as too large.
         admit_signed_tx(raw_tx, input_beef_bytes.as_deref())?;
+        // The mining tip's word on what is about to be sent, before any write.
+        if let Some(input_beef) = input_beef_bytes.as_deref() {
+            self.mining_refusal(input_beef, raw_tx).await?;
+        }
 
         // =====================================================================
         // Step 7: Determine target status

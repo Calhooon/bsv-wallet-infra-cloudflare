@@ -37,7 +37,33 @@ pub trait HeaderService {
         root: &str,
         height: u32,
     ) -> impl std::future::Future<Output = std::result::Result<bool, String>>;
+
+    /// The mining tip as the header service serves it: its height, its hash
+    /// and the eleven headers that end at it, lowest first. Only the header
+    /// service answers it, never an explorer: a client that is not the
+    /// header service's answers that it has none.
+    fn tip_headers(
+        &self,
+    ) -> impl std::future::Future<Output = std::result::Result<TipHeaders, String>> {
+        async { Err("this header client serves no mining tip".to_string()) }
+    }
 }
+
+/// The mining tip and the headers that end at it, as the header service
+/// served them (`HeaderService::tip_headers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TipHeaders {
+    /// The tip's height.
+    pub height: u32,
+    /// The tip's hash, display order.
+    pub hash: String,
+    /// The headers at `height - 10` through `height`, lowest first.
+    pub headers: Vec<bsv_sdk::block::BlockHeader>,
+}
+
+/// How many headers end at the tip for its median time past: the tip's and
+/// the ten before it (the node's `GetMedianTimePast`).
+pub const MEDIAN_SPAN: u32 = 11;
 
 // =============================================================================
 // Constants
@@ -376,6 +402,86 @@ impl HeaderService for ChainTracksProvider {
             None => Err("ChainTracks response missing merkleRoot field".to_string()),
         }
     }
+
+    async fn tip_headers(&self) -> std::result::Result<TipHeaders, String> {
+        self.read_tip().await
+    }
+}
+
+/// `/findChainTipHeaderHex`'s value: the tip header's fields the tip read
+/// uses.
+#[derive(Debug, Deserialize)]
+struct ChainTracksTip {
+    height: u32,
+    hash: String,
+}
+
+impl ChainTracksProvider {
+    /// One GET of the header service, its `value` as `T`.
+    async fn get_value<T: serde::de::DeserializeOwned>(
+        &self,
+        route: &str,
+    ) -> std::result::Result<T, String> {
+        let url = format!("{}{}", self.base_url, route);
+        let mut init = worker::RequestInit::new();
+        init.with_method(worker::Method::Get);
+        let request = worker::Request::new_with_init(&url, &init)
+            .map_err(|e| format!("ChainTracks request error: {e}"))?;
+        let mut response = worker::Fetch::Request(request)
+            .send()
+            .await
+            .map_err(|e| format!("ChainTracks fetch error for {route}: {e}"))?;
+        let status = response.status_code();
+        if status >= 400 {
+            return Err(format!("ChainTracks API error {status} for {route}"));
+        }
+        let api: ChainTracksApiResponse<T> = response
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse ChainTracks response for {route}: {e}"))?;
+        if api.status != "success" {
+            return Err(format!("ChainTracks status '{}' for {route}", api.status));
+        }
+        api.value
+            .ok_or_else(|| format!("ChainTracks: no value for {route}"))
+    }
+}
+
+/// The headers of a `/getHeaders` answer: 80 bytes each, as hex.
+pub fn headers_of_hex(
+    hex_str: &str,
+) -> std::result::Result<Vec<bsv_sdk::block::BlockHeader>, String> {
+    let bytes = hex::decode(hex_str).map_err(|e| format!("headers: {e}"))?;
+    if bytes.len() % bsv_sdk::block::HEADER_SIZE != 0 {
+        return Err(format!(
+            "headers: {} bytes is not whole headers",
+            bytes.len()
+        ));
+    }
+    bytes
+        .chunks(bsv_sdk::block::HEADER_SIZE)
+        .map(|h| bsv_sdk::block::BlockHeader::from_binary(h).map_err(|e| format!("header: {e}")))
+        .collect()
+}
+
+impl ChainTracksProvider {
+    /// The tip (`/findChainTipHeaderHex`), then the eleven headers that end
+    /// at it (`/getHeaders?height=<tip - 10>&count=11`): two calls.
+    pub async fn read_tip(&self) -> std::result::Result<TipHeaders, String> {
+        let tip: ChainTracksTip = self.get_value("/findChainTipHeaderHex").await?;
+        let from = tip
+            .height
+            .checked_sub(MEDIAN_SPAN - 1)
+            .ok_or_else(|| format!("tip {} has fewer than {MEDIAN_SPAN} headers", tip.height))?;
+        let hex_str: String = self
+            .get_value(&format!("/getHeaders?height={from}&count={MEDIAN_SPAN}"))
+            .await?;
+        Ok(TipHeaders {
+            height: tip.height,
+            hash: tip.hash,
+            headers: headers_of_hex(&hex_str)?,
+        })
+    }
 }
 
 // =============================================================================
@@ -438,6 +544,12 @@ impl<P: HeaderService> HeaderService for FallbackChainTracker<P> {
             }
         }
     }
+
+    /// The primary's tip alone: the explorer behind it is never asked for
+    /// one.
+    async fn tip_headers(&self) -> std::result::Result<TipHeaders, String> {
+        self.primary.tip_headers().await
+    }
 }
 
 // =============================================================================
@@ -464,7 +576,7 @@ impl HeaderService for HeaderProvider {
         root: &str,
         height: u32,
     ) -> std::result::Result<bool, String> {
-        match self {
+        let result = match self {
             HeaderProvider::Woc(woc, cache) => {
                 // Check cache first
                 if let Some(cached_root) = cache.get(height) {
@@ -479,6 +591,20 @@ impl HeaderService for HeaderProvider {
             HeaderProvider::ChainTracksWithFallback(ct) => {
                 ct.is_valid_root_for_height(root, height).await
             }
+        };
+        // A header the server learns of above the tip it holds ends that tip.
+        if let Ok(true) = &result {
+            crate::node_word::saw_header_at(height);
+        }
+        result
+    }
+
+    /// The header service's tip; with no header service named, none (the
+    /// explorer is never asked for one).
+    async fn tip_headers(&self) -> std::result::Result<TipHeaders, String> {
+        match self {
+            HeaderProvider::Woc(..) => Err("no header service is named".to_string()),
+            HeaderProvider::ChainTracksWithFallback(ct) => ct.tip_headers().await,
         }
     }
 }

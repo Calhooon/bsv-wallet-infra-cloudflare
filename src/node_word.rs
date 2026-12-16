@@ -18,11 +18,24 @@
 //! itself; `processAction`'s local check, which holds a signed transaction
 //! and its stored parents rather than a BEEF, asks the library's one-input
 //! door under the same word and budgets ([`NodeWord::input_rules`]).
+//!
+//! The mining tip is a header fact: the height of the header service's tip
+//! and the median time past of the eleven headers that end at it, the median
+//! by the library's own function. One read serves many payments: the tip is
+//! held in the isolate's memory for [`TIP_LIFETIME_MS`] and ended sooner by
+//! a newer header the server learns of ([`saw_header_at`]). With no tip (the
+//! header service silent, or fewer than eleven linked headers) a lock time
+//! or a coinbase's maturity the verifier cannot settle is not judged, and
+//! refused as such.
 
-use bsv_sdk::block::ChainParams;
+use std::cell::RefCell;
+
+use bsv_sdk::block::{median_time_past, ChainParams, HeaderLink};
 use bsv_sdk::script::{NotJudgedCause, ScriptFlags, ScriptResource, ScriptResourceLimit, Word};
 use bsv_sdk::transaction::beef_stream::ChainTip;
 use bsv_sdk::transaction::{AsyncStreamVerifier, InputRules};
+
+use crate::services::chaintracker::{HeaderService, TipHeaders, MEDIAN_SPAN};
 
 /// The stack-memory budget of a payment's scripts, in bytes per input, on
 /// the interpreter's own count: one budget over the main and the alt stack,
@@ -47,15 +60,14 @@ pub struct NodeWord {
 
 impl NodeWord {
     /// This server's word: mainnet's parameters (the server reads mainnet's
-    /// services alone), and no mining tip. A tip, to the library's stream
-    /// verifier, is the tip's height and its median time past together, and
-    /// the verifier's finality check reads the time; this server reads the
-    /// chain's height but not that time, so it names no tip, and the spend
-    /// takes the latest era the parameters know, which is mainnet's era at
-    /// every height from Chronicle's (943,816) on.
-    #[must_use]
-    pub fn of_this_server() -> Self {
-        Self::at(None)
+    /// services alone) at the mining tip `headers` serves
+    /// ([`mining_tip`]). Every payment door and `processAction`'s check
+    /// take their word here.
+    pub async fn of_this_server<H: HeaderService>(headers: Option<&H>) -> Self {
+        Self::at(match headers {
+            Some(h) => mining_tip(h, now_ms()).await,
+            None => None,
+        })
     }
 
     /// Mainnet's parameters at `tip`.
@@ -132,6 +144,88 @@ impl NodeWord {
     }
 }
 
+// =============================================================================
+// The mining tip
+// =============================================================================
+
+/// How long a tip read from the header service is held, in milliseconds: one
+/// minute, the header service's own ingest interval. A held tip lags the
+/// chain by at most this, and a lagging tip judges a lock time and a
+/// coinbase's depth more strictly, never less. The value ends sooner when
+/// the server learns of a header above it ([`saw_header_at`]); past this
+/// age it is never used, and a failed read leaves no tip.
+pub const TIP_LIFETIME_MS: i64 = 60_000;
+
+thread_local! {
+    /// The tip held in this isolate, and when it was read (ms since epoch).
+    static HELD_TIP: RefCell<Option<(ChainTip, i64)>> = const { RefCell::new(None) };
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// The invalidation of the held tip: a header at `height` above it, which the
+/// server has learned of (a root the header client confirmed), ends it.
+pub fn saw_header_at(height: u32) {
+    HELD_TIP.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_some_and(|(tip, _)| height > tip.height) {
+            *held = None;
+        }
+    });
+}
+
+/// Forget the held tip (a test's fresh isolate).
+pub fn forget_tip() {
+    HELD_TIP.with(|held| *held.borrow_mut() = None);
+}
+
+/// The mining tip at `now` (ms): the held one while it is younger than
+/// [`TIP_LIFETIME_MS`], else one read of `headers` (two calls), held if it
+/// stands. `None` when the header service does not answer or its headers do
+/// not make a tip ([`tip_of`]).
+pub async fn mining_tip<H: HeaderService>(headers: &H, now: i64) -> Option<ChainTip> {
+    let held = HELD_TIP.with(|held| *held.borrow());
+    if let Some((tip, at)) = held {
+        if (0..TIP_LIFETIME_MS).contains(&(now - at)) {
+            return Some(tip);
+        }
+    }
+    let tip = headers.tip_headers().await.ok().and_then(|t| tip_of(&t));
+    HELD_TIP.with(|held| *held.borrow_mut() = tip.map(|tip| (tip, now)));
+    tip
+}
+
+/// The tip the header service's headers make: eleven headers, each linked to
+/// the one before by its hash, the last the tip's own; its height, and the
+/// median time past of the eleven by the library (`median_time_past`).
+/// `None` for anything less.
+#[must_use]
+pub fn tip_of(t: &TipHeaders) -> Option<ChainTip> {
+    if t.headers.len() != MEDIAN_SPAN as usize {
+        return None;
+    }
+    let linked = t.headers.windows(2).all(|w| w[1].prev_hash == w[0].hash());
+    let last = t.headers.last()?;
+    if !linked || !last.id().eq_ignore_ascii_case(&t.hash) {
+        return None;
+    }
+    let from = t.height.checked_sub(MEDIAN_SPAN - 1)?;
+    let links: Vec<HeaderLink> = t
+        .headers
+        .iter()
+        .zip(from..)
+        .map(|(h, height)| HeaderLink {
+            height,
+            time: h.time,
+            bits: h.bits,
+        })
+        .collect();
+    let mtp = median_time_past(&links[..], t.height).ok()?;
+    Some(ChainTip::new(t.height, u32::try_from(mtp).ok()?))
+}
+
 /// A spend this server did not judge: never "the script failed", never an
 /// acceptance. `cause` is the word a caller reads in the refusal's
 /// `data.cause`.
@@ -148,7 +242,7 @@ pub const WORK_BUDGET: &str = "workBudget";
 /// `data.cause` of a run that would pass [`SCRIPT_MEMORY_BUDGET`].
 pub const MEMORY_BUDGET: &str = "memoryBudget";
 /// `data.cause` of a lock time or a coinbase's maturity, which only a mining
-/// tip judges, and this server names none.
+/// tip judges, when the header service gave none.
 pub const NEEDS_TIP: &str = "needsTip";
 /// `data.cause` of any other reason the library gives.
 pub const OTHER: &str = "other";
@@ -189,10 +283,150 @@ impl NotJudged {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::chaintracker::{headers_of_hex, FallbackChainTracker, HeaderProvider};
+    use bsv_sdk::block::BlockHeader;
+    use std::cell::Cell;
+
+    const H: u32 = 950_000;
+
+    /// Eleven linked headers ending at `H`, times 100..110 apart from
+    /// `shuffle`d order; the tip's hash.
+    fn chain(times: [u32; 11]) -> TipHeaders {
+        let mut prev = [0u8; 32];
+        let mut headers = Vec::new();
+        for (k, time) in times.into_iter().enumerate() {
+            let h = BlockHeader {
+                version: 1,
+                prev_hash: prev,
+                merkle_root: [k as u8; 32],
+                time,
+                bits: 0x1d00_ffff,
+                nonce: 0,
+            };
+            prev = h.hash();
+            headers.push(h);
+        }
+        TipHeaders {
+            height: H,
+            hash: headers.last().unwrap().id(),
+            headers,
+        }
+    }
+
+    /// A header service that serves `answer` and counts the asks.
+    struct Served {
+        answer: Option<TipHeaders>,
+        asked: Cell<u32>,
+    }
+
+    impl HeaderService for Served {
+        async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn tip_headers(&self) -> Result<TipHeaders, String> {
+            self.asked.set(self.asked.get() + 1);
+            self.answer.clone().ok_or_else(|| "silent".to_string())
+        }
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn the_tip_is_the_height_and_the_median_of_eleven_headers() {
+        // Times out of order: the median of the eleven, not the tip's own.
+        let t = chain([7, 1, 9, 3, 11, 5, 2, 10, 4, 8, 6]);
+        assert_eq!(tip_of(&t), Some(ChainTip::new(H, 6)));
+    }
+
+    #[test]
+    fn fewer_than_eleven_or_unlinked_headers_make_no_tip() {
+        let mut short = chain([1; 11]);
+        short.headers.remove(0);
+        assert_eq!(tip_of(&short), None);
+        let mut broken = chain([1; 11]);
+        broken.headers[5].nonce = 1;
+        assert_eq!(tip_of(&broken), None);
+        let mut other = chain([1; 11]);
+        other.hash = "00".repeat(32);
+        assert_eq!(tip_of(&other), None);
+        assert!(headers_of_hex(&"00".repeat(79)).is_err());
+    }
+
+    #[test]
+    fn one_read_serves_its_lifetime_and_a_newer_header_ends_it() {
+        forget_tip();
+        let served = Served {
+            answer: Some(chain([5; 11])),
+            asked: Cell::new(0),
+        };
+        let at = 1_000_000;
+        assert_eq!(block_on(mining_tip(&served, at)), Some(ChainTip::new(H, 5)));
+        assert_eq!(
+            block_on(mining_tip(&served, at + TIP_LIFETIME_MS - 1)),
+            Some(ChainTip::new(H, 5))
+        );
+        assert_eq!(served.asked.get(), 1, "a warm tip asks nothing");
+        // Past its lifetime the tip is read again.
+        block_on(mining_tip(&served, at + TIP_LIFETIME_MS));
+        assert_eq!(served.asked.get(), 2);
+        // A header at the tip's height does not end it; one above does.
+        saw_header_at(H);
+        block_on(mining_tip(&served, at + TIP_LIFETIME_MS + 1));
+        assert_eq!(served.asked.get(), 2);
+        saw_header_at(H + 1);
+        block_on(mining_tip(&served, at + TIP_LIFETIME_MS + 2));
+        assert_eq!(served.asked.get(), 3);
+        forget_tip();
+    }
+
+    #[test]
+    fn a_silent_header_service_leaves_no_tip_and_never_a_stale_one() {
+        forget_tip();
+        let good = Served {
+            answer: Some(chain([5; 11])),
+            asked: Cell::new(0),
+        };
+        let silent = Served {
+            answer: None,
+            asked: Cell::new(0),
+        };
+        assert!(block_on(mining_tip(&good, 0)).is_some());
+        // Past the lifetime, a silent service: no tip, not the old one.
+        assert_eq!(block_on(mining_tip(&silent, TIP_LIFETIME_MS)), None);
+        assert_eq!(block_on(mining_tip(&silent, TIP_LIFETIME_MS + 1)), None);
+        assert_eq!(silent.asked.get(), 2, "a failed read holds nothing");
+        forget_tip();
+    }
+
+    #[test]
+    fn no_explorer_is_asked_for_a_tip() {
+        // With no header service named, the explorer client serves no tip,
+        // and nothing is fetched (a fetch would fail outside the Worker).
+        let woc = crate::services::chaintracker::build_header_provider(None, None);
+        assert!(matches!(woc, HeaderProvider::Woc(..)));
+        assert!(block_on(woc.tip_headers()).is_err());
+        // Behind a header service, the explorer is not asked when it fails.
+        let behind = FallbackChainTracker::new(Served {
+            answer: None,
+            asked: Cell::new(0),
+        });
+        assert_eq!(block_on(behind.tip_headers()), Err("silent".to_string()));
+        forget_tip();
+        assert_eq!(block_on(NodeWord::of_this_server(Some(&woc))).tip(), None);
+        assert_eq!(
+            block_on(NodeWord::of_this_server::<HeaderProvider>(None)).tip(),
+            None
+        );
+    }
 
     #[test]
     fn with_no_tip_a_spend_takes_the_latest_era() {
-        let word = NodeWord::of_this_server();
+        let word = NodeWord::at(None);
         let after = word.for_input(None).unwrap();
         assert!(after.contains(ScriptFlags::CHRONICLE));
         assert!(after.contains(ScriptFlags::UTXO_AFTER_CHRONICLE));
