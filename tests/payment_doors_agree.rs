@@ -24,6 +24,20 @@
 //! three verdicts of each row equal; the property
 //! `both_payment_doors_say_the_nodes_word` runs every rule at heights on both
 //! sides of each era boundary the library names and asserts the same.
+//!
+//! The finality and maturity oracle (`node`, below) is the rule as written:
+//! a transaction is final when its lock time is 0, or every sequence is
+//! final, or its lock time is under the next block's height (a height lock)
+//! or the tip's median time past (a time lock); a coinbase's output is
+//! spendable a hundred blocks deep at the next block's height. Its measured
+//! source for "not final is never accepted" is the stack's node-client
+//! contract (`spec/node-client-contract.md` at `e08acd20`): the row
+//! `tl.nonfinal-pool` (one node holds a non-final transaction in its
+//! non-final pool, the other refuses it; neither accepts it), its case
+//! `mempool/nonfinal-held-height-equality`. No measured row covers the
+//! coinbase depth of a hundred, the median time past for a time lock, or a
+//! lock time exactly at the tip's height being final for the next block:
+//! these rest on the rule's words.
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::primitives::bsv::sighash::{
@@ -523,6 +537,7 @@ fn node(b: &Built, tip: Option<u32>) -> V {
         // lock time is 0 or every sequence is final, else when the lock time
         // is under the next block's height (a height lock) or the tip's
         // median time past (a time lock). With no tip it cannot be judged.
+        // Its measured source, and the cases none covers: this file's head.
         let lock_time = parsed.lock_time();
         if lock_time != 0 && parsed.inputs().iter().any(|i| i.sequence != u32::MAX) {
             let Some(t) = tip else {
