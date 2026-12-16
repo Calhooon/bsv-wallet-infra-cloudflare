@@ -474,6 +474,8 @@ struct Tee<'s, S> {
     bumps: Vec<(u64, u64, Hash32)>,
     read: u64,
     named: u64,
+    /// The source has said it has no more bytes.
+    ended: bool,
 }
 
 impl<S> Tee<'_, S> {
@@ -505,6 +507,7 @@ impl<S> Tee<'_, S> {
 impl<S: AsyncByteSource> AsyncByteSource for Tee<'_, S> {
     async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
         let chunk = self.inner.next_chunk().await?;
+        self.ended |= chunk.is_none();
         if let Some(chunk) = &chunk {
             self.read += chunk.len() as u64;
             if self.read > self.named {
@@ -658,6 +661,7 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         bumps: Vec::new(),
         read: 0,
         named,
+        ended: false,
     };
     let judged = judge(&mut tee, word).await;
     let size = AtRestError::Size {
@@ -666,6 +670,8 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
     };
     let roots = match judged {
         Err(AtRestError::Source(e)) if e == OVER_NAMED => return Err(size),
+        // An object shorter than the reference is not the one referenced.
+        _ if tee.ended && tee.read != named => return Err(size),
         // A verdict of the scripts or the structure stands, wherever in the
         // object the verifier came to it.
         Err(e) => return Err(e),

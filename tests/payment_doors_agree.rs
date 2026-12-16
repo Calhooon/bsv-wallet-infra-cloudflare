@@ -521,8 +521,8 @@ fn rows() -> Vec<Case> {
     let p = Coin::Proven(NOW);
     let mut big_number = push(&[0x01; 10_001]);
     big_number.extend_from_slice(&[0x8b, 0x75, 0x51]); // OP_1ADD OP_DROP OP_1
-    // `OP_1 <9,000,000> OP_NUM2BIN OP_DROP OP_1`: one element of 9 MB, then
-    // true; a few hundred bytes, so the inline door's payment figure takes it.
+                                                       // `OP_1 <9,000,000> OP_NUM2BIN OP_DROP OP_1`: one element of 9 MB, then
+                                                       // true; a few hundred bytes, so the inline door's payment figure takes it.
     let mut nine_mb = vec![0x51];
     push_num(&mut nine_mb, 9_000_000);
     nine_mb.extend_from_slice(&[0x80, 0x75, 0x51]);
@@ -690,6 +690,26 @@ fn rows() -> Vec<Case> {
             vec![0x51],
             Unlock::Bytes(Vec::new()),
         ),
+        // The same, its subject paying 100 KB of data after it: the at-rest
+        // door reaches the refusal before the object's end, and answers it.
+        Case {
+            pays: vec![{
+                let mut data = vec![0x00, 0x6a];
+                data.extend_from_slice(&push(&vec![0x5a; 100_000]));
+                data
+            }],
+            ..case(
+                "10",
+                "an unproven parent that spends nothing, 100 KB after it",
+                1,
+                Coin::Unproven {
+                    grand_lock: vec![0x00],
+                    unlock: Vec::new(),
+                },
+                vec![0x51],
+                Unlock::Bytes(Vec::new()),
+            )
+        },
         case(
             "10",
             "a 9 MB stack, v2",
