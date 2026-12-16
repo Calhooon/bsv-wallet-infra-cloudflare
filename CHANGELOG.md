@@ -47,13 +47,12 @@ are named by their program and their date, and the manifest then read 0.1.0.
   refused script does, the request's history recording
   `refusal.outcome: "notJudged"` in place of `invalidTx`. A parent not held
   here is still no verdict.
-- **A payment stored at rest that the broadcaster refuses as an invalid
-  transaction is failed in the monitor's pass that got the refusal**, when
-  the second source says the network does not know it: the request
-  `invalid` with the refusal recorded, the action `failed`, none of its
-  outputs spendable, the inputs it held released. A refusal of policy (a
-  fee too low), a service fault, or a second source that knows the
-  transaction or does not answer keeps the retry.
+- **A payment presented at rest that no broadcaster has taken stays
+  `unproven`** and is sent again by the monitor on each pass, whatever a
+  broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
+  insertion's output is listed while it waits. The same as 0.7.12
+  (`docs/DIVERGENCES.md` row 37); a held state with a bounded end comes in
+  a later release.
 
 ### Added
 
@@ -64,8 +63,7 @@ are named by their program and their date, and the manifest then read 0.1.0.
   door's verdict, the at-rest door's and the node's word are equal in
   every case, and the table of differences is empty.
 - `tests/worker_beef_at_rest.mjs`: the same bytes inline and at rest in the
-  Worker runtime, each refusal's member; the monitor's end of a refused
-  payment at rest.
+  Worker runtime, each refusal's member.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 
