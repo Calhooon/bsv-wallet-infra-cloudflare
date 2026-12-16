@@ -4,23 +4,49 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.4, unreleased: both payment doors judge scripts under the node's word
+## 0.8.4, unreleased: every payment door judges scripts under the node's word
 
 ### Changed
 
-- **`internalizeAction` with a BEEF at rest (`beefAtRest`) judges each
-  spend's scripts under the node's word of the spend's era**: bsv-rs's
-  standard word from the chain's parameters (`ChainParams::word_for_input`),
-  the transaction's flags of the spend's era (with no mining tip, the latest
-  era the parameters know) and each coin's bits of the height its BUMP
-  proves it at. One place builds the parameters (`src/node_word.rs`). A
-  payment the node would refuse is refused at this door with
-  `-32602`, as the inline door refuses one; one the node takes is taken.
-- **A coin or a spend from before Genesis is refused** at the at-rest door,
-  `-32602`, naming the library's cause.
-- **The inline door's verdicts are unchanged.** Its local script check takes
-  its rules as one argument (`tracker_rule::Rules`) and reads each coin's
-  proven height beside its output.
+- **Both forms of `internalizeAction`, inline (`tx`) and at rest
+  (`beefAtRest`), judge a payment's scripts once, by one function, under
+  the node's word of the spend's era**: bsv-rs's stream verifier with the
+  chain's parameters, which resolves the standard word of the spend's era
+  (with no mining tip, the latest era the parameters know) and each coin's
+  bits of the height its BUMP proves it at; an unproven coin takes the
+  spend's era. One place builds the parameters and names the two budgets
+  (`src/node_word.rs`). The same payment gets the same verdict at both
+  doors, and it is the node's.
+- **Every transaction of the BEEF that it does not prove is run, each input
+  once; one it proves is not**, the subject included when it carries its
+  own proof.
+- **An unmined payment that the network's mempool would refuse is refused**:
+  the standard word applies its rules (minimal pushes, a clean stack, a
+  null dummy, upgradable no-ops, the number-length policy and the rest)
+  to every spend the BEEF does not prove.
+- **Two budgets, the same at both doors and named in each call**: 8,000,000
+  bytes of stack per input, and 64,000,000 units of work per input (an
+  opcode reached or a byte hashed; the most an input of the stored
+  production bundles spends is 14,660).
+- **A refusal of a payment's scripts carries a typed member** at both
+  doors, beside its text, `-32602`, `parameter: "tx"`:
+  - `data: { code: "ERR_SPEND_REFUSED", txid, input }`: the node's word
+    refuses a spend (a script fails, or the transaction pays a P2SH output,
+    creates value, or spends an output not there);
+  - `data: { code: "ERR_NOT_JUDGED", cause, txid, input }`: the server did
+    not judge the spend, and refuses it: `cause` `beforeGenesis` (a coin or
+    a spend from before Genesis), `memoryBudget` or `workBudget` (a run
+    that would pass a budget), `needsTip` (a lock time or a coinbase's
+    maturity, which only a mining tip judges).
+  `txid` names the transaction whose spend it is, the subject or an
+  ancestor; `input` its input, or `null` for a rule of the whole
+  transaction.
+- **`processAction`'s local script check judges each input under the same
+  word and budgets**, by bsv-rs's one-input door, each coin's height read
+  from its stored proof. A spend it does not judge fails the action as a
+  refused script does, the request's history recording
+  `refusal.outcome: "notJudged"` in place of `invalidTx`. A parent not held
+  here is still no verdict.
 - **A payment stored at rest that the broadcaster refuses as an invalid
   transaction is failed in the monitor's pass that got the refusal**, when
   the second source says the network does not know it: the request
@@ -32,11 +58,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
 ### Added
 
 - `tests/payment_doors_agree.rs`: one payment through both doors beside the
-  node's word, for each rule; and a property over every rule at six
-  transaction versions, coins and tips on both sides of each era boundary:
-  the at-rest door's verdict is the node's word in every case.
+  node's word, for each rule, the two budgets' boundaries and a subject
+  with its own proof; and a property over every rule at six transaction
+  versions, coins and tips on both sides of each era boundary: the inline
+  door's verdict, the at-rest door's and the node's word are equal in
+  every case, and the table of differences is empty.
 - `tests/worker_beef_at_rest.mjs`: the same bytes inline and at rest in the
-  Worker runtime; the monitor's end of a refused payment at rest.
+  Worker runtime, each refusal's member; the monitor's end of a refused
+  payment at rest.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 
