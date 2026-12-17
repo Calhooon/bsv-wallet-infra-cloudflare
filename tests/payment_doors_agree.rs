@@ -33,10 +33,9 @@
 //! source for "not final is never accepted" is the stack's measure of two
 //! node clients (one holds a non-final transaction in its non-final pool,
 //! the other refuses it; neither accepts it), at a lock time equal to the
-//! next block's height. No measured case covers the
-//! coinbase depth of a hundred, the median time past for a time lock, or a
-//! lock time exactly at the tip's height being final for the next block:
-//! these rest on the rule's words.
+//! next block's height. The coinbase depth of a hundred, the median time
+//! past for a time lock, and a lock time exactly at the tip's height being
+//! final for the next block rest on the rule's words.
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::primitives::bsv::sighash::{
@@ -71,8 +70,8 @@ const MTP: u32 = 1_700_000_000;
 /// This server's stack-memory figure for both payment doors.
 const MEMORY_BUDGET: usize = 8_000_000;
 /// The stack's work figure: 2^31 units an input, and the same figure for an
-/// unproven transaction's total, anchored on the node's own bound of about
-/// one second for validating a non-standard transaction.
+/// unproven transaction's total, anchored on the node's own bound for
+/// validating a non-standard transaction.
 const STACK_WORK: u64 = 1 << 31;
 /// The work budget at the stack's figure.
 const WORK_BUDGET: WorkBudget = WorkBudget::new()
@@ -649,8 +648,7 @@ fn rows() -> Vec<Case> {
     let p = Coin::Proven(NOW);
     let mut big_number = push(&[0x01; 10_001]);
     big_number.extend_from_slice(&[0x8b, 0x75, 0x51]); // OP_1ADD OP_DROP OP_1
-                                                       // `OP_1 <9,000,000> OP_NUM2BIN OP_DROP OP_1`: one element of 9 MB, then
-                                                       // true; a few hundred bytes, so the inline door's payment figure takes it.
+                                                       // One element past the memory budget, then true.
     let mut nine_mb = vec![0x51];
     push_num(&mut nine_mb, 9_000_000);
     nine_mb.extend_from_slice(&[0x80, 0x75, 0x51]);
@@ -973,14 +971,12 @@ fn element_then_false(size: usize) -> Vec<u8> {
 // The work budget: the stack's figure at every door
 // =============================================================================
 
-/// The element the budget's rows hash: 2 MiB, so an element and its copy sit
-/// inside the memory budget, and 1,024 hashes of it are 2^31 bytes.
+/// The element the budget's rows hash: an element and its copy sit inside
+/// the memory budget.
 const HASHED: usize = 1 << 21;
 
-/// `OP_1 <2 MiB> OP_NUM2BIN`, then `OP_DUP OP_SHA256 OP_DROP` `times` times,
-/// then `OP_DROP OP_1`: `times` x 2 MiB hashed, and some 3 x `times` opcodes
-/// reached (the library's unit: one per opcode reached, plus each byte
-/// hashed).
+/// A lock that hashes [`HASHED`] `times` times, then passes (the library's
+/// unit: one per opcode reached, plus each byte hashed).
 fn hashed(times: usize) -> Vec<u8> {
     let mut lock = vec![0x51];
     push_num(&mut lock, HASHED);

@@ -735,10 +735,8 @@ fn a_transaction_carried_twice_changes_nothing() {
     }
 }
 
-/// A lock that hashes about 1.2e9 units of work and passes in every era a
-/// door runs: `OP_1 <3,999,900> OP_NUM2BIN`, then 300 times `OP_DUP
-/// OP_SHA256 OP_DROP`, then `OP_DROP OP_1`. Two of them pass a transaction's
-/// total of 2^31.
+/// A lock that passes in every era a door runs; two of them pass a
+/// transaction's total of 2^31.
 fn heavy_lock() -> Vec<u8> {
     let mut s = vec![0x51, 0x03];
     s.extend_from_slice(&3_999_900u32.to_le_bytes()[..3]);
@@ -750,10 +748,8 @@ fn heavy_lock() -> Vec<u8> {
     s
 }
 
-/// A parent over a coin proven before Chronicle, carried without its proof,
-/// with `n` outputs locked by [`heavy_lock`], and the subject spending all
-/// of them (lock time `lock_time`, every sequence `sequence`): each of the
-/// subject's inputs touches two eras.
+/// A payment whose subject spends `n` outputs locked by [`heavy_lock`]
+/// (lock time `lock_time`, every sequence `sequence`).
 fn heavy_payment(n: usize, lock_time: u32, sequence: u32) -> Built {
     let g = raw_tx(
         &[([0xA0; 32], 0, Vec::new())],
@@ -789,13 +785,9 @@ fn timed(b: &Built) -> ((V, V), std::time::Duration) {
 }
 
 /// The other readings of a transaction are inside its work budget, and run
-/// only for a payment the verifier's own pass has not refused. One heavy
-/// input costs its two readings at each door. Six heavy inputs pass the
-/// transaction's total at the second input: the verifier stops there, not
-/// judged, and no other reading runs, so the payment costs about what the
-/// one-input payment costs, never one reading per input. The same six
-/// inputs in a transaction not final are refused for that at once, no
-/// reading run.
+/// only for a payment the verifier's own pass has not refused: a
+/// transaction past its total is not judged, and one not final is refused
+/// for that, no reading run.
 #[test]
 fn the_other_readings_are_inside_the_transactions_work_budget() {
     let budget = V::NotJudged("workBudget".into());

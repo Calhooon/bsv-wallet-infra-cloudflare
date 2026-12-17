@@ -12,7 +12,7 @@
 //  4. the same payment whatever the order of its transactions on the wire, and with one of them
 //     written twice: one verdict at both doors;
 //  5. the other readings of a transaction are inside its work budget, and run only for a payment
-//     the verifier's own pass has not refused: six heavy inputs cost what one does;
+//     the verifier's own pass has not refused;
 //  6. a tip read begun before a newer root is checked and answering after it is not held: the
 //     next honest payment at the newer height is taken.
 import { readFileSync, readdirSync } from 'node:fs'
@@ -372,10 +372,7 @@ try {
     }
   }
 
-  // 5. The other readings inside the transaction's work budget. A lock that hashes about 1.2e9
-  // units and passes in every era (OP_1 <3,999,900> OP_NUM2BIN, 300 times OP_DUP OP_SHA256
-  // OP_DROP, OP_DROP OP_1); two pass a transaction's total of 2^31. A parent over a coin proven
-  // before Chronicle with n such outputs, unproven; the subject spends them all.
+  // 5. The other readings inside the transaction's work budget.
   {
     door = await boot()
     served = tipAt(980000)

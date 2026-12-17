@@ -57,10 +57,10 @@ pub const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
 /// The work figure, in the library's units (`Spend::work_spent`: one per
 /// opcode reached, plus each byte fed to a hash): 2^31 units. It is a figure
 /// of this stack's, not a constant of the node's: it is anchored on the
-/// node's own bound of about one second for validating a non-standard
-/// transaction. It holds at the doors for one input and for one
-/// transaction's total alike, so it is one figure, named once and used for
-/// both bounds of [`SCRIPT_WORK_BUDGET`]: the two cannot drift apart.
+/// node's own bound for validating a non-standard transaction. It holds at
+/// the doors for one input and for one transaction's total alike, so it is
+/// one figure, named once and used for both bounds of
+/// [`SCRIPT_WORK_BUDGET`]: the two cannot drift apart.
 pub const SCRIPT_WORK_FIGURE: u64 = 1 << 31;
 
 /// The work budget of a payment's scripts: the library's own type, with

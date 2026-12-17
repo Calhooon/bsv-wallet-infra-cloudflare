@@ -107,13 +107,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   crosses 2^31 units. The other readings run only once the verifier has
   read the whole payment and has not refused it for a reason every era
   shares (its structure, an output's shape, finality, a coinbase's depth,
-  a budget, a script whose coin has one era). The bounds hold for one
-  transaction; nothing bounds the work of a whole request across its
-  transactions. 2^31 units is a figure
+  a budget, a script whose coin has one era). The two bounds are per input
+  and per transaction. 2^31 units is a figure
   of this stack's, not a constant of the node's: it is anchored on the
-  node's own bound of about one second for validating a non-standard
-  transaction. The most an input of the stored production bundles spends
-  is 14,660 units.
+  node's own bound for validating a non-standard transaction. The most an
+  input of the stored production bundles spends is 14,660 units.
 - **A refusal carries a typed member** at both doors, beside its text,
   `-32602`, `parameter: "tx"`, so a caller tells the refusals apart by the
   member alone. The contract a client keys on is `data.code` and, for
@@ -179,8 +177,7 @@ are named by their program and their date, and the manifest then read 0.1.0.
   `unproven`** and is sent again by the monitor on each pass, whatever a
   broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
   insertion's output is listed while it waits. The same as 0.7.12
-  (`docs/DIVERGENCES.md` row 37); a held state with a bounded end comes in
-  a later release.
+  (`docs/DIVERGENCES.md` row 37).
 
 ### Added
 
@@ -218,13 +215,13 @@ are named by their program and their date, and the manifest then read 0.1.0.
   node at that height refuses; each case and each row written in every
   order of its transactions and with each written twice, and a payment of
   eleven transactions in 480 orders shuffled from a named seed, the verdict
-  never moving; and the work budget of the other readings, by time.
+  never moving; and the work budget of the other readings.
 - `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
   its limit, one read shared by concurrent payments, a silent header
   service remembered and asked again, a proof above the held tip at both
   doors, and the coin-era rows at both doors; a payment in four orders and
-  with a transaction written twice at both doors; six heavy inputs and a
-  transaction not final against one heavy input, by time; and a tip read
+  with a transaction written twice at both doors; the work budget of the
+  other readings; and a tip read
   that answers below a root checked while it was in flight.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs

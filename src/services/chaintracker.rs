@@ -487,7 +487,7 @@ impl ChainTracksProvider {
         }
     }
 
-    /// The two calls of [`Self::read_tip`], with no limit of their own.
+    /// The two calls of [`Self::read_tip`], which bounds them.
     async fn read_tip_unbounded(&self) -> std::result::Result<TipHeaders, String> {
         let tip: ChainTracksTip = self.get_value("/findChainTipHeaderHex").await?;
         let from = tip
