@@ -29,8 +29,12 @@ are named by their program and their date, and the manifest then read 0.1.0.
   txid is proven; any other, even one a BUMP carries, waits for every
   transaction it spends, and those one entry releases are placed in wire
   order; a coin's height is that of the first BUMP that carries its
-  creator. A transaction written again is one transaction, as bsv-rs keeps
-  a repeat's first copy and runs nothing again. The walk that settles them takes one
+  creator. Each transaction is placed once, where bsv-rs's verifier first
+  takes it: a copy whose entry names a BUMP that carries its txid is placed
+  proven where it is read, as the verifier folds it, even where an earlier
+  copy of it waits for a parent. A door takes a payment only where its own
+  walk placed the subject; a payment the verifier takes and the walk has
+  not placed is `ERR_NOT_JUDGED`, `cause: "other"`. The walk that settles them takes one
   step for each transaction and each input, whatever the order: the
   transactions that wait are keyed by txid, each with the count of its
   creators not yet placed, and a creator's placing wakes only those that
@@ -39,8 +43,7 @@ are named by their program and their date, and the manifest then read 0.1.0.
   the payment does not carry gives no floor; a spend of its output is
   refused by the verifier as an output not there, never taken. Two
   transactions the payment does not prove that spend one coin are refused,
-  whatever their order; so is one that spends a coin a transaction the
-  payment proves spends ahead of it. A coin
+  whatever their order. A coin
   whose interval is one era is read once, as before. One whose interval
   spans eras is read in each, by bsv-rs's one-input door at that era's
   first height, beside the stream verifier's reading in the spend's era:
@@ -261,6 +264,22 @@ are named by their program and their date, and the manifest then read 0.1.0.
   without naming it, ahead of its parent, not judged as in the usual
   order; a chain and its prefixes written again, each transaction's other
   readings run once.
+- `tests/every_form.rs`: a property over every form a payment's
+  transactions can be written in, drawn from a named seed: small sets of
+  proven roots at heights on each side of both activations and unproven
+  chains and fans over them, each output locked to pass in every era, in
+  none, or in one; each transaction written one to three times, each copy
+  naming its proof or not, now and then naming a BUMP that does not carry
+  it, a proof carried or left out, the entries in any order. Each door's
+  answer (its code, cause, transaction and input) equals its answer on the
+  usual form of what bsv-rs's verifier took the form to be (each
+  transaction once, in the order the verifier takes it, proven where it
+  proves it); a form the verifier refuses as a form is refused so at both
+  doors; each transaction's other readings run at most once; both doors
+  agree. 20,000 forms in the suite, more under `EVERY_FORM_COUNT`. And at
+  both doors, five payments in which a copy names its proof after an
+  earlier copy waits for a parent, each answered as its usual form; and a
+  walk that has not placed the subject, not judged.
 - `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
   its limit, one read shared by concurrent payments, a silent header
   service remembered and asked again, a proof above the held tip at both
@@ -271,7 +290,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
   written child first at both doors and a subject whose every input is
   read in both eras; and at both doors a transaction a BUMP carries
   written without naming it ahead of its parent, and a chain with its
-  prefixes written again, read once.
+  prefixes written again, read once; and five payments in which a copy
+  names its proof after an earlier copy waits for a parent, each answered
+  at both doors as its usual form.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 

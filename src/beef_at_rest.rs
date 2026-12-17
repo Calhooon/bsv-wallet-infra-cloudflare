@@ -644,9 +644,10 @@ enum Claim {
     /// The entry names a BUMP that carries its txid, and it is not of the
     /// 64-byte length: the payment proves it, and its scripts are not run.
     Proven,
-    /// The entry names no BUMP, or names one for a transaction of the
-    /// 64-byte length (its path is set aside): the transaction is unproven
-    /// and waits for every creator it spends, even where a BUMP carries it.
+    /// The entry names no BUMP (as the decoder reads the entry of a
+    /// transaction of the 64-byte length: its path is set aside): the
+    /// transaction is unproven and waits for every creator it spends, even
+    /// where a BUMP carries it.
     Unproven,
     /// The entry names a BUMP the payment does not hold, or one that does not
     /// carry its txid: the verifier refuses the payment there.
@@ -672,9 +673,12 @@ enum Claim {
 /// carry its txid ends the walk, where the verifier refuses the payment. A
 /// coin's height is the first BUMP that carries its creator, as the
 /// verifier reads it, whether or not the creator's entry names it. A
-/// transaction written again is placed once: a copy of a transaction still
-/// placed or waiting is not taken, and nor is one whose outputs are all spent
-/// where a copy could otherwise be placed again ([`Live::again`]). The walk
+/// transaction written again is placed once: a copy of a placed transaction
+/// is not taken, nor one whose outputs are all spent where a copy could
+/// otherwise be placed again ([`Live::again`]); a copy of a waiting
+/// transaction whose entry proves it places it proven there, and it waits no
+/// more, as the verifier folds it. A door takes a payment only where the
+/// walk placed the subject ([`Tee::settle`]). The walk
 /// does one step of work for each transaction and each of its inputs,
 /// whatever the order: the transactions that wait are keyed by txid, each
 /// with the count of its creators not yet placed, and a creator's placing
@@ -734,9 +738,52 @@ struct Tee<'s, 'h, S, H> {
     named: u64,
     /// The source has said it has no more bytes.
     ended: bool,
+    /// The walk has placed the subject.
+    reached: bool,
 }
 
-impl<S, H: HeaderService> Tee<'_, '_, S, H> {
+impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
+    fn new(
+        inner: &'s mut S,
+        headers: Option<&'h H>,
+        named: u64,
+        roots: Roots,
+        tip_from: TipFrom,
+        tip: std::sync::Arc<std::sync::Mutex<Option<Option<ChainTip>>>>,
+    ) -> Self {
+        Tee {
+            inner,
+            decoder: BeefDecoder::new(),
+            watching: true,
+            subject: None,
+            bumps: Vec::new(),
+            proofs: HashMap::new(),
+            carried: HashSet::new(),
+            asked: 0,
+            highest: None,
+            headers,
+            roots,
+            tip_from,
+            tip,
+            decoded: Vec::new(),
+            held: HashMap::new(),
+            wakes: HashMap::new(),
+            released: BTreeSet::new(),
+            live: HashMap::new(),
+            spent: HashSet::new(),
+            coins: HashMap::new(),
+            walked: Vec::new(),
+            ready: Vec::new(),
+            worst: None,
+            chain: bsv_sdk::block::ChainParams::mainnet(),
+            stopped: None,
+            read: 0,
+            named,
+            ended: false,
+            reached: false,
+        }
+    }
+
     fn watch(&mut self, mut input: &[u8]) {
         while self.watching {
             match self.decoder.next(&mut input) {
@@ -867,10 +914,11 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
     }
 
     /// What an entry naming `bump_index` claims of its proof, in the
-    /// library's order: no BUMP named, unproven; a BUMP the payment does not
-    /// hold, or one that does not carry the txid, false; a 64-byte
-    /// transaction's, set aside (unproven); otherwise proven.
-    fn claim(&self, txid: &Hash32, body: &TxBody, bump_index: Option<u64>) -> Claim {
+    /// library's order: no BUMP named, unproven (the decoder names none for a
+    /// 64-byte transaction, whose path is set aside); a BUMP the payment does
+    /// not hold, or one that does not carry the txid, false; otherwise
+    /// proven.
+    fn claim(&self, txid: &Hash32, bump_index: Option<u64>) -> Claim {
         let Some(index) = bump_index else {
             return Claim::Unproven;
         };
@@ -878,22 +926,24 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
             .ok()
             .filter(|i| *i < self.bumps.len())
             .is_some_and(|i| self.carried.contains(&(*txid, i)));
-        if !carried {
-            Claim::False
-        } else if bump_proves_subject(&body.raw, true) {
+        if carried {
             Claim::Proven
         } else {
-            Claim::Unproven
+            Claim::False
         }
     }
 
-    /// Take one decoded transaction: a transaction placed with an output
-    /// left, held, or placed with its outputs spent where a copy could be
+    /// Take one decoded transaction, its entry's claim read first, as the
+    /// verifier reads it: one whose entry's proof is false ends the walk,
+    /// where the verifier refuses the payment; a transaction placed with an
+    /// output left, or placed with its outputs spent where a copy could be
     /// placed again ([`Tee::spent`]), is the same bytes again, and is not
-    /// taken twice; one whose entry's proof is false ends the walk, where the
-    /// verifier refuses the payment; one its entry proves, or whose every
-    /// creator is placed with an output left, is placed; any other is held,
-    /// counted against each creator it waits on.
+    /// taken twice; a copy of a held transaction is not taken unless its
+    /// entry proves it, and then the transaction is placed proven here and
+    /// waits no more, as the verifier folds it where that entry is read; one
+    /// its entry proves, or whose every creator is placed with an output
+    /// left, is placed; any other is held, counted against each creator it
+    /// waits on.
     fn admit(
         &mut self,
         offset: u64,
@@ -902,16 +952,21 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
         bump_index: Option<u64>,
         spend: u32,
     ) {
-        if self.live.contains_key(&txid)
-            || self.held.contains_key(&txid)
-            || self.spent.contains(&txid)
-        {
-            return;
-        }
-        let claim = self.claim(&txid, &body, bump_index);
+        let claim = self.claim(&txid, bump_index);
         if claim == Claim::False {
             self.watching = false;
             return;
+        }
+        if self.live.contains_key(&txid) || self.spent.contains(&txid) {
+            return;
+        }
+        if self.held.contains_key(&txid) {
+            if claim != Claim::Proven {
+                return;
+            }
+            // Its creators' placing finds it waiting no more; once placed it
+            // is live or spent, so it is never held or placed again.
+            self.held.remove(&txid);
         }
         if claim == Claim::Unproven {
             let mut creators: HashSet<Hash32> = HashSet::new();
@@ -982,6 +1037,9 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
                     inputs: unsettled,
                 });
             }
+        }
+        if self.decoder.subject() == Some(txid) {
+            self.reached = true;
         }
         let creator = match self.proven_at(&txid, &body) {
             Some(h) => coin_era::Creator::Proven(h),
@@ -1105,6 +1163,26 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
     ) -> Result<Vec<(u64, Hash32)>, AtRestError> {
         let (_, _, spend_era) = self.spend();
         let (u, others, stream_pass) = match &judged {
+            // A door takes a payment only where its own walk reached the
+            // subject, as the verifier did: otherwise the payment is not
+            // judged. (A transaction still waiting for a creator at the
+            // stream's end is refused by the verifier, and that refusal
+            // stands.)
+            Ok(_) if !self.reached || !self.watching => {
+                return Err(AtRestError::NotJudged {
+                    offset: 0,
+                    txid: self
+                        .decoder
+                        .subject()
+                        .map(|t| display_hex(&t))
+                        .unwrap_or_default(),
+                    input: None,
+                    cause: "the walk of the payment's transactions did not place the subject \
+                            the verifier took"
+                        .to_string(),
+                    word: node_word::OTHER,
+                });
+            }
             Ok(_) => {
                 let mut walked = std::mem::take(&mut self.ready);
                 walked.append(&mut self.walked);
@@ -1527,36 +1605,7 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
 ) -> Result<AtRestReading, AtRestError> {
     let tip = std::sync::Arc::new(std::sync::Mutex::new(None));
     let tracker = WhileStreaming(tip.clone());
-    let mut tee = Tee {
-        inner: source,
-        decoder: BeefDecoder::new(),
-        watching: true,
-        subject: None,
-        bumps: Vec::new(),
-        proofs: HashMap::new(),
-        carried: HashSet::new(),
-        asked: 0,
-        highest: None,
-        headers,
-        roots,
-        tip_from,
-        tip,
-        decoded: Vec::new(),
-        held: HashMap::new(),
-        wakes: HashMap::new(),
-        released: BTreeSet::new(),
-        live: HashMap::new(),
-        spent: HashSet::new(),
-        coins: HashMap::new(),
-        walked: Vec::new(),
-        ready: Vec::new(),
-        worst: None,
-        chain: bsv_sdk::block::ChainParams::mainnet(),
-        stopped: None,
-        read: 0,
-        named,
-        ended: false,
-    };
+    let mut tee = Tee::new(source, headers, named, roots, tip_from, tip);
     // The verifier takes the chain's parameters from the word and the tip
     // from the tracker: the one the reading took.
     let judged = judge_with(&mut tee, &NodeWord::at(None), &tracker).await;
@@ -1931,6 +1980,37 @@ mod tests {
     #[test]
     fn the_payment_doors_judge_under_the_memory_budget() {
         assert_eq!(crate::node_word::SCRIPT_MEMORY_BUDGET, 8_000_000);
+    }
+
+    /// A door takes a payment only where its own walk reached the subject:
+    /// a walk the verifier's acceptance finds without the subject placed
+    /// answers not judged (`other`), never a taking.
+    #[test]
+    fn a_walk_that_has_not_placed_the_subject_is_not_judged() {
+        use super::{node_word, AtRestError, HeaderService, Roots, SliceSource, Tee, TipFrom};
+        struct NoHeaders;
+        impl HeaderService for NoHeaders {
+            async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        let mut source = SliceSource(&[]);
+        let tip = std::sync::Arc::new(std::sync::Mutex::new(Some(None)));
+        let mut tee: Tee<'_, '_, _, NoHeaders> = Tee::new(
+            &mut source,
+            None,
+            0,
+            Roots::Checked,
+            TipFrom::Held(None),
+            tip,
+        );
+        assert!(!tee.reached);
+        match tee.settle(Ok(Vec::new())) {
+            Err(AtRestError::NotJudged {
+                word, input: None, ..
+            }) => assert_eq!(word, node_word::OTHER),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

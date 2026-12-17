@@ -20,7 +20,10 @@
 //     read in both eras reads its transaction once;
 //  8. a transaction a BUMP carries, written without naming it, waits for its parent as the
 //     library's verifier waits: the same set written in the usual order, the same verdict at both
-//     doors; and a transaction written again after its coins are spent is read once.
+//     doors; and a transaction written again after its coins are spent is read once;
+//  9. a copy naming its proof, of a transaction whose earlier copy waits for a parent: five
+//     payments, each answered at both doors as its usual form (each transaction once, where the
+//     library's verifier takes it, proven where it proves it).
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -490,11 +493,9 @@ try {
     }
   }
 
-  // 8b. A transaction written again after its coins are spent is read once: a coin proven before
-  // Chronicle with two outputs; U1 spends the first, its output locked by a lock that hashes 4 MB
-  // forty times (passing in both eras); U2 to U10 a chain over it, the subject over U10. Written
-  // once, and with the prefixes U1..Uk written again after it (k from 10 down to 2): U2's coin is
-  // read in both eras, once, so the repeats cost about what the bytes written once cost.
+  // 8b. A transaction written again after its coins are spent is read once: a chain over a coin
+  // proven before Chronicle, written once and with its prefixes written again after it, is taken
+  // at both doors, each transaction's other readings run at most once.
   {
     door = await boot()
     served = tipAt(980000)
@@ -521,6 +522,74 @@ try {
         assert.equal(twice, 'taken')
         assert.ok(msAgain < msOnce * 2, `again ${msAgain} ms, once ${msOnce} ms`)
       })
+    }
+  }
+
+  // 9. A copy naming its proof, of a transaction whose earlier copy waits for a parent. Each
+  // payment is built afresh (its own coins and heights), written in the form and in its usual
+  // form, at both doors.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    const OLDER_ONLY = Buffer.from([0x00, 0x63, 0x65, 0x68, 0x51])
+    const fill = n => Buffer.concat([Buffer.from([0x00, 0x6a, 0x4e]), u32(n), Buffer.alloc(n)])
+    let h = 0
+    // The first output 1000, any other none.
+    const outs = locks => locks.map((l, k) => [k === 0 ? 1000 : 0, l])
+    const root = (height, locks) => ({ raw: tx([[nowhere(), 0, Buffer.alloc(0)]], outs(locks)), height })
+    const over = (prevs, locks, height) => ({ raw: tx(prevs.map(([p, v]) => [hash(p.raw), v, Buffer.alloc(0)]), outs(locks)), height })
+    const un = e => ({ ...e, unnamed: true })
+    const cases = {
+      // P proven; Q over it, a newer-only lock; X mined after Chronicle over Q; S over X.
+      '(a)': () => {
+        h++
+        const p = root(900000 + h, [OP_TRUE]); const q = over([[p, 0]], [NEWER_ONLY])
+        const x = over([[q, 0]], [OP_TRUE], 950000 + h); const s = subjectOf(x.raw)
+        return [[p, un(x), x, q, s], [p, x, q, s], s, 'taken']
+      },
+      // P proven; Q over it, large; X proven over Q; C over X, an older-only lock; S over C.
+      '(b)': () => {
+        h++
+        const p = root(899000 + h, [OP_TRUE]); const q = over([[p, 0]], [OP_TRUE, fill(150000)])
+        const x = over([[q, 0]], [OP_TRUE], 900000 + h); const c = over([[x, 0]], [OLDER_ONLY])
+        const s = subjectOf(c.raw)
+        return [[p, un(x), x, c, s, q], [p, x, c, s, q], s, 'ERR_NOT_JUDGED coinEraUnsettled']
+      },
+      // G proven; Q over it, a newer-only lock; the subject mined after Chronicle over Q.
+      A: () => {
+        h++
+        const g = root(700000 + h, [OP_TRUE]); const q = over([[g, 0]], [NEWER_ONLY])
+        const s = { ...subjectOf(q.raw), height: 945001 + h }
+        return [[un(s), s, q, g], [s, g, q], s, 'taken']
+      },
+      // Q proven, large; X proven over Q; U over X, an older-only lock; S over U.
+      B: () => {
+        h++
+        const q = root(690000 + 2 * h, [OP_TRUE, fill(70000)]); const x = over([[q, 0]], [OP_TRUE], 690001 + 2 * h)
+        const u = over([[x, 0]], [OLDER_ONLY]); const s = subjectOf(u.raw)
+        return [[un(x), x, u, s, q], [x, u, s, q], s, 'ERR_NOT_JUDGED coinEraUnsettled']
+      },
+      // Q proven; X proven over Q; Y over the same output; U over X, a newer-only lock; S over U and Y.
+      C: () => {
+        h++
+        const q = root(680000 + 2 * h, [OP_TRUE]); const x = over([[q, 0]], [OP_TRUE], 680001 + 2 * h)
+        const y = over([[q, 0]], [OP_TRUE, OP_TRUE]); const u = over([[x, 0]], [NEWER_ONLY])
+        const s = { raw: tx([[hash(u.raw), 0, Buffer.alloc(0)], [hash(y.raw), 0, Buffer.alloc(0)]], [[1000 - (++marker % 900), OP_TRUE]]) }
+        return [[y, un(x), x, u, s, q], [x, u, q, y, s], s, 'ERR_NOT_JUDGED coinEraUnsettled']
+      },
+    }
+    for (const [name, make] of Object.entries(cases)) {
+      for (const form of ['inline', 'at rest']) {
+        const [wire, , s, expected] = make()
+        const [, usual, su] = make()
+        const v = await door(form, wire, s)
+        const u = await door(form, usual, su)
+        console.log(`  ${name}, ${form}: ${v}; its usual form: ${u}`)
+        await check(`9 ${name}, ${form}: as its usual form (${expected})`, async () => {
+          assert.equal(u, expected)
+          assert.equal(v, u)
+        })
+      }
     }
   }
 } finally {
