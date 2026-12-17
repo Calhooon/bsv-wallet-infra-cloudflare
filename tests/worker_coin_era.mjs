@@ -14,7 +14,10 @@
 //  5. the other readings of a transaction are inside its work budget, and run only for a payment
 //     the verifier's own pass has not refused;
 //  6. a tip read begun before a newer root is checked and answering after it is not held: the
-//     next honest payment at the newer height is taken.
+//     next honest payment at the newer height is taken;
+//  7. the walk of a payment is one step a transaction and an input whatever their order: a chain
+//     written every child ahead of its parent, at both doors; and a subject whose inputs are each
+//     read in both eras reads its transaction once.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -388,12 +391,12 @@ try {
     const [six, msSix] = await timed(() => door('at rest', heavyPayment(6)))
     const [late, msLate] = await timed(() => door('at rest', heavyPayment(6, 990000, 0xfffffffe)))
     console.log(`  one heavy input: ${one} in ${msOne} ms; six: ${six} in ${msSix} ms; six, not final: ${late} in ${msLate} ms`)
-    await check('5a one heavy input: taken', async () => assert.equal(one, 'taken'))
-    await check('5b six heavy inputs pass the total at the second: not judged, at about the cost of one', async () => {
+    await check('5a an input inside the budget: taken', async () => assert.equal(one, 'taken'))
+    await check('5b a transaction past its total: not judged, its other readings stopped with it', async () => {
       assert.equal(six, 'ERR_NOT_JUDGED workBudget')
       assert.ok(msSix < msOne * 2, `six ${msSix} ms, one ${msOne} ms`)
     })
-    await check('5c six heavy inputs in a transaction not final: refused for that at once', async () => {
+    await check('5c a transaction not final: refused for that, no other reading run', async () => {
       assert.equal(late, 'ERR_NOT_FINAL')
       assert.ok(msLate < msOne / 2, `not final ${msLate} ms, one heavy input ${msOne} ms`)
     })
@@ -426,6 +429,35 @@ try {
       assert.equal(vb, 'taken')
       assert.equal(vc, 'taken')
     })
+  }
+
+  // 7. A chain of unproven transactions over a coin proven after Chronicle, written every child
+  // ahead of its parent (WALK_LINKS links), at both doors; a subject spending every output of an
+  // unproven parent over a coin proven before Chronicle (WIDE_INPUTS inputs), at rest.
+  {
+    const links = Number(process.env.WALK_LINKS || 6000)
+    const inputs = Number(process.env.WIDE_INPUTS || 4000)
+    door = await boot()
+    served = tipAt(990000)
+    const childFirst = () => {
+      const p = parentAt(960000 + (++marker % 1000))
+      const chain = []
+      let prev = p
+      for (let i = 0; i < links; i++) { const t = { raw: tx([[hash(prev.raw), 0, Buffer.alloc(0)]], [[1000, OP_TRUE]]) }; chain.push(t); prev = t }
+      return [[p, ...chain.reverse()], prev]
+    }
+    for (const form of ['inline', 'at rest']) {
+      const [wire, subject] = childFirst()
+      const [v, ms] = await timed(() => door(form, wire, subject))
+      console.log(`  ${links} links written child first, ${form}: ${v} in ${ms} ms`)
+      await check(`7a a chain written child first, ${form}: taken`, async () => assert.equal(v, 'taken'))
+    }
+    const g = parentAt(700000 + (++marker % 1000))
+    const u = { raw: tx([[hash(g.raw), 0, Buffer.alloc(0)]], Array.from({ length: inputs }, () => [0, OP_TRUE])) }
+    const x = { raw: tx(Array.from({ length: inputs }, (_, v) => [hash(u.raw), v, Buffer.alloc(0)]), [[0, OP_TRUE]]) }
+    const [v, ms] = await timed(() => door('at rest', [g, u, x]))
+    console.log(`  ${inputs} inputs read in both eras, at rest: ${v} in ${ms} ms`)
+    await check('7b a subject whose every input is read in both eras, at rest: taken', async () => assert.equal(v, 'taken'))
   }
 } finally {
   for (const mf of instances) await mf.dispose()

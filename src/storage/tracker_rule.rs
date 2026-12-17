@@ -62,24 +62,32 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
         return None;
     }
     let mut total = 0;
+    // Every input is read: one this server does not judge is kept as the
+    // answer, and the inputs after it are still run, so a failing script at
+    // any coin whose proof is held ends the action.
+    let mut not_judged: Option<ScriptRefusal> = None;
     for (vin, coin) in coins.iter().enumerate() {
-        let satoshis = coin.output.satoshis?;
+        let Some(satoshis) = coin.output.satoshis else {
+            return not_judged;
+        };
         let Some(proven_height) = coin.proven_height else {
-            return Some(ScriptRefusal::NotJudged {
+            not_judged.get_or_insert(ScriptRefusal::NotJudged {
                 input: vin,
                 not_judged: NotJudged {
                     cause: COIN_ERA_UNSETTLED,
                     detail: "no proof of the coin is held: its era is not known".into(),
                 },
             });
+            continue;
         };
         let rules = match word.input_rules(Some(proven_height)) {
             Ok(rules) => rules,
-            Err(not_judged) => {
-                return Some(ScriptRefusal::NotJudged {
+            Err(n) => {
+                not_judged.get_or_insert(ScriptRefusal::NotJudged {
                     input: vin,
-                    not_judged,
-                })
+                    not_judged: n,
+                });
+                continue;
             }
         };
         let lock = coin.output.locking_script.to_binary();
@@ -90,26 +98,27 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
                     u32::try_from(vin).ok()?,
                     done.work_spent,
                 );
+                // Past the transaction's total no later input is run.
                 if let Err(cause) = charged {
-                    return Some(ScriptRefusal::NotJudged {
+                    return not_judged.or(Some(ScriptRefusal::NotJudged {
                         input: vin,
                         not_judged: NotJudged::of(&cause),
-                    });
+                    }));
                 }
             }
             Err(InputRefusal::Invalid(e)) => {
                 return Some(ScriptRefusal::Fails(format!("input {vin}: {}", e.message)))
             }
             Err(InputRefusal::Declined(e)) => {
-                return Some(ScriptRefusal::NotJudged {
+                return not_judged.or(Some(ScriptRefusal::NotJudged {
                     input: vin,
                     not_judged: NotJudged::of_budget(e.resource_limit, e.message.clone()),
-                })
+                }))
             }
-            Err(_) => return None,
+            Err(_) => return not_judged,
         }
     }
-    None
+    not_judged
 }
 
 /// The judgment of a transaction `processAction` is about to send, before

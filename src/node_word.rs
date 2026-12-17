@@ -210,6 +210,9 @@ thread_local! {
     /// The highest height this isolate has seen confirmed: a root the
     /// header client checked, or a tip it read.
     static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// When the newest read that has answered began (ms since epoch): only
+    /// a read begun at or after it changes the held tip or the silence.
+    static ANSWERED: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) };
 }
 
 /// How often a request waiting on another request's read looks for its
@@ -300,6 +303,7 @@ pub fn forget_tip() {
     HELD_TIP.with(|held| *held.borrow_mut() = None);
     SEEN.with(|seen| seen.set(0));
     SILENT_SINCE.with(|s| *s.borrow_mut() = None);
+    ANSWERED.with(|a| a.set(i64::MIN));
 }
 
 /// `tip`, never below `highest`, the highest checked height a payment
@@ -326,7 +330,9 @@ pub fn no_older_than(tip: Option<ChainTip>, highest: Option<u32>) -> Option<Chai
 /// made). A read in flight longer than twice the limit is not waited on
 /// (its request may have ended without answering). `None` when the header
 /// service does not answer or its headers do not make a tip ([`tip_of`]).
-/// A failed read's silence is counted from when it ended. A tip is never
+/// A failed read's silence is counted from when it ended. Only a read begun
+/// at or after the newest read to answer changes the held tip or the
+/// silence: a read that ends late changes neither. A tip is never
 /// below the highest height this isolate has seen confirmed
 /// ([`saw_header_at`]): a read that answers below it (one begun before a
 /// newer root was checked) is not held, and its answer is lifted to that
@@ -367,14 +373,25 @@ pub async fn mining_tip<H: HeaderService>(
     READING.with(|r| *r.borrow_mut() = Some(reader.0.clone()));
     let read = headers.tip_headers().await.ok().and_then(|t| tip_of(&t));
     let seen = SEEN.with(std::cell::Cell::get);
-    let current = read.filter(|t| t.height >= seen);
-    HELD_TIP.with(|held| *held.borrow_mut() = current.map(|tip| (tip, now)));
-    if let Some(t) = current {
-        SEEN.with(|s| s.set(s.get().max(t.height)));
+    // A read that began before the newest one to answer changes nothing
+    // held: neither the tip that read holds nor its silence.
+    let newest = ANSWERED.with(|a| {
+        let newest = now >= a.get();
+        if newest {
+            a.set(now);
+        }
+        newest
+    });
+    if newest {
+        let current = read.filter(|t| t.height >= seen);
+        HELD_TIP.with(|held| *held.borrow_mut() = current.map(|tip| (tip, now)));
+        if let Some(t) = current {
+            SEEN.with(|s| s.set(s.get().max(t.height)));
+        }
+        let ended = clock();
+        SILENT_SINCE.with(|s| *s.borrow_mut() = if read.is_none() { Some(ended) } else { None });
     }
     let tip = no_older_than(read, (seen > 0).then_some(seen));
-    let ended = clock();
-    SILENT_SINCE.with(|s| *s.borrow_mut() = if read.is_none() { Some(ended) } else { None });
     reader.answer(tip);
     tip
 }
@@ -686,6 +703,60 @@ mod tests {
         let next = block_on(mining_tip(&held, || 1_000));
         assert_eq!(next.map(|t| t.height), Some(H + 1), "the next payment");
         assert_eq!(held.asked.get(), 2, "the older tip was not held");
+        forget_tip();
+    }
+
+    /// A header service whose first read waits until released and then
+    /// fails; every later read answers at once.
+    struct LateFailure {
+        answer: TipHeaders,
+        asked: Cell<u32>,
+        open: std::rc::Rc<Cell<bool>>,
+    }
+
+    impl HeaderService for LateFailure {
+        async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn tip_headers(&self) -> Result<TipHeaders, String> {
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() == 1 {
+                Until(self.open.clone()).await;
+                return Err("no answer".to_string());
+            }
+            Ok(self.answer.clone())
+        }
+    }
+
+    /// A read that fails after a newer read has answered changes nothing
+    /// held: the newer tip stays held and no silence begins.
+    #[test]
+    fn a_read_that_fails_late_leaves_a_newer_tip_held() {
+        forget_tip();
+        let open = std::rc::Rc::new(Cell::new(false));
+        let late = LateFailure {
+            answer: chain([5; 11]),
+            asked: Cell::new(0),
+            open: open.clone(),
+        };
+        let past = 2 * TIP_READ_LIMIT_MS as i64 + 500;
+        let (old, newer) = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let old = mining_tip(&late, || 0);
+                let newer = async {
+                    let tip = mining_tip(&late, || past).await;
+                    open.set(true);
+                    tip
+                };
+                futures_util::join!(old, newer)
+            });
+        assert_eq!(old, None, "the late read has no tip");
+        assert_eq!(newer, Some(ChainTip::new(H, 5)));
+        let next = block_on(mining_tip(&late, || past + 100));
+        assert_eq!(next, Some(ChainTip::new(H, 5)), "the newer tip is held");
+        assert_eq!(late.asked.get(), 2, "nothing asked again");
         forget_tip();
     }
 

@@ -26,9 +26,15 @@ are named by their program and their date, and the manifest then read 0.1.0.
   one. Floors and readings are settled from every transaction the payment
   carries, whatever their order on the wire: a transaction written ahead
   of its parent is read as written after it, and one written twice is one
-  transaction, as bsv-rs reads it. A creator the payment does not carry
-  gives no floor; a spend of its output is refused by the verifier as an
-  output not there, never taken. A coin
+  transaction, as bsv-rs reads it. The walk that settles them takes one
+  step for each transaction and each input, whatever the order: the
+  transactions that wait are keyed by txid, each with the count of its
+  creators not yet placed, and a creator's placing wakes only those that
+  wait on it. Whether the subject is proven is, at both doors, whether a
+  checked BUMP carries its txid, whichever copy of it names one. A creator
+  the payment does not carry gives no floor; a spend of its output is
+  refused by the verifier as an output not there, never taken; so is a
+  second spend of one coin within the payment, whatever the order. A coin
   whose interval is one era is read once, as before. One whose interval
   spans eras is read in each, by bsv-rs's one-input door at that era's
   first height, beside the stream verifier's reading in the spend's era:
@@ -77,7 +83,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
   most that limit by the clock; a read that ends
   with no tip is remembered for `node_word::TIP_SILENT_MS` (10,000 ms), in
   which no payment asks again and every payment meets the header service
-  as silent; no tip past its age is ever kept. A tip that lags judges a lock time and a coinbase's depth
+  as silent; no tip past its age is ever kept. Only a read begun at or
+  after the newest read to answer changes the held tip or the silence: a
+  read that ends late leaves a newer held tip held. A tip that lags judges a lock time and a coinbase's depth
   more strictly, never less. When the header service does not answer, or
   answers fewer than eleven linked headers, there is no tip: a payment with
   lock time 0 or every sequence final and no coinbase spend is judged as
@@ -100,15 +108,18 @@ are named by their program and their date, and the manifest then read 0.1.0.
   together pass 2^31 units is stopped after the input that crosses it; either
   is refused `ERR_NOT_JUDGED`, `cause: "workBudget"`, naming the transaction
   and that input, never as invalid and never taken. Each other reading of a
-  coin's era is bounded the same way: one reading of a transaction, its
+  coin's era is bounded the same way: one reading of a transaction, read
+  once and shared by its inputs as the verifier's own pass shares it, its
   inputs charged in order to one total under both bounds. So one
   transaction costs at most two passes (the spend's era, and the one older
   era its coins' intervals can touch), each stopped after the input that
-  crosses 2^31 units. The other readings run only once the verifier has
-  read the whole payment and has not refused it for a reason every era
-  shares (its structure, an output's shape, finality, a coinbase's depth,
-  a budget, a script whose coin has one era). The two bounds are per input
-  and per transaction. 2^31 units is a figure
+  crosses 2^31 units. The other readings of a transaction run only once
+  the verifier has read past it without a refusal, and a payment the
+  verifier refuses for a reason every era shares (its structure, an
+  output's shape, an amount, finality, a coinbase's depth, a budget, a
+  script whose coin has one era) keeps that refusal: only a failing script
+  at an input whose coin's era is not settled is settled by its other
+  readings. The two bounds are per input and per transaction. 2^31 units is a figure
   of this stack's, not a constant of the node's: it is anchored on the
   node's own bound for validating a non-standard transaction. The most an
   input of the stored production bundles spends is 14,660 units.
@@ -166,9 +177,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
   delayed action, or none stored), `processAction` ends the caller's own
   action only for a coin whose proof it holds: each input is checked by
   bsv-rs's one-input door under the same word and budgets, against the
-  caller's own stored parent and that parent's stored proof. A coin proven
-  at or after Genesis whose script fails there fails the action and
-  releases its inputs. A coin with no stored proof has no known era (it
+  caller's own stored parent and that parent's stored proof, every input
+  read. A coin proven at or after Genesis whose script fails there fails
+  the action and releases its inputs, whatever inputs come before it. A coin with no stored proof has no known era (it
   may be from before Genesis), so it is not judged: the action is sent as
   any other and the network judges it, nothing marked failed or invalid
   and no refusal recorded; the same for a coin proven before Genesis and
@@ -205,7 +216,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   its coin's stored proof is after Genesis; a pay-to-public-key-hash spend
   of a coin with no stored proof queued.
 - `tests/tracker_rule.rs`: the one-input check of a failing script by the
-  coin's stored proof: none, before Genesis and after Genesis.
+  coin's stored proof: none, before Genesis and after Genesis; and a
+  failing script after a coin with no stored proof.
 - `tests/coin_era_doors.rs`: the rule for a coin's era on every row of the
   stack's coin-era vectors (`tests/fixtures/coin-era-vectors.json`), and
   those rows through both doors; an unproven parent over old coins with a
@@ -216,13 +228,22 @@ are named by their program and their date, and the manifest then read 0.1.0.
   order of its transactions and with each written twice, and a payment of
   eleven transactions in 480 orders shuffled from a named seed, the verdict
   never moving; and the work budget of the other readings.
+- `tests/payment_walk.rs`: at both doors, a chain written every child
+  ahead of its parent, taken, its walk growing with the chain's length
+  alone; a subject whose every input is read in both eras, taken, its
+  readings growing with the inputs alone; an amount out of range at an
+  input whose coin's era is not settled, refused; a subject carried twice
+  in each order, proven alike at both doors; two transactions spending
+  one coin, refused in every order.
 - `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
   its limit, one read shared by concurrent payments, a silent header
   service remembered and asked again, a proof above the held tip at both
   doors, and the coin-era rows at both doors; a payment in four orders and
   with a transaction written twice at both doors; the work budget of the
-  other readings; and a tip read
-  that answers below a root checked while it was in flight.
+  other readings; a tip read
+  that answers below a root checked while it was in flight; and a chain
+  written child first at both doors and a subject whose every input is
+  read in both eras.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 

@@ -34,7 +34,7 @@
 //! copy. An abuse bound (a caller reads its own payments and nothing else),
 //! never a size.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 
 use bsv_sdk::transaction::beef_stream::SpendRefusal;
@@ -607,8 +607,16 @@ impl Unsettled {
 /// other readings.
 struct Walked {
     txid: Hash32,
-    raw: Vec<u8>,
+    raw: Box<[u8]>,
     inputs: Vec<Unsettled>,
+}
+
+/// A transaction that waits for its creators: how many of them are not yet
+/// placed.
+struct Held {
+    offset: u64,
+    body: TxBody,
+    missing: usize,
 }
 
 /// A creator the walk has placed: what a floor reads of it, and which of
@@ -631,18 +639,24 @@ struct Live {
 /// The walk places each transaction as the library folds it: one the
 /// payment does not prove waits until every creator it spends is placed,
 /// whatever their order on the wire, so each floor is read from the whole of
-/// its ancestry; a transaction written twice is placed once. An input whose
-/// coin's interval touches more than one era has its other readings run
-/// only once the verifier has read two chunks past its transaction, or at
-/// the end once the verifier has accepted the payment ([`Tee::settle`]):
+/// its ancestry; a transaction written twice spends nothing twice. The walk
+/// does one step of work for each transaction and each of its inputs,
+/// whatever the order: the transactions that wait are keyed by txid, each
+/// with the count of its creators not yet placed, and a creator's placing
+/// wakes only the transactions that wait on it. An input whose coin's
+/// interval touches more than one era has its other readings run only once
+/// the verifier has read two chunks past its transaction without a refusal,
+/// or at the end once the verifier has taken the payment ([`Tee::settle`]):
 /// never for a transaction the verifier has refused.
 struct Tee<'s, 'h, S, H> {
     inner: &'s mut S,
     decoder: BeefDecoder,
     watching: bool,
-    subject: Option<(Hash32, TxBody, bool)>,
-    /// Each BUMP's offset, height, root and the txids it proves.
-    bumps: Vec<(u64, u64, Hash32, Vec<Hash32>)>,
+    subject: Option<(Hash32, TxBody)>,
+    /// Each BUMP's offset, height and root.
+    bumps: Vec<(u64, u64, Hash32)>,
+    /// The height of the first BUMP that carries each txid.
+    proofs: HashMap<Hash32, u64>,
     /// How many BUMPs have been asked of the header service.
     asked: usize,
     /// The greatest checked height.
@@ -652,18 +666,22 @@ struct Tee<'s, 'h, S, H> {
     tip_from: TipFrom,
     /// The judgment's tip, once taken; shared with the verifier's tracker.
     tip: std::sync::Arc<std::sync::Mutex<Option<Option<ChainTip>>>>,
-    /// Transactions decoded and not yet placed.
+    /// Transactions decoded and not yet placed, in wire order.
     decoded: Vec<(u64, Hash32, TxBody)>,
-    /// Transactions that wait for a creator not yet placed.
-    waiting: Vec<(u64, Hash32, TxBody)>,
+    /// Transactions that wait for a creator not yet placed, by txid.
+    held: HashMap<Hash32, Held>,
+    /// For each creator not yet placed, the transactions that wait on it.
+    wakes: HashMap<Hash32, Vec<Hash32>>,
+    /// Held transactions whose every creator is placed, in that order.
+    released: VecDeque<Hash32>,
     /// The creators placed with an output not yet spent.
     live: HashMap<Hash32, Live>,
     /// The outputs of each unproven creator whose interval touches more than
     /// one era, until spent.
     coins: HashMap<(Hash32, u32), (u64, Vec<u8>)>,
-    /// Placed transactions waiting for their other readings: placed during
-    /// the last chunk, and during the one before it.
-    fresh: Vec<Walked>,
+    /// Placed transactions whose unsettled inputs wait for their other
+    /// readings: placed during the last chunk, and during the one before it.
+    walked: Vec<Walked>,
     ready: Vec<Walked>,
     /// The first input, in txid order, whose readings did not take it.
     worst: Option<(Unsettled, Others)>,
@@ -681,21 +699,21 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
         while self.watching {
             match self.decoder.next(&mut input) {
                 Ok(Step::Element(Element::Tx {
-                    offset,
-                    txid,
-                    body,
-                    bump_index,
-                    ..
+                    offset, txid, body, ..
                 })) => {
-                    if self.decoder.subject() == Some(txid) {
-                        self.subject = Some((txid, body.clone(), bump_index.is_some()));
+                    // The first copy of the subject is the one kept, as the
+                    // library keeps it; whether it is proven is the BUMPs'
+                    // word on its txid, whichever copy names one.
+                    if self.decoder.subject() == Some(txid) && self.subject.is_none() {
+                        self.subject = Some((txid, body.clone()));
                     }
                     self.decoded.push((offset, txid, body));
                 }
                 Ok(Step::Element(Element::Bump(bump))) => {
-                    let proven = bump.proven().copied().collect();
-                    self.bumps
-                        .push((bump.offset, bump.block_height, bump.root, proven));
+                    for txid in bump.proven() {
+                        self.proofs.entry(*txid).or_insert(bump.block_height);
+                    }
+                    self.bumps.push((bump.offset, bump.block_height, bump.root));
                 }
                 Ok(Step::Element(Element::TxidOnly { .. })) => {}
                 Ok(Step::NeedMore) | Ok(Step::Done) => break,
@@ -708,8 +726,7 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
     /// Ask the header service each root not yet asked.
     async fn check_roots(&mut self) -> Result<(), AtRestError> {
         while self.asked < self.bumps.len() {
-            let (offset, height, root, _) = &self.bumps[self.asked];
-            let (offset, height, root) = (*offset, *height, *root);
+            let (offset, height, root) = self.bumps[self.asked];
             self.asked += 1;
             if self.roots == Roots::Unchecked {
                 continue;
@@ -774,44 +791,81 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
         (tip, spend, coin_era::Era::at(spend, &self.chain))
     }
 
-    /// Place every decoded transaction whose creators are placed, and every
-    /// waiting one they release.
+    /// Place every decoded transaction whose creators are placed, in wire
+    /// order, each followed by every held one it releases, as the library
+    /// folds them.
     fn place_decoded(&mut self) {
         let (_, spend, _) = self.spend();
         for (offset, txid, body) in std::mem::take(&mut self.decoded) {
-            self.place(offset, txid, body, spend);
-        }
-        loop {
-            let before = self.waiting.len();
-            for (offset, txid, body) in std::mem::take(&mut self.waiting) {
-                self.place(offset, txid, body, spend);
-            }
-            if self.waiting.len() == before {
-                break;
+            self.admit(offset, txid, body, spend);
+            while let Some(next) = self.released.pop_front() {
+                if let Some(held) = self.held.remove(&next) {
+                    self.place(held.offset, next, held.body, spend);
+                }
             }
         }
     }
 
-    /// Place one transaction: proven at the height of the first BUMP that
-    /// carries it (the library's coin height; never a 64-byte
-    /// transaction's), or unproven once every creator it spends is placed,
-    /// its floor the greatest height they give. A transaction already placed
-    /// or waiting is the same bytes again, and is not placed twice.
-    fn place(&mut self, offset: u64, txid: Hash32, body: TxBody, spend: u32) {
-        if self.live.contains_key(&txid) || self.waiting.iter().any(|w| w.1 == txid) {
+    /// The height of the first BUMP that carries `txid`, the library's coin
+    /// height; never a 64-byte transaction's.
+    fn proven_at(&self, txid: &Hash32, body: &TxBody) -> Option<u32> {
+        self.proofs
+            .get(txid)
+            .filter(|_| bump_proves_subject(&body.raw, true))
+            .map(|height| u32::try_from(*height).unwrap_or(0))
+    }
+
+    /// Take one decoded transaction: a transaction placed with an output
+    /// left, or held, is the same bytes again, and is not taken twice; one
+    /// the payment proves, or whose every creator is placed with an output
+    /// left, is placed; any other is held, counted against each creator it
+    /// waits on.
+    fn admit(&mut self, offset: u64, txid: Hash32, body: TxBody, spend: u32) {
+        if self.live.contains_key(&txid) || self.held.contains_key(&txid) {
             return;
         }
-        let proven = self
-            .bumps
-            .iter()
-            .find(|(.., carried)| carried.contains(&txid))
-            .filter(|_| bump_proves_subject(&body.raw, true))
-            .map(|(_, height, ..)| u32::try_from(*height).unwrap_or(0));
-        let creator = match proven {
+        if self.proven_at(&txid, &body).is_none() {
+            let mut creators: HashSet<Hash32> = HashSet::new();
+            for input in &body.inputs {
+                if !self.live.contains_key(&input.prev) && creators.insert(input.prev) {
+                    self.wakes.entry(input.prev).or_default().push(txid);
+                }
+            }
+            if !creators.is_empty() {
+                let missing = creators.len();
+                self.held.insert(
+                    txid,
+                    Held {
+                        offset,
+                        body,
+                        missing,
+                    },
+                );
+                return;
+            }
+        }
+        self.place(offset, txid, body, spend);
+    }
+
+    /// Place one transaction whose creators are placed: proven at the
+    /// height of the first BUMP that carries it, or unproven, its floor the
+    /// greatest height its creators give. Each transaction that waits on it
+    /// and waits on nothing else is released. A transaction that spends a
+    /// creator with no output left (an output spent before in the payment)
+    /// stays held: the verifier refuses the spend.
+    fn place(&mut self, offset: u64, txid: Hash32, body: TxBody, spend: u32) {
+        let creator = match self.proven_at(&txid, &body) {
             Some(h) => coin_era::Creator::Proven(h),
             None => {
                 if body.inputs.iter().any(|i| !self.live.contains_key(&i.prev)) {
-                    self.waiting.push((offset, txid, body));
+                    self.held.insert(
+                        txid,
+                        Held {
+                            offset,
+                            body,
+                            missing: 0,
+                        },
+                    );
                     return;
                 }
                 let floor = match self.roots {
@@ -842,9 +896,9 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
                     }
                 }
                 if !unsettled.is_empty() {
-                    self.fresh.push(Walked {
+                    self.walked.push(Walked {
                         txid,
-                        raw: body.raw.clone(),
+                        raw: body.raw.clone().into_boxed_slice(),
                         inputs: unsettled,
                     });
                 }
@@ -862,6 +916,16 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
                 }
                 if live.left == 0 {
                     self.live.remove(&input.prev);
+                }
+            }
+        }
+        if let Some(waiting) = self.wakes.remove(&txid) {
+            for w in waiting {
+                if let Some(held) = self.held.get_mut(&w) {
+                    held.missing -= 1;
+                    if held.missing == 0 {
+                        self.released.push_back(w);
+                    }
                 }
             }
         }
@@ -938,28 +1002,36 @@ impl<S, H: HeaderService> Tee<'_, '_, S, H> {
         let (_, _, spend_era) = self.spend();
         let (u, others, stream_pass) = match &judged {
             Ok(_) => {
-                let rest: Vec<Walked> = std::mem::take(&mut self.ready)
-                    .into_iter()
-                    .chain(std::mem::take(&mut self.fresh))
-                    .collect();
-                self.read_walked(rest);
+                let mut walked = std::mem::take(&mut self.ready);
+                walked.append(&mut self.walked);
+                self.read_walked(walked);
                 match self.worst.take() {
                     Some((u, others)) => (u, others, true),
                     None => return judged,
                 }
             }
-            Err(e @ AtRestError::SpendRefused { input: Some(_), .. }) => {
+            // Only a refusal of the input's script is that input's reading in
+            // the spend's era; a refusal of another kind at the input (an
+            // amount out of range, an output not there) is the same in every
+            // era and stands.
+            Err(
+                e @ AtRestError::SpendRefused {
+                    input: Some(_),
+                    why,
+                    ..
+                },
+            ) if is_script_refusal(why) => {
                 let Some((txid, _, Some(vin))) = place_of(e) else {
                     return judged;
                 };
                 let found = self
                     .ready
                     .iter()
-                    .chain(&self.fresh)
+                    .chain(&self.walked)
                     .find(|w| w.txid == txid)
                     .and_then(|w| {
                         let u = w.inputs.iter().find(|u| u.vin == vin && u.coin.is_some())?;
-                        Some((u.clone(), w.raw.as_slice()))
+                        Some((u.clone(), &w.raw[..]))
                     });
                 let Some((u, raw)) = found else {
                     return judged;
@@ -1029,6 +1101,10 @@ fn other_readings(
     inputs: &[&Unsettled],
 ) -> Vec<Others> {
     use coin_era::Era;
+    // The transaction is read once and its signature-hash midstates shared
+    // by every input's run, as the verifier's own pass shares them.
+    let prepared = bsv_sdk::transaction::SpendingTransaction::from_bytes(raw)
+        .map_err(bsv_sdk::transaction::InputRefusal::Transaction);
     // (passes, fails) of each input, or why it is not judged.
     let mut tally: Vec<Result<(u32, u32), Others>> = inputs
         .iter()
@@ -1072,7 +1148,11 @@ fn other_readings(
                     continue;
                 }
             };
-            match bsv_sdk::transaction::verify_input(lock, *sats, raw, u.vin as usize, &rules) {
+            let run = match &prepared {
+                Ok(tx) => tx.verify_input(u.vin as usize, lock, *sats, &rules),
+                Err(e) => Err(e.clone()),
+            };
+            match run {
                 Ok(done) => match budget.charge(&mut total, u.vin, done.work_spent) {
                     Ok(()) => {
                         if let Ok((pass, _)) = t {
@@ -1120,7 +1200,7 @@ impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H>
         // The verifier asks for more: it has read the chunks handed on
         // without a refusal. The transactions placed two chunks back have
         // their other readings now.
-        let ready = std::mem::replace(&mut self.ready, std::mem::take(&mut self.fresh));
+        let ready = std::mem::replace(&mut self.ready, std::mem::take(&mut self.walked));
         self.read_walked(ready);
         let chunk = self.inner.next_chunk().await?;
         self.ended |= chunk.is_none();
@@ -1341,6 +1421,7 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         watching: true,
         subject: None,
         bumps: Vec::new(),
+        proofs: HashMap::new(),
         asked: 0,
         highest: None,
         headers,
@@ -1348,10 +1429,12 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         tip_from,
         tip,
         decoded: Vec::new(),
-        waiting: Vec::new(),
+        held: HashMap::new(),
+        wakes: HashMap::new(),
+        released: VecDeque::new(),
         live: HashMap::new(),
         coins: HashMap::new(),
-        fresh: Vec::new(),
+        walked: Vec::new(),
         ready: Vec::new(),
         worst: None,
         chain: bsv_sdk::block::ChainParams::mainnet(),
@@ -1386,7 +1469,7 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         for (height, root) in roots {
             if tee.bumps[..tee.asked]
                 .iter()
-                .any(|(_, h, r, _)| *h == height && *r == root)
+                .any(|(_, h, r)| *h == height && *r == root)
             {
                 continue;
             }
@@ -1411,9 +1494,10 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
             }
         }
     }
-    let Some((txid, body, has_proof)) = tee.subject else {
+    let Some((txid, body)) = tee.subject.take() else {
         return Err(AtRestError::SubjectWithoutBody);
     };
+    let has_proof = tee.proofs.contains_key(&txid);
     let outputs = body
         .outputs
         .iter()
@@ -1428,6 +1512,13 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         raw_tx: body.raw,
         bytes_read: tee.read,
     })
+}
+
+/// A refusal the verifier names as the interpreter's of a spend's script
+/// (bsv-rs's `SpendRefusal::Script`, written by its `Debug`), not of the
+/// transaction's own rule at that input.
+fn is_script_refusal(why: &str) -> bool {
+    why.starts_with("Script(")
 }
 
 /// Where a verdict lies in the stream: the transaction it names (wire

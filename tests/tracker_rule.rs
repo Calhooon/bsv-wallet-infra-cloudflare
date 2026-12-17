@@ -105,3 +105,36 @@ fn a_passing_spend_of_a_coin_with_no_stored_proof_is_not_a_refusal() {
     let r = script_refusal_at(&subject(""), &[output("51")], None);
     assert!(!matches!(r, Some(ScriptRefusal::Fails(_))), "{r:?}");
 }
+
+/// Every input is read: a coin with no stored proof ahead of a coin proven
+/// after Genesis whose script fails, the action ends on the failing script.
+#[test]
+fn a_failing_spend_after_a_coin_with_no_stored_proof_is_a_refusal() {
+    let input = |vout| TransactionInput {
+        source_txid: Some(bsv_sdk::Txid::from_hex(&"ab".repeat(32)).unwrap()),
+        source_output_index: vout,
+        unlocking_script: Some(UnlockingScript::from_hex("").unwrap()),
+        sequence: u32::MAX,
+        ..Default::default()
+    };
+    let tx = Transaction::with_params(1, vec![input(0), input(1)], vec![output("51")], 0);
+    let coins = [
+        Coin {
+            output: output("51"),
+            proven_height: None,
+        },
+        Coin {
+            output: output("00"),
+            proven_height: Some(AFTER_GENESIS),
+        },
+    ];
+    let refusal = rust_wallet_infra::storage::tracker_rule::script_refusal(
+        &NodeWord::at(None),
+        &tx.to_binary(),
+        &coins,
+    );
+    assert!(
+        matches!(refusal, Some(ScriptRefusal::Fails(ref m)) if m.starts_with("input 1")),
+        "{refusal:?}"
+    );
+}
