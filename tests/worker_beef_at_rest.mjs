@@ -138,6 +138,9 @@ const postBodies = []
 // 1,300,000 spaces: past the answer bound (1,294,336 bytes at the default
 // figure), an answer that read whole would accept (`seen`) or refuse (`rejected`).
 let arcOver = null
+// While `tipServed` holds the header service's tip (`tests/fixtures/mining_tip.json`),
+// its tip route and its range route answer; else both answer 404, a silent tip.
+let tipServed = null
 const outbound = async request => {
   const url = new URL(request.url)
   out.push(url.host + url.pathname)
@@ -160,6 +163,18 @@ const outbound = async request => {
     })
     postBodies.push(bytes)
     return new Response(JSON.stringify({ txid: '', txStatus: 'SEEN_ON_NETWORK' }),
+      { headers: { 'content-type': 'application/json' } })
+  }
+  if (tipServed && url.host === 'headers.test' && url.pathname === '/findChainTipHeaderHex') {
+    return new Response(JSON.stringify({ status: 'success', value: { height: tipServed.height, hash: tipServed.hash } }),
+      { headers: { 'content-type': 'application/json' } })
+  }
+  if (tipServed && url.host === 'headers.test' && url.pathname === '/getHeaders') {
+    const from = Number(url.searchParams.get('height'))
+    const count = Number(url.searchParams.get('count'))
+    const first = tipServed.height - 10
+    const hex = tipServed.headers.slice((from - first) * 160, (from - first + count) * 160)
+    return new Response(JSON.stringify({ status: 'success', value: hex }),
       { headers: { 'content-type': 'application/json' } })
   }
   if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
@@ -651,6 +666,104 @@ print(json.dumps(statements))
     assert.deepEqual([row.spendable, row.spent_by], [1, null])
     await db.prepare('DELETE FROM transactions WHERE transaction_id = ?').bind(planted.failed).run()
     say(`audit, trigger key: 200; summary lockedByFailed ${report.summary.lockedByFailed}, output ${planted.output} released`)
+  }
+
+  // 6b. One payment through both doors (every live door judges a payment's
+  // scripts under the node's word of the spend's era):
+  // rows 1, 3, 4, 6, 7 and 10 of tests/payment_doors_agree.rs, the same bytes
+  // inline and at rest; each door's verdict is the node's word the fixture
+  // carries: taken, refused (data.code ERR_SPEND_REFUSED) or not judged
+  // (data.code ERR_NOT_JUDGED), told apart by the member alone.
+  {
+    const fixtures = JSON.parse(readFileSync('tests/fixtures/payment_doors.json', 'utf8'))
+    const differ = []
+    const wire = []
+    for (const [k, f] of fixtures.entries()) {
+      rootAt.set(f.height, Buffer.from(f.root, 'hex').reverse())
+      const beef = Buffer.from(f.beef, 'hex')
+      const verdicts = {}
+      for (const [form, beefArg] of [
+        ['inline', async () => ({ tx: f.beef })],
+        ['at rest', async () => ({ beefAtRest: await upload(`02aa/w13-row-${k}.beef`, beef) })],
+      ]) {
+        const r = await internalize(await beefArg(), `row ${f.row}, ${form}`)
+        const code = r.error && r.error.data && r.error.data.code
+        verdicts[form] = !r.error ? 'taken' : code === 'ERR_NOT_JUDGED' ? 'not judged' : 'refused'
+        if (r.error) {
+          assert.equal(r.error.code, -32602, `${form}: ${JSON.stringify(r.error).slice(0, 400)}`)
+          wire.push([form, code || 'no member', r.error.data && r.error.data.cause, r.error.parameter].filter(Boolean).join(' '))
+        }
+      }
+      rootAt.delete(f.height)
+      say(`row ${f.row} (${f.rule}): inline ${verdicts.inline}, at rest ${verdicts['at rest']}, the node ${f.node}`)
+      if (verdicts.inline !== f.node || verdicts['at rest'] !== f.node) differ.push(`row ${f.row}: ${JSON.stringify(verdicts)}`)
+    }
+    say(`the refusals' members: ${[...new Set(wire)].join('; ')}`)
+    assert.deepEqual(differ, [], 'a door does not say the node\'s word')
+    for (const w of wire) assert.match(w, /^(inline|at rest) (ERR_SPEND_REFUSED|ERR_NOT_JUDGED( \w+)?) tx$/, w)
+  }
+
+  // 6c. The mining tip (tests/payment_doors_agree.rs, `mining_fixtures`): a
+  // height lock above the tip and a lock time at the tip's height, each with
+  // one sequence not final, the same bytes inline and at rest. The header
+  // service silent first: neither can be judged, refused as not judged
+  // (`needsTip`). Then serving its tip and the eleven headers that end at
+  // it: while the server remembers the silence (src/node_word.rs
+  // TIP_SILENT_MS, 10,000 ms) a payment is still not judged, and once it is
+  // past, the lock above the tip is refused as not final, with its lock
+  // time; the lock time at the tip's height taken.
+  {
+    const mining = JSON.parse(readFileSync('tests/fixtures/mining_tip.json', 'utf8'))
+    const differ = []
+    let k = 0
+    for (const served of [null, mining.tip]) {
+      tipServed = served
+      if (served) {
+        const first = mining.cases.find(f => f.withTip === 'not final')
+        rootAt.set(first.height, Buffer.from(first.root, 'hex').reverse())
+        const from = Date.now()
+        const seen = []
+        for (;;) {
+          const r = await internalize({ tx: first.beef }, 'mining, the silence remembered')
+          const code = r.error && r.error.data && r.error.data.code
+          const verdict = code === 'ERR_NOT_JUDGED' ? `not judged ${r.error.data.cause}` : code === 'ERR_NOT_FINAL' ? 'not final' : `other ${JSON.stringify(r).slice(0, 300)}`
+          if (seen[seen.length - 1] !== verdict) seen.push(verdict)
+          if (verdict !== 'not judged needsTip' || Date.now() - from > 10000 + 3000) break
+        }
+        rootAt.delete(first.height)
+        say(`mining, the header service serving again: ${seen.join(', then ')} (${Date.now() - from} ms)`)
+        // The silence may have begun before this section; its end is what is pinned here
+        // (tests/worker_coin_era.mjs pins its length).
+        assert.deepEqual(seen.slice(-1), ['not final'], 'the tip returns once the silence is past')
+        assert.ok(seen.slice(0, -1).every(v => v === 'not judged needsTip'), seen.join(', '))
+      }
+      for (const f of mining.cases) {
+        rootAt.set(f.height, Buffer.from(f.root, 'hex').reverse())
+        const beef = Buffer.from(f.beef, 'hex')
+        const expected = served ? f.withTip : f.withoutTip
+        for (const [form, beefArg] of [
+          ['inline', async () => ({ tx: f.beef })],
+          ['at rest', async () => ({ beefAtRest: await upload(`02aa/mining-${k++}.beef`, beef) })],
+        ]) {
+          const r = await internalize(await beefArg(), `mining, ${form}`)
+          const data = r.error && r.error.data
+          const verdict = !r.error ? 'taken'
+            : data && data.code === 'ERR_NOT_FINAL' ? 'not final'
+              : data && data.code === 'ERR_NOT_JUDGED' ? 'not judged' : `other ${JSON.stringify(r.error).slice(0, 300)}`
+          say(`mining, tip ${served ? served.height : 'silent'}: ${f.rule}, ${form}: ${verdict}${data ? ` (${JSON.stringify(data)})` : ''}`)
+          if (verdict !== expected) differ.push(`${f.rule} ${form} tip ${served ? 'served' : 'silent'}: ${verdict}, the node ${expected}`)
+          if (r.error) {
+            assert.equal(r.error.code, -32602)
+            assert.equal(r.error.parameter, 'tx')
+          }
+          if (verdict === 'not final') assert.equal(data.lockTime, f.lockTime)
+          if (verdict === 'not judged') assert.equal(data.cause, 'needsTip')
+        }
+        rootAt.delete(f.height)
+      }
+    }
+    tipServed = null
+    assert.deepEqual(differ, [], 'a door does not say the node\'s word at the mining tip')
   }
 
   // 7. NL-7c: the monitor posts the subject at rest, which has no proof and

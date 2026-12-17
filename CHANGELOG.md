@@ -4,6 +4,356 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.4, unreleased: every payment door judges a payment under the node's word at the mining tip
+
+### Changed
+
+- **Both forms of `internalizeAction`, inline (`tx`) and at rest
+  (`beefAtRest`), judge a payment's scripts once, by one function, under
+  the node's word of the spend's era**: bsv-rs's stream verifier with the
+  chain's parameters and the mining tip, which resolves the standard word
+  of the spend's era (the tip plus one; with no tip, the latest era the
+  parameters know) and each coin's
+  bits of the height its BUMP proves it at. One place builds the
+  parameters and names the two budgets (`src/node_word.rs`). The same
+  payment gets the same verdict at both doors, and it is the node's.
+- **An unproven coin's era is an interval, and each era it can lie in is
+  read** (`src/coin_era.rs`). Its floor is the highest height its
+  creator's ancestry in the BEEF proves (a proven creator's own height; an
+  unproven creator's, the highest its own inputs' creators give, followed
+  back); its ceiling is the spend's height, never below the floor: the tip
+  plus one, and never below the highest height the payment proves plus
+  one. Floors and readings are settled from every transaction the payment
+  carries, whatever their order on the wire, each transaction placed where
+  bsv-rs's verifier folds it: one whose entry names a BUMP that carries its
+  txid is proven; any other, even one a BUMP carries, waits for every
+  transaction it spends, and those one entry releases are placed in wire
+  order; a coin's height is that of the first BUMP that carries its
+  creator. Each transaction is placed once, where bsv-rs's verifier first
+  takes it: a copy whose entry names a BUMP that carries its txid is placed
+  proven where it is read, as the verifier folds it, even where an earlier
+  copy of it waits for a parent. A door takes a payment only where its walk
+  placed the subject and read its inputs: a payment the verifier takes is
+  `ERR_NOT_JUDGED`, `cause: "other"`, where the walk has not placed the
+  subject, has not placed a transaction it came to, or holds an input whose
+  coin's interval touches more than one era without that coin, naming the
+  transaction and the input. The spend's height is one value for a
+  payment, fixed when the tip is taken, after every proof is checked and
+  before any transaction is placed. The walk that settles them takes one
+  step for each transaction and each input, whatever the order: the
+  transactions that wait are keyed by txid, each with the count of its
+  creators not yet placed, and a creator's placing wakes only those that
+  wait on it. Whether the subject is proven is, at both doors, whether a
+  checked BUMP carries its txid, whichever copy of it names one. A creator
+  the payment does not carry gives no floor; a spend of its output is
+  refused by the verifier as an output not there, never taken. Two
+  transactions the payment does not prove that spend one coin are refused,
+  whatever their order. A coin
+  whose interval is one era is read once, as before. One whose interval
+  spans eras is read in each, by bsv-rs's one-input door at that era's
+  first height, beside the stream verifier's reading in the spend's era:
+  every reading passes, taken; every reading fails, `ERR_SPEND_REFUSED`;
+  the readings differ, `ERR_NOT_JUDGED` with `cause: "coinEraUnsettled"`,
+  whose cure is to present the creator's proof, or to present the payment
+  again once the creator is mined; an interval that reaches before
+  Genesis (no proven ancestry at all), `ERR_NOT_JUDGED`, `cause:
+  "beforeGenesis"`, cured by the creator's proof. A floor is taken only
+  from a root checked against the header service before the payment is
+  accepted, never from the proof of a 64-byte transaction, and not at all
+  where `BEEF_VERIFICATION` is not strict.
+- **`BEEF_VERIFICATION` is `strict` unless set otherwise**, and any word
+  it does not name is `strict`: every root of a payment is checked against
+  the header service. Set to `log_only` (a failing root is logged) or
+  `skip` (no root is checked), no proof height is trusted for a coin's era,
+  so every payment that spends an unproven parent's output is refused
+  `ERR_NOT_JUDGED`, `cause: "beforeGenesis"`, an honest chained payment
+  included. Both deployments set `strict`.
+- **Finality and a coinbase's maturity are judged as the node judges them,
+  at the mining tip**: a lock time against the tip's height plus one, or
+  against the tip's median time past for a time lock, when a sequence is
+  not final; a coinbase output's spend against 100 blocks from the tip plus
+  one. The tip is the header service's own: its tip route
+  (`/findChainTipHeaderHex`) and its range route (`/getHeaders`) give the
+  tip's height and the eleven headers that end at it, each linked to the
+  one before; the median time past is the library's `median_time_past`. No
+  explorer is asked for it.
+- **The tip is a cached chain fact, held one minute**
+  (`node_word::TIP_LIFETIME_MS`, 60,000 ms, the header service's own ingest
+  interval), in the isolate's memory, and ended sooner when the server
+  learns of a header above it (a root the header client confirms,
+  `node_word::saw_header_at`). A cold payment makes two calls for it, a
+  warm one none. **The tip is never older than the payment's own proofs**:
+  both doors check the BEEF's roots first, a root above the held tip ends
+  that tip, and only then is the tip taken; a tip still below the highest
+  height the payment proves is lifted to it. **A tip is never below a
+  height the server has seen**: the server keeps the highest height it has
+  seen confirmed (a root its header client checked, or a tip it read); a
+  read that answers below it (one begun before a newer root was checked)
+  is not held, and its answer is lifted to that height for the payments
+  waiting on it. **The tip's read is bounded
+  and shared**: its two calls together have
+  `node_word::TIP_READ_LIMIT_MS` (1,500 ms), past which there is no tip;
+  one read in flight serves every payment waiting on it, each waiting at
+  most that limit by the clock; a read that ends
+  with no tip is remembered for `node_word::TIP_SILENT_MS` (10,000 ms), in
+  which no payment asks again and every payment meets the header service
+  as silent; no tip past its age is ever kept. Only a read begun after the
+  newest read to answer, in the order reads begin whatever the clock says,
+  changes the held tip or the silence: a read that ends late leaves a newer
+  held tip held, and a clock set back holds no older tip. A tip that lags
+  judges a lock time and a coinbase's depth
+  more strictly, never less. When the header service does not answer, or
+  answers fewer than eleven linked headers, there is no tip: a payment with
+  lock time 0 or every sequence final and no coinbase spend is judged as
+  before; one whose lock time or coinbase spend only a tip settles is not
+  judged and refused (`needsTip`); a held tip past its age is never used.
+- **Every transaction of the BEEF that it does not prove is run, each input
+  once; one it proves is not**, the subject included when it carries its
+  own proof.
+- **An unmined payment that the network's mempool would refuse is refused**:
+  the standard word applies its rules (minimal pushes, a clean stack, a
+  null dummy, upgradable no-ops, the number-length policy and the rest)
+  to every spend the BEEF does not prove.
+- **The budgets, the same at both doors and at `processAction`'s check, and
+  named in each call**: 8,000,000 bytes of stack per input; and a work
+  budget, in units of an opcode reached or a byte fed to a hash, of
+  2,147,483,648 (2^31) units for one input and the same figure for the total
+  of one transaction's inputs (bsv-rs's `WorkBudget`, both bounds,
+  `node_word::SCRIPT_WORK_BUDGET`). A caller meets them so: an input whose
+  run would pass 2^31 units is stopped there, and a transaction whose inputs
+  together pass 2^31 units is stopped after the input that crosses it; either
+  is refused `ERR_NOT_JUDGED`, `cause: "workBudget"`, naming the transaction
+  and that input, never as invalid and never taken. Each other reading of a
+  coin's era is bounded the same way: one reading of a transaction, read
+  once and shared by its inputs as the verifier's own pass shares it, its
+  inputs that pass charged in order to one total under both bounds, and
+  stopped at its first input that is not taken (the payment's answer is the
+  least transaction and input not taken): a transaction's other readings
+  spend at most 2^31 units in inputs that pass and one input's 2^31 units
+  in the input that ends them. So one
+  transaction, however often it is written, costs at most two passes (the
+  spend's era, and the one older era its coins' intervals can touch), each
+  stopped after the input that crosses 2^31 units. The other readings of a
+  transaction run once, only after the verifier has run it and read past
+  it without a refusal, and a payment the
+  verifier refuses for a reason every era shares (its structure, an
+  output's shape, an amount, finality, a coinbase's depth, a budget, a
+  script whose coin has one era) keeps that refusal: only a failing script
+  at an input whose coin's era is not settled is settled by its other
+  readings. The two bounds are per input and per transaction. 2^31 units is a figure
+  of this stack's, not a constant of the node's: it is anchored on the
+  node's own bound for validating a non-standard transaction. The most an
+  input of the stored production bundles spends is 14,660 units.
+- **A refusal carries a typed member** at both doors, beside its text,
+  `-32602`, `parameter: "tx"`, so a caller tells the refusals apart by the
+  member alone. The contract a client keys on is `data.code` and, for
+  `ERR_NOT_JUDGED`, `data.cause`; the message's prose is not a contract
+  and may change:
+  - `data: { code: "ERR_SPEND_REFUSED", txid, input }`: the node's word
+    refuses a spend (a script fails, or the transaction pays a P2SH output,
+    creates value, or spends an output not there);
+  - `data: { code: "ERR_NOT_FINAL", txid, input: null, lockTime }`: the
+    transaction is not final for the next block at the tip; never taken as
+    paid, it may be presented again once final;
+  - `data: { code: "ERR_IMMATURE_COINBASE", txid, input, coinbaseHeight }`:
+    an input spends a coinbase output not matured for the next block;
+  - `data: { code: "ERR_NOT_JUDGED", cause, txid, input }`: the server did
+    not judge the spend, and refuses it: `cause` `beforeGenesis` (a coin or
+    a spend from before Genesis, or an unproven coin whose era can lie
+    before it), `coinEraUnsettled` (an unproven coin read differently in
+    the eras it can lie in), `memoryBudget` or `workBudget` (a run
+    that would pass a budget), `needsTip` (a lock time or a coinbase's
+    maturity, which only a mining tip judges, with the header service
+    silent).
+  `txid` names the transaction whose spend it is, the subject or an
+  ancestor; `input` its input, or `null` for a rule of the whole
+  transaction.
+- **`processAction` judges what it sends in the call once, before anything
+  is written**: the action it sends, and each held action a `sendWith` sends
+  with it, each with its stored input BEEF, by the payment doors' own
+  judgment under the node's word at the tip, the tip never below the
+  highest height its input BEEF proves, as the doors take theirs. Each
+  coin's era is settled as at the doors by the same function: a coin its
+  input BEEF proves, at that height; an unproven one, under every era its
+  creator's interval touches. A refusal refuses the call with the payment
+  doors' member, `-32602`: `ERR_SPEND_REFUSED` (a script fails in every
+  era its coin can lie in, or the transaction pays a P2SH output, creates
+  value or spends an output not there),
+  `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`. Nothing is written and nothing
+  sent: the action keeps its status and its inputs, a held action named in
+  `sendWith` stays held, and the same call can be made again once the
+  transaction is final or the coinbase matured.
+- **A held action is judged for finality and maturity when it is sent, not
+  before**: a no-send action whose lock time is ahead of the tip, or which
+  spends a coinbase not yet matured, is stored `nosend` with its inputs
+  held; the call that sends it with `sendWith` judges it then. A delayed
+  action is taken for the monitor's send, as any other.
+- **At `processAction` the server sends what it does not judge**: a coin
+  whose readings in the eras it can lie in differ, a coin or a spend from
+  before Genesis, a run past a budget, a lock time or a
+  coinbase's depth with the header service silent, an input BEEF it cannot
+  read. The action is sent as any other and the network judges it; nothing
+  is marked failed or invalid and no refusal is recorded. Only a script that
+  fails under the node's word in every era its coin can lie in ends the
+  caller's own action before a send.
+  The same holds where a client reports its own post failed
+  (`updateTransactionStatusAfterBroadcast`). The payment doors still refuse
+  a payment they do not judge (`ERR_NOT_JUDGED`).
+- **Where the server holds no input BEEF for the action** (a held or
+  delayed action, or none stored), `processAction` ends the caller's own
+  action only for a coin whose proof it holds: each input is checked by
+  bsv-rs's one-input door under the same word and budgets, against the
+  caller's own stored parent and that parent's stored proof, every input
+  read. A coin proven at or after Genesis whose script fails there fails
+  the action and releases its inputs, whatever inputs come before it. A coin with no stored proof has no known era (it
+  may be from before Genesis), so it is not judged: the action is sent as
+  any other and the network judges it, nothing marked failed or invalid
+  and no refusal recorded; the same for a coin proven before Genesis and
+  for a parent not held here.
+- **A payment whose subject spends a proven transaction and which also
+  carries that transaction's unproven ancestors is judged on them**: where
+  one of them spends a coin whose era its interval does not settle, both
+  doors answer `ERR_NOT_JUDGED`, `cause: "coinEraUnsettled"`, naming that
+  transaction, and `processAction` sends such an action with no verdict.
+  The remedy is to present the payment without what lies above its proven
+  transactions. Nothing above a proven transaction makes a door take
+  (`docs/DIVERGENCES.md` row 38).
+- **An AtomicBEEF that is not a payment by a check a stream can make
+  only at its end is refused at both doors**: a transaction waiting for
+  a parent the bytes never carry, the subject missing, or a transaction
+  the subject does not reach. Inline, the door that holds the whole
+  bytes, with `BEEF_VERIFICATION` `strict` (the default), refuses them
+  `-32602` with no member before any script is run; at rest, the door
+  that reads a stream answers the first refusal its stream meets: where
+  another transaction of the bytes is refused or not judged before the
+  stream's end (a script, `ERR_NOT_JUDGED`, `ERR_NOT_FINAL`,
+  `ERR_IMMATURE_COINBASE`, a budget), that typed answer, and where none
+  is, their structure. The answer of record for such bytes is the
+  structure refusal (`docs/DIVERGENCES.md` row 39).
+- **A payment presented at rest that no broadcaster has taken stays
+  `unproven`** and is sent again by the monitor on each pass, whatever a
+  broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
+  insertion's output is listed while it waits. The same as 0.7.12
+  (`docs/DIVERGENCES.md` row 37).
+
+### Added
+
+- `tests/payment_doors_agree.rs`: one payment through both doors beside the
+  node's word, for each rule, the two budgets' boundaries and a subject
+  with its own proof; and a property over every rule at six transaction
+  versions, coins and tips on both sides of each era boundary: the inline
+  door's verdict, the at-rest door's and the node's word are equal in
+  every case, and the table of differences is empty; the property gains
+  lock times on both sides of each tip's height and of the median time
+  past, three sequences, coinbases on both sides of maturity and tips on
+  both sides and none (1,440 cases), and the three refusals at each door.
+- `tests/worker_beef_at_rest.mjs`: the same bytes inline and at rest in the
+  Worker runtime, each refusal's member; a lock time above the tip and one
+  at the tip's height with the header service silent and serving its tip.
+- `tests/worker_tracker_rule.mjs`: `processAction` at the header service's
+  tip in the Worker runtime: a no-send action not final, and one spending a
+  coinbase not matured, held; each sent with `sendWith` while it cannot be
+  mined, refused, and the first sent once its lock time has passed; a delayed action
+  taken; a P2SH output, a coin's era by its input BEEF and a failing script
+  refused before any write; a coin from before Genesis sent, with an input
+  BEEF and with none, and after a client's failed post kept as it was; a
+  delayed action with no input BEEF and a failing script, queued for its
+  send when its coin has no stored proof or one before Genesis, ended when
+  its coin's stored proof is after Genesis; a pay-to-public-key-hash spend
+  of a coin with no stored proof queued; a spend of an unproven coin over a
+  coin proven before Chronicle, locked by `OP_0 OP_IF OP_VERIF OP_ENDIF
+  OP_1`, sent with no verdict, and the same lock on a coin proven after
+  Chronicle refused before any write; a send whose two inputs are not
+  taken, sent with no verdict; a send
+  over a proven transaction whose input BEEF carries its unproven parent
+  above it, in both halves of row 38, sent with no verdict; and the
+  wallet's own spend, built by `createAction` and signed, of a coin whose
+  stored input BEEF carries an unproven chain down to a proven creator,
+  one transaction of which spends with a signature by a key not its
+  coin's: refused before any write, naming that transaction and its
+  input, nothing posted, and the coin freed by `abortAction`; with that
+  transaction signed rightly, sent.
+- `tests/tracker_rule.rs`: the one-input check of a failing script by the
+  coin's stored proof: none, before Genesis and after Genesis; a
+  failing script after a coin with no stored proof; and the judgment
+  before a send of that signed own spend over that stored chain: refused,
+  naming the transaction signed by the wrong key and its input; with it
+  signed rightly, taken.
+- `tests/coin_era_doors.rs`: the rule for a coin's era on every row of the
+  stack's coin-era vectors (`tests/fixtures/coin-era-vectors.json`), and
+  those rows through both doors; an unproven parent over old coins with a
+  lock only the newer era passes, an honest chain over a newer coin, an
+  honest key-hash parent over old coins; `OP_0 OP_IF OP_VERIF OP_ENDIF
+  OP_1`, which passes only for a coin before Chronicle, at both doors and at
+  `processAction`; a property over a coin of every true height in its
+  interval, where the doors never take what the node at that height
+  refuses and `processAction` refuses only what the doors refuse and sends
+  what they do not judge; each case and each row written in every order of
+  its transactions, with each written twice and with its prefix written
+  again, and with its floor given by a transaction a BUMP carries, its
+  entry naming that BUMP and not, the at-rest door also read 13 bytes at a
+  time; and payments of eleven and twelve transactions in orders shuffled
+  from a named seed, the twelfth a BUMP carries written named and not, the
+  verdict never moving; and the work budget of the other readings.
+- `tests/payment_walk.rs`: at both doors, a chain written every child
+  ahead of its parent, taken, its walk growing with the chain's length
+  alone; a subject whose every input is read in both eras, taken, its
+  readings growing with the inputs alone; an amount out of range at an
+  input whose coin's era is not settled, refused; a subject carried twice
+  in each order, proven alike at both doors; two transactions spending
+  one coin, refused in every order; a transaction a BUMP carries written
+  without naming it, ahead of its parent, not judged as in the usual
+  order; a chain and its prefixes written again, each transaction's other
+  readings run once.
+- `tests/every_form.rs`: a property over every form a payment's
+  transactions can be written in, drawn from a named seed: small sets of
+  proven roots at heights on each side of both activations and unproven
+  chains and fans over them, each output locked to pass in every era, in
+  none, or in one; each transaction written one to three times, each copy
+  naming its proof or not, now and then naming a BUMP that does not carry
+  it, a proof carried or left out, the entries in any order. Each door's
+  answer (its code, cause, transaction and input) equals its answer on the
+  usual form of what bsv-rs's verifier took the form to be (each
+  transaction once, in the order the verifier takes it, proven where it
+  proves it); a form the verifier refuses as a form is refused so at both
+  doors; each transaction's other readings run at most once; both doors
+  agree. 20,000 forms in the suite, more under `EVERY_FORM_COUNT`. And at
+  both doors, five payments in which a copy names its proof after an
+  earlier copy waits for a parent, each answered as its usual form; a
+  walk that has not placed the subject, one that holds an unsettled input
+  without its coin, and one with a transaction it could not place, each
+  not judged; no form answered with the walk's own `other`; and a payment
+  whose proofs lie on both sides of Chronicle, in each order, with no tip
+  and a tip below them, read 1, 13 and 65,536 bytes at a time: one spend
+  height, the same answer at both doors. The property's forms are BEEF V1
+  and V2, with a carried transaction's txid alone now and then, 64-byte
+  transactions, transactions of one to three outputs, a coin from outside
+  the payment below a transaction it does not prove, transactions above a
+  proven one, and a lock whose other reading is charged in units; and
+  three more lines: no transaction's other readings charge more than its
+  total's bound or run more than one input not charged; a door takes only
+  what bsv-rs's verifier, alone on the bytes, takes; a form taken is taken
+  without what lies above its proven transactions. At both doors, a
+  subject whose two inputs are not taken, one input's other reading run;
+  and a payment over a proven transaction carrying its unproven parent
+  above it, both halves of row 38, not judged naming that parent, and
+  taken without it.
+- `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
+  its limit, one read shared by concurrent payments, a silent header
+  service remembered and asked again, a proof above the held tip at both
+  doors, and the coin-era rows at both doors; a payment in four orders and
+  with a transaction written twice at both doors; the work budget of the
+  other readings; a tip read
+  that answers below a root checked while it was in flight; a chain
+  written child first at both doors and a subject whose every input is
+  read in both eras; and at both doors a transaction a BUMP carries
+  written without naming it ahead of its parent, and a chain with its
+  prefixes written again, read once; and five payments in which a copy
+  names its proof after an earlier copy waits for a parent, each answered
+  at both doors as its usual form; at both doors, a subject whose two
+  inputs are not taken, not judged at its input 0; both halves of row
+  38; and row 39's two answers.
+
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 
 0.8.2 was never tagged; its changes are released here.
@@ -70,6 +420,15 @@ are named by their program and their date, and the manifest then read 0.1.0.
 ## 0.8.0, 2026-12-12: bsv-rs 0.9.8 and bsv-middleware-cloudflare 0.8.1
 
 ### Changed
+
+- **bsv-rs 0.8.16 and 0.8.17, crossed on the way to 0.9 with no line
+  until 0.8.4.** 0.8.16: a 64-byte transaction is never taken as proven by
+  a merkle path, and a 64-byte entry whose named BUMP does not carry it is
+  refused; a caller of `internalizeAction` meets a 64-byte subject recorded
+  unproven and broadcast, and the false claim refused `-32602`
+  (`TxidNotInBump`), inline and at rest. 0.8.17: a count, index or length
+  read from outside is judged at full width before it is narrowed; on the
+  Worker (wasm32) a caller meets the same verdicts as on a 64-bit host.
 
 - **bsv-rs `0.9.8`** (the caret, from `0.8.15`) and
   **bsv-middleware-cloudflare `=0.8.1`** (core `0.5.0`, from `=0.7.2` and

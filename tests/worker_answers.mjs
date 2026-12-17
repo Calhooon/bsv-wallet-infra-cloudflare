@@ -13,7 +13,8 @@ const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
 const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
 const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
-const raw = (prev, script, marker, outputs = 1) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([Buffer.from('e803000000000000', 'hex'), Buffer.from([1, script])])), u32(marker)])
+const sats = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b }
+const raw = (prev, script, marker, outputs = 1, value = 1000) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([sats(value), Buffer.from([1, script])])), u32(marker)])
 // A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
 const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
 const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
@@ -299,9 +300,10 @@ try {
   const sender = PrivateKey.fromRandom().toPublicKey().toString()
   const keyB = PrivateKey.fromRandom(), rpcB = w.session(keyB)
   await rpcB('findOrInsertUser', [keyB.toPublicKey().toString()])
-  // An AtomicBEEF of a fresh subject, its funding proven at 800000 + n; B internalizes output `index`.
+  // An AtomicBEEF of a fresh subject, its funding proven at 800000 + n and holding what its
+  // outputs pay; B internalizes output `index`.
   const payment = (n, outputs = 1) => {
-    const funding = raw(Buffer.alloc(32, n % 256), 0x51, n)
+    const funding = raw(Buffer.alloc(32, n % 256), 0x51, n, 1, 1000 * outputs)
     const subject = raw(hash(funding), 0x51, n + 1, outputs)
     roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
     const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
@@ -338,6 +340,9 @@ try {
   })
   await check('r3 a local script refusal in processAction: the request records the refusal (by processAction, invalidTx, the verdict\'s words)', async () => {
     const s = await w.seed(6404, true)
+    // A stored proof of the parent (after Chronicle): with no input BEEF the server judges only a coin whose proof it holds.
+    const parent = raw(Buffer.alloc(32, 6404 % 256), 0x00, 6404)
+    await w.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 950000, 0, ?, ?, ?, ?)", txid(parent), '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
     await processW(s)
     const got = await refusalOf(s.txid)
     assert.equal(got.status, 'invalid'); assert.ok(got.refusal, 'no refusal recorded')

@@ -1,7 +1,7 @@
 [package]
 name = "bsv-wallet-infra-cloudflare"
 description = "BSV wallet storage on Cloudflare Workers: JSON-RPC over D1 and R2 behind BRC-31 authentication."
-version = "0.8.3"
+version = "0.8.4"
 license = "MIT"
 edition = "2021"
 repository = "https://github.com/Calhooon/bsv-wallet-infra-cloudflare"
@@ -26,6 +26,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # No `refund`/`d1-claims` features: wallet-infra calls none of the payment helpers.
 bsv-middleware-cloudflare = "=0.8.1"
+async-trait = "0.1"
 bsv-sdk = { package = "bsv-rs", version = "0.9.8", features = ["auth", "wallet", "transaction", "wasm"] }
 worker = { version = "0.8", features = ["d1"] }
 serde-wasm-bindgen = "0.6"
@@ -55,3 +56,9 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # in-memory DB (D1 is SQLite, so semantics match). "bundled" compiles its own
 # libsqlite3 (no system dependency). Dev-only: does not touch the wasm build.
 rusqlite = { version = "0.32", features = ["bundled", "limits"] }
+
+# The tests' build of SHA-256 (the `sha2` crate, which bsv-rs hashes with) is
+# optimised: the payment doors' work budget rows (tests/payment_doors_agree.rs)
+# hash 2^31 bytes a run at each door. The release build is not touched.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -6,12 +6,13 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
-const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE)
+const { AuthFetch, ProtoWallet, PrivateKey, Transaction, P2PKH, LockingScript } = await import(process.env.BSV_SDK_MODULE)
 const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
 const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
 const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
-const raw = (prev, script, marker, outputs = 1) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([Buffer.from('e803000000000000', 'hex'), Buffer.from([1, script])])), u32(marker)])
+const sats = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b }
+const raw = (prev, script, marker, outputs = 1, value = 1000) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([sats(value), Buffer.from([1, script])])), u32(marker)])
 // A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
 const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
 const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
@@ -67,9 +68,12 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
   await exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", user)
   const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
-  const seed = async (n, invalid = false, status = 'unsigned', beef = null, lock = null) => {
+  // `provenAt`: the height of a stored proof of the parent (none: no proof held, so the server
+  // does not judge its spend where it holds no input BEEF).
+  const seed = async (n, invalid = false, status = 'unsigned', beef = null, lock = null, provenAt = null) => {
     const parent = lock ? rawLock(Buffer.alloc(32, n), lock, n) : raw(Buffer.alloc(32, n), invalid ? 0x00 : 0x51, n)
     const child = raw(hash(parent), 0x51, n + 100)
+    if (provenAt !== null) await exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenAt, '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", user, `parent-${n}`, txid(parent), parent)
     const parentId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`parent-${n}`).first()).transaction_id
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, beef && provenBeef(parent, 800000 + n))
@@ -108,8 +112,10 @@ try {
     const r = await rpc('updateTransactionStatusAfterBroadcast', [remote.txid, false]); assert.ok('result' in r, JSON.stringify(r))
     const r0 = await row(remote); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'unsent'); await locked(remote); assert.match(r0.history, /clientBroadcastHint/)
   })
-  const invalid = await seed(3, true)
-  await check('c local script refusal alone fails and releases inputs', async () => {
+  // A height after Chronicle, the era of a spend with no tip: a coin proven there is judged.
+  const PROVEN = 950000
+  const invalid = await seed(3, true, 'unsigned', null, null, PROVEN)
+  await check('c local script refusal alone fails and releases inputs (a coin whose proof is held)', async () => {
     const before = posts
     await rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: invalid.reference, txid: invalid.txid, rawTx: [...invalid.child], sendWith: [] }])
     const r0 = await row(invalid); assert.match(r0.history, /localScriptVerdict/); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.equal(posts, before)
@@ -117,7 +123,7 @@ try {
   })
   for (const [i, [label, count, op, accepted]] of SHIFTS.entries()) {
     await check(`c2 processAction's local script check, a spend of ${label}: ${accepted ? 'not refused, sent; status and inputs kept on the server\'s policy refusal' : 'refused alone, nothing sent, the inputs released'}`, async () => {
-      const s = await seed(10 + i, false, 'unsigned', null, shiftLock(count, op))
+      const s = await seed(10 + i, false, 'unsigned', null, shiftLock(count, op), PROVEN)
       const before = posts
       const r = await rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
       const r0 = await row(s)
@@ -164,8 +170,8 @@ try {
     const page = await rpc('findProvenTxReqs', [{ userId: 999 }, { paged: { limit: 1, offset: 0 }, orderDescending: true, status: ['unsent'] }]); assert.equal(page.result.length, 1)
     const r = await rpc('findProvenTxReqs', { txids: [server.txid], status: ['invalid'] }); assert.deepEqual(r.result, [])
   })
-  await check('i client false runs local evaluator against stored parent', async () => {
-    const bad = await seed(5, true, 'sending')
+  await check('i client false runs local evaluator against stored parent (a coin whose proof is held)', async () => {
+    const bad = await seed(5, true, 'sending', null, null, PROVEN)
     const before = posts
     const r = await rpc('updateTransactionStatusAfterBroadcast', [bad.txid, false]); assert.ok('result' in r, JSON.stringify(r))
     const r0 = await row(bad); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.match(r0.history, /localScriptVerdict/); assert.equal(posts, before)
@@ -178,14 +184,14 @@ try {
     history = JSON.parse((await row(remote)).history); assert.equal(history.notes.length, 32); assert.ok(history.notes.some(n => n.index === 39)); await locked(remote)
   })
   await check('k a completed request blocks local failure and release', async () => {
-    const completed = await seed(6, true, 'sending')
+    const completed = await seed(6, true, 'sending', null, null, PROVEN)
     await exec("UPDATE proven_tx_reqs SET status = 'completed' WHERE txid = ?", completed.txid)
     await rpc('updateTransactionStatusAfterBroadcast', [completed.txid, false])
     const r0 = await row(completed); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'completed'); await locked(completed)
   })
   await check('l a missing or mismatched local parent gives no failure verdict', async () => {
     for (const [n, bytes] of [[7, null], [8, raw(Buffer.alloc(32, 0xcc), 0x00, 8)]]) {
-      const pending = await seed(n, true, 'sending')
+      const pending = await seed(n, true, 'sending', null, null, PROVEN)
       await exec('UPDATE transactions SET raw_tx = ? WHERE reference = ?', bytes, `parent-${n}`)
       await rpc('updateTransactionStatusAfterBroadcast', [pending.txid, false])
       const r0 = await row(pending); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'unsent'); assert.doesNotMatch(r0.history, /localScriptVerdict/); await locked(pending)
@@ -359,9 +365,9 @@ const zero = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.tes
 })
 const sender = PrivateKey.fromRandom().toPublicKey().toString()
 // An AtomicBEEF of a fresh subject of `outputs` outputs, internalized as a wallet payment of its
-// output `index`; its funding is proven at 800000 + n.
+// output `index`; its funding is proven at 800000 + n and holds what its outputs pay.
 const payment = (n, lock = 0x51, outputs = 1) => {
-  const funding = raw(Buffer.alloc(32, n), lock, n)
+  const funding = raw(Buffer.alloc(32, n), lock, n, 1, 1000 * outputs)
   const subject = raw(hash(funding), 0x51, n + 1, outputs)
   roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
   const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
@@ -1247,7 +1253,7 @@ try {
       heldArcade = 'accept'
       const { atomic, txid: t } = payment(n, 0x51, 2)
       if (n === 5320) {
-        const subject = raw(hash(raw(Buffer.alloc(32, n), 0x51, n)), 0x51, n + 1, 2)
+        const subject = raw(hash(raw(Buffer.alloc(32, n), 0x51, n, 1, 2000)), 0x51, n + 1, 2)
         await held.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'completed')", t, subject)
         await held.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 900700, 0, ?, ?, ?, ?)", t, 'cd'.repeat(32), 'ab'.repeat(32), Buffer.from([0]), subject)
       }
@@ -1390,5 +1396,329 @@ try {
     })
   }
 } finally { await held.mf.dispose() }
+
+// processAction's judgment of what it sends, at the header service's tip (tests/fixtures/mining_tip.json,
+// height 950,000): a held (no-send) or delayed action is judged for finality and a coinbase's maturity
+// when it is sent, not before; what the call sends is judged once, with its input BEEF, before anything
+// is written; a spend the server does not judge is sent, and the network judges it.
+const MINING = JSON.parse(readFileSync('tests/fixtures/mining_tip.json', 'utf8')).tip
+let tipHeight = MINING.height, signerPosts = 0
+const headerRoots = new Map()
+const signer = await boot({ BROADCASTER: 'arc', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'false' }, async request => {
+  const url = new URL(request.url)
+  const json = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
+  if (request.method === 'POST' && url.pathname === '/v1/tx') { signerPosts++; return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' }) }
+  if (url.host === 'headers.test' && url.pathname === '/findChainTipHeaderHex') return json({ status: 'success', value: { height: tipHeight, hash: MINING.hash } })
+  if (url.host === 'headers.test' && url.pathname === '/getHeaders') return json({ status: 'success', value: MINING.headers })
+  if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
+    const height = Number(url.searchParams.get('height'))
+    return json({ status: 'success', value: { merkleRoot: headerRoots.get(height) ?? '00'.repeat(32), height } })
+  }
+  return new Response('not found', { status: 404 })
+})
+try {
+  const { db: sdb, exec: sexec, rpc: srpc } = signer
+  const owner = (await sdb.prepare('SELECT user_id FROM users').first()).user_id
+  const sBasket = (await sdb.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(owner).first()).basket_id
+  const NOT_FINAL = 0xfffffffe
+  const tx = (inputs, outputs, lockTime) => Buffer.concat([u32(1), Buffer.from([inputs.length]), ...inputs.map(i => Buffer.concat([i.prev, u32(i.vout), Buffer.from([i.script.length]), i.script, u32(i.sequence)])), Buffer.from([outputs.length]), ...outputs.map(lock => Buffer.concat([sats(1000), Buffer.from([lock.length]), lock])), u32(lockTime)])
+  const TRUE = Buffer.from([0x51])
+  const P2SH = Buffer.concat([Buffer.from([0xa9, 0x14]), Buffer.alloc(20, 0x77), Buffer.from([0x87])])
+  // An action of the caller's spending one stored coin: `parent` (its output 0), carried in the action's
+  // input BEEF with a proof at `beefHeight` (none: no input BEEF), and a stored proof at `provenHeight`.
+  // `sign`: the child, signed by the caller from the parent (none: the child unlocks with nothing).
+  const action = async (n, { parentLock = TRUE, parent, beefHeight = 800000 + n, inputBeef, provenHeight = null, lockTime = 0, sequence = 0xffffffff, outputs = [TRUE], sign }) => {
+    parent ??= tx([{ prev: Buffer.alloc(32, n % 256), vout: n, script: Buffer.alloc(0), sequence: 0xffffffff }], [parentLock], 0)
+    const child = sign ? await sign(parent) : tx([{ prev: hash(parent), vout: 0, script: Buffer.alloc(0), sequence }], outputs, lockTime)
+    let provenId = null
+    if (provenHeight !== null) {
+      await sexec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenHeight, '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
+      provenId = (await sdb.prepare('SELECT proven_tx_id FROM proven_txs WHERE txid = ?').bind(txid(parent)).first()).proven_tx_id
+    }
+    await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, proven_tx_id) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?, ?)", owner, `signer-parent-${n}`, txid(parent), parent, provenId)
+    const parentId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`signer-parent-${n}`).first()).transaction_id
+    await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, 'unsigned', 1, 'fixture', ?, ?, ?)", owner, `signer-${n}`, txid(child), child, inputBeef ?? (beefHeight === null ? null : provenBeef(parent, beefHeight)))
+    const childId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`signer-${n}`).first()).transaction_id
+    await sexec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 0, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", owner, parentId, sBasket, txid(parent), parentLock, childId)
+    await sexec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unprocessed')", txid(child), child)
+    return { child, childId, parentId, txid: txid(child), reference: `signer-${n}` }
+  }
+  const processIt = (a, mode = {}) => srpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: a.reference, txid: a.txid, rawTx: [...a.child], sendWith: [], ...mode }])
+  const state = async a => {
+    const r = await sdb.prepare('SELECT t.status AS tx, r.status AS req, r.history FROM transactions t JOIN proven_tx_reqs r ON r.txid = t.txid WHERE t.transaction_id = ?').bind(a.childId).first()
+    const o = await sdb.prepare('SELECT spendable, spent_by FROM outputs WHERE transaction_id = ?').bind(a.parentId).first()
+    return { tx: r.tx, req: r.req, held: o.spendable === 0 && o.spent_by === a.childId, refusal: JSON.parse(r.history || '{}').refusal ?? null, verdict: /localScriptVerdict/.test(r.history || '') }
+  }
+  const refusedBeforeAnyWrite = async (a, r, before, code) => {
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r.error)); assert.equal(r.error.data.code, code, JSON.stringify(r.error))
+    assert.equal(signerPosts, before, 'posted')
+    assert.deepEqual(await state(a), { tx: 'unsigned', req: 'unprocessed', held: true, refusal: null, verdict: false })
+  }
+  const sentUnjudged = async (a, r, before) => {
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before + 1, 'not posted')
+    assert.deepEqual(await state(a), { tx: 'unproven', req: 'unmined', held: true, refusal: null, verdict: false })
+  }
+  const AHEAD = MINING.height + 10
+  const heldOne = await action(1, { lockTime: AHEAD, sequence: NOT_FINAL })
+  await check(`s1 a no-send action with a lock time ten blocks ahead of the tip, one sequence not final: held (nosend), its input kept, nothing posted`, async () => {
+    const before = signerPosts
+    const r = await processIt(heldOne, { isNoSend: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(heldOne), { tx: 'nosend', req: 'nosend', held: true, refusal: null, verdict: false })
+  })
+  const coinbase = tx([{ prev: Buffer.alloc(32), vout: 0xffffffff, script: Buffer.from([3, 2, 0, 0]), sequence: 0xffffffff }], [TRUE], 0)
+  const young = await action(2, { parent: coinbase, beefHeight: MINING.height + 1 - 50 })
+  await check('s2 a no-send spend of a coinbase fifty blocks deep: held (nosend), its input kept, nothing posted', async () => {
+    const before = signerPosts
+    const r = await processIt(young, { isNoSend: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(young), { tx: 'nosend', req: 'nosend', held: true, refusal: null, verdict: false })
+  })
+  const carrier = await action(3, {})
+  await check('s3 an action sending the held ones with it (sendWith) while one is not final, or spends a coinbase not matured: ERR_NOT_FINAL, ERR_IMMATURE_COINBASE; nothing written, nothing posted, the held ones still held', async () => {
+    for (const [h, code, member, value] of [[heldOne, 'ERR_NOT_FINAL', 'lockTime', AHEAD], [young, 'ERR_IMMATURE_COINBASE', 'coinbaseHeight', MINING.height + 1 - 50]]) {
+      const before = signerPosts
+      const r = await processIt(carrier, { isSendWith: true, sendWith: [h.txid] })
+      await refusedBeforeAnyWrite(carrier, r, before, code)
+      assert.equal(r.error.data.txid, h.txid); assert.equal(r.error.data[member], value)
+      assert.deepEqual(await state(h), { tx: 'nosend', req: 'nosend', held: true, refusal: null, verdict: false })
+    }
+  })
+  await check('s4 the same action sent again once its lock time is passed (the server learns of a block above its tip): taken; it posts, and the held one is queued for its send', async () => {
+    // A payment proven at a height above the held tip: the server learns of the header, reads the
+    // tip again, and the header service now serves it as its tip.
+    const funding = tx([{ prev: Buffer.alloc(32, 0x99), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0)
+    const paid = tx([{ prev: hash(funding), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0)
+    headerRoots.set(MINING.height + 21, Buffer.from(hash(funding)).reverse().toString('hex'))
+    tipHeight = MINING.height + 21
+    const atomic = Buffer.concat([u32(0x01010101), hash(paid), bumped(funding, MINING.height + 21), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), paid])
+    const p = await srpc('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: 0, protocol: 'basket insertion', insertionRemittance: { basket: 'signer' } }], description: 'a block above the tip', labels: [], seekPermission: false }])
+    assert.ok('result' in p, JSON.stringify(p))
+    const before = signerPosts
+    const r = await processIt(carrier, { isSendWith: true, sendWith: [heldOne.txid] })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before + 1)
+    assert.equal((await state(carrier)).tx, 'unproven')
+    assert.deepEqual(await state(heldOne), { tx: 'sending', req: 'unsent', held: true, refusal: null, verdict: false })
+    tipHeight = MINING.height
+  })
+  await check('s5 a delayed action with a lock time ahead of the tip: taken for the monitor\'s send (sending, unsent), nothing posted', async () => {
+    const later = await action(5, { lockTime: AHEAD + 100, sequence: NOT_FINAL })
+    const before = signerPosts
+    const r = await processIt(later, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(later), { tx: 'sending', req: 'unsent', held: true, refusal: null, verdict: false })
+  })
+  await check('s6 a send with a lock time ahead of the tip and a P2SH output: ERR_SPEND_REFUSED, nothing written, nothing posted', async () => {
+    const shaped = await action(6, { lockTime: AHEAD + 100, sequence: NOT_FINAL, outputs: [P2SH] })
+    const before = signerPosts
+    await refusedBeforeAnyWrite(shaped, await processIt(shaped), before, 'ERR_SPEND_REFUSED')
+  })
+  await check('s7 a send spending a coin its input BEEF proves at 900,000 (before Chronicle), stored with no proof, locked by OP_2 OP_2MUL OP_4 OP_EQUALVERIFY OP_1: judged at the BEEF\'s height, ERR_SPEND_REFUSED, nothing written, nothing posted', async () => {
+    const era = await action(7, { parentLock: Buffer.from([0x52, 0x8d, 0x54, 0x88, 0x51]), beefHeight: 900000 })
+    const before = signerPosts
+    await refusedBeforeAnyWrite(era, await processIt(era), before, 'ERR_SPEND_REFUSED')
+  })
+  await check('s8 a send whose script fails under the node\'s word, its input BEEF in hand: ERR_SPEND_REFUSED, nothing written, nothing posted', async () => {
+    const fails = await action(8, { parentLock: Buffer.from([0x00]) })
+    const before = signerPosts
+    await refusedBeforeAnyWrite(fails, await processIt(fails), before, 'ERR_SPEND_REFUSED')
+  })
+  await check('s9 a send of a coin proven before Genesis (600,000), with its input BEEF and with none: not judged, so sent; nothing marked failed or invalid, no refusal recorded', async () => {
+    for (const [n, beefHeight] of [[9, 600000], [10, null]]) {
+      const old = await action(n, { beefHeight, provenHeight: 600000 })
+      const before = signerPosts
+      await sentUnjudged(old, await processIt(old), before)
+    }
+  })
+  await check('s10 a client\'s failed post of a spend of a coin proven before Genesis: not judged, a hint; the action keeps its status and inputs, no refusal recorded', async () => {
+    const old = await action(11, { beefHeight: null, provenHeight: 600000 })
+    await sexec("UPDATE transactions SET status = 'sending' WHERE transaction_id = ?", old.childId)
+    const r = await srpc('updateTransactionStatusAfterBroadcast', [old.txid, false]); assert.ok('result' in r, JSON.stringify(r))
+    assert.deepEqual(await state(old), { tx: 'sending', req: 'unsent', held: true, refusal: null, verdict: false })
+  })
+  // Where the server holds no input BEEF (here a delayed action stored with none), it ends an own
+  // action only for a coin whose stored proof is at or after Genesis; for any other coin its era is
+  // not known, the check gives no verdict, and the action is queued for its send as with no check.
+  const FALSE = Buffer.from([0x00])
+  const queued = { tx: 'sending', req: 'unsent', held: true, refusal: null, verdict: false }
+  await check('s11 a delayed action with no input BEEF spending a coin with no stored proof, its script failing under the spend\'s era: no verdict, queued for its send (sending, unsent), nothing marked failed or invalid, no refusal recorded', async () => {
+    const a = await action(12, { parentLock: FALSE, beefHeight: null })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(a), queued)
+  })
+  await check('s12 the same delayed action when the coin has a stored proof after Genesis (800,013): ended before the send (failed, invalid), its input released, the verdict recorded', async () => {
+    const a = await action(13, { parentLock: FALSE, beefHeight: null, provenHeight: 800013 })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual({ ...(await state(a)), refusal: null }, { tx: 'failed', req: 'invalid', held: false, refusal: null, verdict: true })
+    assert.equal(r.result.sendWithResults[0].status, 'failed', JSON.stringify(r))
+  })
+  await check('s13 a delayed pay-to-public-key-hash spend of a coin with no stored proof, no input BEEF: queued for its send (sending, unsent), no verdict', async () => {
+    const key = PrivateKey.fromRandom()
+    const lock = Buffer.from(new P2PKH().lock(key.toAddress()).toBinary())
+    const sign = async parent => {
+      const t = new Transaction()
+      t.addInput({ sourceTransaction: Transaction.fromBinary([...parent]), sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(key) })
+      t.addOutput({ satoshis: 900, lockingScript: new P2PKH().lock(key.toAddress()) })
+      await t.sign()
+      return Buffer.from(t.toBinary())
+    }
+    const a = await action(14, { parentLock: lock, beefHeight: null, sign })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(a), queued)
+  })
+  await check('s14 a delayed action with no input BEEF spending a coin with a stored proof before Genesis (600,000), its script failing: no verdict, queued for its send (sending, unsent)', async () => {
+    const a = await action(15, { parentLock: FALSE, beefHeight: null, provenHeight: 600000 })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(a), queued)
+  })
+  // OP_0 OP_IF OP_VERIF OP_ENDIF OP_1: passes for a coin before Chronicle only.
+  const OLDER_ONLY = Buffer.from([0x00, 0x63, 0x65, 0x68, 0x51])
+  await check('s15 a send spending an unproven coin locked by OP_0 OP_IF OP_VERIF OP_ENDIF OP_1, its input BEEF proving the coin\'s parent at 700,000 (before Chronicle): the readings differ, no verdict: sent, nothing marked failed or invalid, no refusal recorded', async () => {
+    const grand = tx([{ prev: Buffer.alloc(32, 0x5a), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0)
+    const parent = tx([{ prev: hash(grand), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [OLDER_ONLY], 0)
+    const inputBeef = Buffer.concat([bumped(grand, 700000), Buffer.from([2, 1, 0]), grand, Buffer.from([0]), parent])
+    const a = await action(16, { parent, parentLock: OLDER_ONLY, inputBeef })
+    const before = signerPosts
+    const r = await processIt(a)
+    console.log(`  s15: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+    await sentUnjudged(a, r, before)
+  })
+  await check('s16 the same lock on a coin its input BEEF proves at 945,000 (after Chronicle): ERR_SPEND_REFUSED, nothing written, nothing posted', async () => {
+    const a = await action(17, { parentLock: OLDER_ONLY, beefHeight: 945000 })
+    const before = signerPosts
+    await refusedBeforeAnyWrite(a, await processIt(a), before, 'ERR_SPEND_REFUSED')
+  })
+  // A BEEF (V2) of `proven` ({ raw, height }: each alone in its block, its root its txid) and
+  // `entries` in order (a proven one names its BUMP).
+  const beefOf = entries => {
+    const proven = entries.filter(e => e.height !== undefined)
+    const bumps = proven.map(e => Buffer.concat([Buffer.from([0xfe]), u32(e.height), Buffer.from([1, 1, 0, 2]), hash(e.raw)]))
+    const body = entries.map(e => e.height === undefined ? Buffer.concat([Buffer.from([0]), e.raw])
+      : Buffer.concat([Buffer.from([1, proven.indexOf(e)]), e.raw]))
+    return Buffer.concat([u32(0xefbe0002), Buffer.from([bumps.length]), ...bumps, Buffer.from([entries.length]), ...body])
+  }
+  // A lock that passes for a coin after Chronicle only: the send's other readings stop at its
+  // first input not taken, and its answer here is the Worker's (the count of inputs run is held
+  // natively by `tests/every_form.rs`
+  // `a_transactions_other_readings_stop_at_its_first_input_not_taken`).
+  const LATER = Buffer.from([0x00, 0x63, 0x65, 0x67, 0x51, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x75, 0x00, 0x69, 0x68, 0x68, 0x51])
+  await check('s17 a send spending two outputs of an unproven coin whose creator its input BEEF proves at 700,000, each under a lock for a coin after Chronicle only: no verdict, sent', async () => {
+    const grand = { raw: tx([{ prev: Buffer.alloc(32, 0x5b), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE, TRUE], 0), height: 700000 }
+    const parent = tx([0, 1].map(vout => ({ prev: hash(grand.raw), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [LATER, LATER], 0)
+    const sign = async p => tx([0, 1].map(vout => ({ prev: hash(p), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [TRUE], 0)
+    const a = await action(18, { parent, parentLock: LATER, inputBeef: beefOf([grand, { raw: parent }]), sign })
+    headerRoots.set(700000, Buffer.from(hash(grand.raw)).reverse().toString('hex'))
+    const before = signerPosts
+    const r = await processIt(a)
+    console.log(`  s17: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+    await sentUnjudged(a, r, before)
+  })
+  // The send spends X, its input BEEF proving X at 945,000 and carrying X's parent Q, unproven,
+  // over C, unproven, over G proven at 700,000, C's output under a lock the eras read
+  // differently (half one: for a coin after Chronicle only; half two: before it only).
+  for (const [half, lock, n] of [['one', Buffer.from([0x52, 0x8d, 0x54, 0x87]), 19], ['two', OLDER_ONLY, 20]]) {
+    await check(`s18 half ${half}: a send spending a proven transaction whose input BEEF carries its unproven parent above it: no verdict, sent`, async () => {
+      const g = { raw: tx([{ prev: Buffer.alloc(32, n), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0), height: 700000 }
+      const c = { raw: tx([{ prev: hash(g.raw), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [lock], 0) }
+      const q = { raw: tx([{ prev: hash(c.raw), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0) }
+      const x = { raw: tx([{ prev: hash(q.raw), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0), height: 945000 }
+      const a = await action(n, { parent: x.raw, inputBeef: beefOf([g, c, q, x]) })
+      for (const e of [g, x]) headerRoots.set(e.height, Buffer.from(hash(e.raw)).reverse().toString('hex'))
+      const before = signerPosts
+      const r = await processIt(a)
+      console.log(`  s18 half ${half}: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+      await sentUnjudged(a, r, before)
+    })
+  }
+  // A coin of the wallet's, C, whose stored input BEEF carries an unproven chain down to a proven
+  // creator: G proven at `height`; A spends G's pay-to-public-key-hash output, signed by G's key or
+  // (`wrongKey`) by another key, a well-formed signature by a key whose hash is not the output's,
+  // which fails in every era; B spends A's output and C spends B's, each signed rightly; C pays the
+  // wallet. The wallet's own spend of C is built from createAction's answer and signed rightly.
+  const WALLET = PrivateKey.fromRandom()
+  const payTo = k => new P2PKH().lock(k.toAddress())
+  const spendOf = async (source, key, satoshis, to) => {
+    const t = new Transaction()
+    t.addInput({ sourceTransaction: source, sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(key) })
+    t.addOutput({ satoshis, lockingScript: payTo(to) })
+    await t.sign()
+    return t
+  }
+  const chainCoin = async (n, height, wrongKey) => {
+    const [kg, ka, kb] = [PrivateKey.fromRandom(), PrivateKey.fromRandom(), PrivateKey.fromRandom()]
+    const gLock = Buffer.from(payTo(kg).toBinary())
+    const gRaw = Buffer.concat([u32(1), Buffer.from([1]), Buffer.alloc(32, n), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([1]), sats(100000), Buffer.from([gLock.length]), gLock, u32(0)])
+    const a = await spendOf(Transaction.fromBinary([...gRaw]), wrongKey ? PrivateKey.fromRandom() : kg, 99000, ka)
+    const b = await spendOf(a, ka, 98000, kb)
+    const c = await spendOf(b, kb, 97000, WALLET)
+    const [aRaw, bRaw, cRaw] = [a, b, c].map(t => Buffer.from(t.toBinary()))
+    headerRoots.set(height, txid(gRaw))
+    await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, 'unproven', 0, 'fixture', ?, ?, ?)", owner, `chain-${n}`, txid(cRaw), cRaw, beefOf([{ raw: gRaw, height }, { raw: aRaw }, { raw: bRaw }, { raw: cRaw }]))
+    const cId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`chain-${n}`).first()).transaction_id
+    await sexec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, change) VALUES (?, ?, ?, 0, 97000, 'storage', 'change', 'P2PKH', ?, ?, 1, 1)", owner, cId, sBasket, txid(cRaw), Buffer.from(payTo(WALLET).toBinary()))
+    return { tx: c, txid: txid(cRaw), outpoint: `${txid(cRaw)}.0`, a: txid(aRaw) }
+  }
+  // createAction naming the coin alone, then the spender it asks for, signed by the wallet's key.
+  const ownSpend = async coin => {
+    const cr = await srpc('createAction', [{ identityKey: '' }, { description: 'an own spend', inputs: [{ outpoint: coin.outpoint, inputDescription: 'the coin' }], outputs: [{ lockingScript: payTo(PrivateKey.fromRandom()).toHex(), satoshis: 1000, outputDescription: 'a payment' }], options: { namedInputsOnly: true } }])
+    assert.ok(cr.result, JSON.stringify(cr))
+    const res = cr.result
+    assert.deepEqual(res.inputs.map(i => `${i.sourceTxid}.${i.sourceVout}`), [coin.outpoint])
+    const t = new Transaction(res.version, [], [], res.lockTime)
+    t.addInput({ sourceTransaction: coin.tx, sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(WALLET), sequence: 0xffffffff })
+    for (const o of [...res.outputs].sort((x, y) => x.vout - y.vout)) t.addOutput({ satoshis: o.satoshis, lockingScript: o.lockingScript ? LockingScript.fromHex(o.lockingScript) : payTo(WALLET) })
+    await t.sign()
+    const child = Buffer.from(t.toBinary())
+    const actionId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(res.reference).first()).transaction_id
+    return { reference: res.reference, txid: txid(child), child, actionId }
+  }
+  const asHex = (_, v) => v instanceof ArrayBuffer ? Buffer.from(v).toString('hex') : ArrayBuffer.isView(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex') : v
+  const rowsOf = async (sql, ...binds) => JSON.parse(JSON.stringify((await sdb.prepare(sql).bind(...binds).all()).results, asHex))
+  // What the call could write: the action's row, its outputs, the proof requests, the coin's row.
+  const written = async (s, coin) => ({
+    action: await rowsOf('SELECT * FROM transactions WHERE transaction_id = ?', s.actionId),
+    outputs: await rowsOf('SELECT * FROM outputs WHERE transaction_id = ? ORDER BY vout', s.actionId),
+    requests: await rowsOf('SELECT * FROM proven_tx_reqs ORDER BY proven_tx_req_id'),
+    coin: await rowsOf('SELECT * FROM outputs WHERE txid = ? AND vout = 0', coin.txid),
+  })
+  const coinRow = async coin => ({ ...(await sdb.prepare('SELECT spendable, spent_by FROM outputs WHERE txid = ? AND vout = 0').bind(coin.txid).first()) })
+  await check('s19 an own spend, built by createAction and signed rightly, of a coin whose stored input BEEF carries an unproven chain down to a proven creator, one transaction of which spends with a signature by a key not the coin\'s (it fails in every era): ERR_SPEND_REFUSED naming that transaction and its input, nothing written, nothing posted; abortAction then frees the coin', async () => {
+    const coin = await chainCoin(0x61, 930021, true)
+    const s = await ownSpend(coin)
+    const before = await written(s, coin), posts = signerPosts
+    assert.equal(before.action[0].status, 'unsigned')
+    assert.deepEqual(await coinRow(coin), { spendable: 0, spent_by: s.actionId })
+    const r = await processIt(s)
+    console.log(`  s19: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r.error))
+    assert.equal(r.error.data.code, 'ERR_SPEND_REFUSED', JSON.stringify(r.error))
+    assert.equal(r.error.data.txid, coin.a, `the refusal names ${r.error.data.txid}, not the chain's failing transaction`)
+    assert.notEqual(r.error.data.txid, s.txid); assert.notEqual(r.error.data.txid, coin.txid)
+    assert.equal(r.error.data.input, 0, JSON.stringify(r.error))
+    assert.equal(signerPosts, posts, 'posted')
+    assert.deepEqual(await written(s, coin), before, 'a row moved')
+    const a = await srpc('abortAction', [{ identityKey: '' }, { reference: s.reference }]); assert.ok(a.result, JSON.stringify(a))
+    assert.deepEqual(await coinRow(coin), { spendable: 1, spent_by: null })
+  })
+  await check('s19 its twin, the same chain with that transaction signed by the coin\'s own key: sent as an ordinary action', async () => {
+    const coin = await chainCoin(0x62, 930022, false)
+    const s = await ownSpend(coin)
+    const posts = signerPosts
+    const r = await processIt(s)
+    console.log(`  s19 twin: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, posts + 1, 'not posted')
+    assert.deepEqual(r.result.sendWithResults.map(x => [x.txid, x.status]), [[s.txid, 'unproven']])
+    assert.equal((await rowsOf('SELECT status FROM transactions WHERE transaction_id = ?', s.actionId))[0].status, 'unproven')
+    assert.deepEqual(await coinRow(coin), { spendable: 0, spent_by: s.actionId })
+  })
+} finally { await signer.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

@@ -206,7 +206,7 @@ const REFUSAL_HELD_ON_NEW_ROW_SQL: &str = refusal_held_answer_sql!("!=");
 
 /// What the second source says of a txid the broadcaster refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum NetworkWord {
+pub(crate) enum NetworkWord {
     /// Known or mined.
     Knows,
     /// Answered, and not known.
@@ -215,7 +215,7 @@ enum NetworkWord {
     Unavailable,
 }
 
-fn network_word(
+pub(crate) fn network_word(
     answer: std::result::Result<Vec<crate::services::TxStatusDetail>, String>,
 ) -> NetworkWord {
     match answer.ok().and_then(|v| v.into_iter().next()) {
@@ -624,6 +624,37 @@ pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
         .map_err(|e| Error::ValidationError(format!("Failed to parse AtomicBEEF: {}", e)))
 }
 
+/// The inline door's judgment of the AtomicBEEF `tx` whose subject is
+/// `txid`: the one function both payment doors call
+/// (`crate::beef_at_rest::read_at_rest`), over the bytes in hand. Under
+/// `roots` [`crate::beef_at_rest::Roots::Checked`] each root is asked of
+/// `headers` before any judgment and a checked height feeds the coins'
+/// eras and the tip; under `Unchecked` (a `BEEF_VERIFICATION` other than
+/// strict) none does. A spend the word refuses is refused with `data.code`
+/// `ERR_SPEND_REFUSED`; one not judged (a coin or a spend before Genesis, a
+/// coin whose era its interval does not settle, a budget passed, a check
+/// only a mining tip answers) with `ERR_NOT_JUDGED` and its `data.cause`.
+pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService>(
+    tx: &[u8],
+    txid: &str,
+    headers: Option<&H>,
+    roots: crate::beef_at_rest::Roots,
+    tip: crate::beef_at_rest::TipFrom,
+) -> Result<()> {
+    let mut source = crate::beef_at_rest::SliceSource(tx);
+    match crate::beef_at_rest::read_at_rest(&mut source, headers, tx.len() as u64, roots, tip).await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let message = format!(
+                "internalize: the local script check refuses {txid}: {}",
+                e.verdict_words()
+            );
+            Err(e.into_error(message))
+        }
+    }
+}
+
 // =============================================================================
 // Main Implementation
 // =============================================================================
@@ -647,9 +678,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
         // Step 1b: BEEF verification (Phase 3)
         // Mode is controlled by the BEEF_VERIFICATION env var:
-        //   "skip"     — no verification (default, safe while ChainTracks is down)
-        //   "log_only" — verify and log failures, but accept all payments
-        //   "strict"   — reject payments with invalid BEEF proofs
+        //   "strict"   — every root checked; a payment whose root is not
+        //                carried is refused (the default, and any word not
+        //                named below)
+        //   "log_only" — roots checked and a failure logged, never refused
+        //   "skip"     — no check here
+        // Under either of the last two no height feeds a coin's era, so a
+        // spend of an unproven parent's output is not judged.
         {
             let mode = self.beef_verification_mode;
             let provider = self.header_provider;
@@ -685,27 +720,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 return Err(Error::ValidationError(VALID_ATOMIC_BEEF_TEXT.to_string()));
             }
 
-            // The local script check (#72, #50): each input against its parent
-            // in this BEEF. A script that fails under every era is refused here,
-            // before any write and any broadcast; a missing parent is no verdict.
-            // The at-rest form checks the scripts as it streams.
-            let sources: Vec<_> = tx
-                .inputs()
-                .iter()
-                .map_while(|i| {
-                    let parent = beef.find_txid(i.get_source_txid().ok()?)?.tx()?;
-                    parent
-                        .outputs()
-                        .get(i.source_output_index as usize)
-                        .cloned()
-                })
-                .collect();
-            if let Some(reason) = super::tracker_rule::script_refusal(tx, &sources) {
-                return Err(Error::ValidationError(format!(
-                    "internalize: the local script check refuses {txid}: {reason}"
-                )));
-            }
-
             let raw_tx = tx.to_binary();
             Subject {
                 outputs: tx
@@ -724,6 +738,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         };
         drop(beef);
+
+        // The local script check (#72, #50), before any write and any
+        // broadcast.
+        inline_script_check(
+            &args.tx,
+            &subject.txid,
+            self.header_provider,
+            match self.beef_verification_mode {
+                crate::types::BeefVerificationMode::Strict => crate::beef_at_rest::Roots::Checked,
+                _ => crate::beef_at_rest::Roots::Unchecked,
+            },
+            crate::beef_at_rest::TipFrom::Headers,
+        )
+        .await?;
 
         self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(&args.tx), false)
             .await
@@ -761,8 +789,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         })?;
         let object = crate::beef_at_rest::open(store, &reference, caller).await?;
         let mut source = crate::beef_at_rest::body_of(&object)?;
-        let reading =
-            crate::beef_at_rest::read_at_rest(&mut source, headers, reference.size).await?;
+        let reading = crate::beef_at_rest::read_at_rest(
+            &mut source,
+            Some(headers),
+            reference.size,
+            crate::beef_at_rest::Roots::Checked,
+            crate::beef_at_rest::TipFrom::Headers,
+        )
+        .await?;
         drop(source);
         drop(object);
         let subject = Subject {

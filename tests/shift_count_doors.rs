@@ -2,10 +2,9 @@
 //! range (GHSA-wwvq-gqg2-v2pj, bsv-rs 0.9.9), through both of this server's
 //! payment doors:
 //!
-//! - the inline door: `internalizeAction` reads the AtomicBEEF whole and asks
-//!   the local script check (`storage::tracker_rule::script_refusal`) of each
-//!   input against its parent's output in the same BEEF, as
-//!   `src/storage/internalize_action.rs` gathers them;
+//! - the inline door: `internalizeAction`'s local script check
+//!   (`storage::internalize_action::inline_script_check`) over the AtomicBEEF
+//!   in hand;
 //! - the at-rest door: `beef_at_rest::read_at_rest` streams the same bytes
 //!   through the library's verifier, which runs each spend.
 //!
@@ -16,10 +15,12 @@
 //! count is still refused at both doors.
 
 use bsv_sdk::script::op::{OP_EQUAL, OP_LSHIFT, OP_RSHIFT};
-use bsv_sdk::transaction::{Beef, TransactionOutput};
-use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError};
+use rust_wallet_infra::beef_at_rest::{
+    read_at_rest, AtRestError, Roots, TipFrom, SPEND_REFUSED_CODE,
+};
+use rust_wallet_infra::error::Error;
 use rust_wallet_infra::services::chaintracker::HeaderService;
-use rust_wallet_infra::storage::tracker_rule::script_refusal;
+use rust_wallet_infra::storage::internalize_action::inline_script_check;
 
 #[path = "support/beef_shapes.rs"]
 mod beef_shapes;
@@ -79,28 +80,27 @@ fn payment(count: &[u8]) -> (Vec<u8>, [u8; 32]) {
     (atomic(id(&subject), &bundle), root)
 }
 
-/// The inline door's check: the BEEF read whole, each input's source the
-/// parent's output it names in the same BEEF, then the local script check.
-fn inline_verdict(bytes: &[u8]) -> Option<String> {
-    let beef = Beef::from_binary(bytes).expect("the BEEF parses");
-    let subject = beef.atomic_txid.expect("atomic");
-    let tx = beef
-        .find_txid(subject)
-        .and_then(|e| e.tx())
-        .expect("the subject");
-    let sources: Vec<TransactionOutput> = tx
-        .inputs()
-        .iter()
-        .map_while(|i| {
-            let parent = beef.find_txid(i.get_source_txid().ok()?)?.tx()?;
-            parent
-                .outputs()
-                .get(i.source_output_index as usize)
-                .cloned()
-        })
-        .collect();
-    assert_eq!(sources.len(), 2, "both parents' outputs found");
-    script_refusal(tx, &sources)
+/// The inline door's check, `internalizeAction`'s own.
+fn inline_verdict(bytes: &[u8]) -> Result<(), Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(inline_script_check(
+            bytes,
+            "the subject",
+            Some(&EveryRoot),
+            Roots::Checked,
+            TipFrom::Held(None),
+        ))
+}
+
+/// Headers that carry every root.
+struct EveryRoot;
+
+impl HeaderService for EveryRoot {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+        Ok(true)
+    }
 }
 
 /// Headers that carry the one root at its height.
@@ -122,14 +122,20 @@ fn at_rest_verdict(bytes: &[u8], root: [u8; 32]) -> Result<(), AtRestError> {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-        .block_on(read_at_rest(&mut source, &Carry(root), bytes.len() as u64))
+        .block_on(read_at_rest(
+            &mut source,
+            Some(&Carry(root)),
+            bytes.len() as u64,
+            Roots::Checked,
+            TipFrom::Held(None),
+        ))
         .map(|_| ())
 }
 
 #[test]
 fn a_shift_count_above_the_signed_range_is_accepted_at_the_inline_door() {
     let (bytes, _) = payment(&COUNT_ABOVE_I64_MAX);
-    assert_eq!(inline_verdict(&bytes), None);
+    assert!(inline_verdict(&bytes).is_ok());
 }
 
 #[test]
@@ -141,8 +147,13 @@ fn a_shift_count_above_the_signed_range_is_accepted_at_rest() {
 #[test]
 fn a_negative_shift_count_is_refused_at_both_doors() {
     let (bytes, root) = payment(&NEGATIVE_ONE);
-    let inline = inline_verdict(&bytes).expect("refused inline");
-    assert!(inline.starts_with("input 0: "), "{inline}");
+    match inline_verdict(&bytes) {
+        Err(Error::Refused { data, .. }) => {
+            assert_eq!(data["code"], SPEND_REFUSED_CODE, "{data}");
+            assert_eq!(data["input"], 0, "{data}");
+        }
+        other => panic!("refused inline: {other:?}"),
+    }
     assert!(
         matches!(
             at_rest_verdict(&bytes, root),
