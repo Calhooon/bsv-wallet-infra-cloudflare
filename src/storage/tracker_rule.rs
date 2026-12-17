@@ -7,12 +7,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::StorageD1;
+use crate::coin_era::COIN_ERA_UNSETTLED;
 use crate::d1::{batch::BatchCollector, QVal, Query};
 use crate::error::{Error, Result};
 use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
 
 /// An input's coin: the output it spends and the height its transaction is
-/// proven at, if it is (`None`: unproven, or not known here).
+/// proven at, if a proof of it is held (`None`: no proof held, so its era is
+/// not known).
 #[derive(Debug, Clone)]
 pub struct Coin {
     pub output: TransactionOutput,
@@ -25,8 +27,8 @@ pub enum ScriptRefusal {
     /// An input's scripts fail under the node's word: `input N: <the
     /// interpreter's words>`.
     Fails(String),
-    /// An input this server did not judge (a coin or a spend before Genesis,
-    /// a budget passed).
+    /// An input this server did not judge (a coin with no proof held, a coin
+    /// or a spend before Genesis, a budget passed).
     NotJudged { input: usize, not_judged: NotJudged },
 }
 
@@ -48,9 +50,12 @@ impl ScriptRefusal {
 /// under the node's `word` of the spend's era and the coin's, and this
 /// server's budgets ([`NodeWord::input_rules`]), each input once, its work
 /// charged to the transaction's total by the library's own rule
-/// ([`SCRIPT_WORK_BUDGET`]'s `charge`). Absent
-/// input context (a coin per input, a coin's amount, bytes that are one
-/// transaction) is no verdict.
+/// ([`SCRIPT_WORK_BUDGET`]'s `charge`). Only a coin whose proof is held has
+/// a known era: a coin with none may be from before Genesis, which this
+/// server does not judge, so it is not judged ([`COIN_ERA_UNSETTLED`]), and
+/// neither is a coin proven before Genesis. Absent input context (a coin
+/// per input, a coin's amount, bytes that are one transaction) is no
+/// verdict.
 pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<ScriptRefusal> {
     let tx = SpendingTransaction::from_bytes(raw_tx).ok()?;
     if tx.input_count() == 0 || coins.len() != tx.input_count() {
@@ -59,7 +64,16 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
     let mut total = 0;
     for (vin, coin) in coins.iter().enumerate() {
         let satoshis = coin.output.satoshis?;
-        let rules = match word.input_rules(coin.proven_height) {
+        let Some(proven_height) = coin.proven_height else {
+            return Some(ScriptRefusal::NotJudged {
+                input: vin,
+                not_judged: NotJudged {
+                    cause: COIN_ERA_UNSETTLED,
+                    detail: "no proof of the coin is held: its era is not known".into(),
+                },
+            });
+        };
+        let rules = match word.input_rules(Some(proven_height)) {
             Ok(rules) => rules,
             Err(not_judged) => {
                 return Some(ScriptRefusal::NotJudged {
@@ -322,8 +336,8 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
     /// input BEEF is judged ([`judgment_before_send`]): each input against
     /// the caller's own stored parent. Only locally stored parents are read,
     /// never a network index or explorer. A parent's proven height is its
-    /// txid's stored proof (`proven_txs`); with none the coin is taken as
-    /// unproven, and so judged in the spend's era.
+    /// txid's stored proof (`proven_txs`); with none the coin's era is not
+    /// known and it is not judged ([`script_refusal`]).
     pub(super) async fn local_script_refusal(
         &self,
         user_id: i64,
@@ -506,9 +520,12 @@ mod tests {
                 locking_script: LockingScript::from_binary(lock).unwrap(),
                 change: false,
             },
-            proven_height: None,
+            proven_height: Some(AFTER_CHRONICLE),
         }
     }
+
+    /// A height after Chronicle, the era of a spend with no tip.
+    const AFTER_CHRONICLE: u32 = 950_000;
 
     fn check(unlock: &[u8], lock: &[u8]) -> Option<ScriptRefusal> {
         script_refusal(&NodeWord::at(None), &subject(unlock), &[coin(lock)])
@@ -578,6 +595,17 @@ mod tests {
             &[],
             &element_then_false(at + 1)
         )));
+    }
+
+    #[test]
+    fn a_coin_with_no_proof_held_is_not_judged() {
+        let mut unproven = coin(&[0x00]);
+        unproven.proven_height = None;
+        let r = script_refusal(&NodeWord::at(None), &subject(&[]), &[unproven]);
+        assert!(
+            matches!(r, Some(ScriptRefusal::NotJudged { input: 0, ref not_judged }) if not_judged.cause == COIN_ERA_UNSETTLED),
+            "{r:?}"
+        );
     }
 
     #[test]

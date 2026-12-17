@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
-const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE)
+const { AuthFetch, ProtoWallet, PrivateKey, Transaction, P2PKH } = await import(process.env.BSV_SDK_MODULE)
 const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
 const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
@@ -68,9 +68,12 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
   await exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", user)
   const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
-  const seed = async (n, invalid = false, status = 'unsigned', beef = null, lock = null) => {
+  // `provenAt`: the height of a stored proof of the parent (none: no proof held, so the server
+  // does not judge its spend where it holds no input BEEF).
+  const seed = async (n, invalid = false, status = 'unsigned', beef = null, lock = null, provenAt = null) => {
     const parent = lock ? rawLock(Buffer.alloc(32, n), lock, n) : raw(Buffer.alloc(32, n), invalid ? 0x00 : 0x51, n)
     const child = raw(hash(parent), 0x51, n + 100)
+    if (provenAt !== null) await exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenAt, '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", user, `parent-${n}`, txid(parent), parent)
     const parentId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`parent-${n}`).first()).transaction_id
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, beef && provenBeef(parent, 800000 + n))
@@ -109,8 +112,10 @@ try {
     const r = await rpc('updateTransactionStatusAfterBroadcast', [remote.txid, false]); assert.ok('result' in r, JSON.stringify(r))
     const r0 = await row(remote); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'unsent'); await locked(remote); assert.match(r0.history, /clientBroadcastHint/)
   })
-  const invalid = await seed(3, true)
-  await check('c local script refusal alone fails and releases inputs', async () => {
+  // A height after Chronicle, the era of a spend with no tip: a coin proven there is judged.
+  const PROVEN = 950000
+  const invalid = await seed(3, true, 'unsigned', null, null, PROVEN)
+  await check('c local script refusal alone fails and releases inputs (a coin whose proof is held)', async () => {
     const before = posts
     await rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: invalid.reference, txid: invalid.txid, rawTx: [...invalid.child], sendWith: [] }])
     const r0 = await row(invalid); assert.match(r0.history, /localScriptVerdict/); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.equal(posts, before)
@@ -118,7 +123,7 @@ try {
   })
   for (const [i, [label, count, op, accepted]] of SHIFTS.entries()) {
     await check(`c2 processAction's local script check, a spend of ${label}: ${accepted ? 'not refused, sent; status and inputs kept on the server\'s policy refusal' : 'refused alone, nothing sent, the inputs released'}`, async () => {
-      const s = await seed(10 + i, false, 'unsigned', null, shiftLock(count, op))
+      const s = await seed(10 + i, false, 'unsigned', null, shiftLock(count, op), PROVEN)
       const before = posts
       const r = await rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
       const r0 = await row(s)
@@ -165,8 +170,8 @@ try {
     const page = await rpc('findProvenTxReqs', [{ userId: 999 }, { paged: { limit: 1, offset: 0 }, orderDescending: true, status: ['unsent'] }]); assert.equal(page.result.length, 1)
     const r = await rpc('findProvenTxReqs', { txids: [server.txid], status: ['invalid'] }); assert.deepEqual(r.result, [])
   })
-  await check('i client false runs local evaluator against stored parent', async () => {
-    const bad = await seed(5, true, 'sending')
+  await check('i client false runs local evaluator against stored parent (a coin whose proof is held)', async () => {
+    const bad = await seed(5, true, 'sending', null, null, PROVEN)
     const before = posts
     const r = await rpc('updateTransactionStatusAfterBroadcast', [bad.txid, false]); assert.ok('result' in r, JSON.stringify(r))
     const r0 = await row(bad); assert.equal(r0.tx_status, 'failed'); assert.equal(r0.req_status, 'invalid'); assert.match(r0.history, /localScriptVerdict/); assert.equal(posts, before)
@@ -179,14 +184,14 @@ try {
     history = JSON.parse((await row(remote)).history); assert.equal(history.notes.length, 32); assert.ok(history.notes.some(n => n.index === 39)); await locked(remote)
   })
   await check('k a completed request blocks local failure and release', async () => {
-    const completed = await seed(6, true, 'sending')
+    const completed = await seed(6, true, 'sending', null, null, PROVEN)
     await exec("UPDATE proven_tx_reqs SET status = 'completed' WHERE txid = ?", completed.txid)
     await rpc('updateTransactionStatusAfterBroadcast', [completed.txid, false])
     const r0 = await row(completed); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'completed'); await locked(completed)
   })
   await check('l a missing or mismatched local parent gives no failure verdict', async () => {
     for (const [n, bytes] of [[7, null], [8, raw(Buffer.alloc(32, 0xcc), 0x00, 8)]]) {
-      const pending = await seed(n, true, 'sending')
+      const pending = await seed(n, true, 'sending', null, null, PROVEN)
       await exec('UPDATE transactions SET raw_tx = ? WHERE reference = ?', bytes, `parent-${n}`)
       await rpc('updateTransactionStatusAfterBroadcast', [pending.txid, false])
       const r0 = await row(pending); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'unsent'); assert.doesNotMatch(r0.history, /localScriptVerdict/); await locked(pending)
@@ -1421,9 +1426,10 @@ try {
   const P2SH = Buffer.concat([Buffer.from([0xa9, 0x14]), Buffer.alloc(20, 0x77), Buffer.from([0x87])])
   // An action of the caller's spending one stored coin: `parent` (its output 0), carried in the action's
   // input BEEF with a proof at `beefHeight` (none: no input BEEF), and a stored proof at `provenHeight`.
-  const action = async (n, { parentLock = TRUE, parent, beefHeight = 800000 + n, provenHeight = null, lockTime = 0, sequence = 0xffffffff, outputs = [TRUE] }) => {
+  // `sign`: the child, signed by the caller from the parent (none: the child unlocks with nothing).
+  const action = async (n, { parentLock = TRUE, parent, beefHeight = 800000 + n, provenHeight = null, lockTime = 0, sequence = 0xffffffff, outputs = [TRUE], sign }) => {
     parent ??= tx([{ prev: Buffer.alloc(32, n % 256), vout: n, script: Buffer.alloc(0), sequence: 0xffffffff }], [parentLock], 0)
-    const child = tx([{ prev: hash(parent), vout: 0, script: Buffer.alloc(0), sequence }], outputs, lockTime)
+    const child = sign ? await sign(parent) : tx([{ prev: hash(parent), vout: 0, script: Buffer.alloc(0), sequence }], outputs, lockTime)
     let provenId = null
     if (provenHeight !== null) {
       await sexec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenHeight, '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
@@ -1529,6 +1535,49 @@ try {
     await sexec("UPDATE transactions SET status = 'sending' WHERE transaction_id = ?", old.childId)
     const r = await srpc('updateTransactionStatusAfterBroadcast', [old.txid, false]); assert.ok('result' in r, JSON.stringify(r))
     assert.deepEqual(await state(old), { tx: 'sending', req: 'unsent', held: true, refusal: null, verdict: false })
+  })
+  // Where the server holds no input BEEF (here a delayed action stored with none), it ends an own
+  // action only for a coin whose stored proof is at or after Genesis; for any other coin its era is
+  // not known, the check gives no verdict, and the action is queued for its send as with no check.
+  const FALSE = Buffer.from([0x00])
+  const queued = { tx: 'sending', req: 'unsent', held: true, refusal: null, verdict: false }
+  await check('s11 a delayed action with no input BEEF spending a coin with no stored proof, its script failing under the spend\'s era: no verdict, queued for its send (sending, unsent), nothing marked failed or invalid, no refusal recorded', async () => {
+    const a = await action(12, { parentLock: FALSE, beefHeight: null })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(a), queued)
+  })
+  await check('s12 the same delayed action when the coin has a stored proof after Genesis (800,013): ended before the send (failed, invalid), its input released, the verdict recorded', async () => {
+    const a = await action(13, { parentLock: FALSE, beefHeight: null, provenHeight: 800013 })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual({ ...(await state(a)), refusal: null }, { tx: 'failed', req: 'invalid', held: false, refusal: null, verdict: true })
+    assert.equal(r.result.sendWithResults[0].status, 'failed', JSON.stringify(r))
+  })
+  await check('s13 a delayed pay-to-public-key-hash spend of a coin with no stored proof, no input BEEF: queued for its send (sending, unsent), no verdict', async () => {
+    const key = PrivateKey.fromRandom()
+    const lock = Buffer.from(new P2PKH().lock(key.toAddress()).toBinary())
+    const sign = async parent => {
+      const t = new Transaction()
+      t.addInput({ sourceTransaction: Transaction.fromBinary([...parent]), sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(key) })
+      t.addOutput({ satoshis: 900, lockingScript: new P2PKH().lock(key.toAddress()) })
+      await t.sign()
+      return Buffer.from(t.toBinary())
+    }
+    const a = await action(14, { parentLock: lock, beefHeight: null, sign })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(a), queued)
+  })
+  await check('s14 a delayed action with no input BEEF spending a coin with a stored proof before Genesis (600,000), its script failing: no verdict, queued for its send (sending, unsent)', async () => {
+    const a = await action(15, { parentLock: FALSE, beefHeight: null, provenHeight: 600000 })
+    const before = signerPosts
+    const r = await processIt(a, { isDelayed: true })
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
+    assert.deepEqual(await state(a), queued)
   })
 } finally { await signer.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)

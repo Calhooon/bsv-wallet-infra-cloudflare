@@ -1,16 +1,29 @@
-//! Pure local-script witnesses of `processAction`'s check: the node's
-//! standard word of the spend's era; missing context is never a verdict.
+//! Pure local-script witnesses of `processAction`'s check where it holds no
+//! input BEEF: a coin whose stored proof is at or after Genesis is judged
+//! under the node's standard word of its era; a coin with no stored proof,
+//! or one before Genesis, and missing context, are never a verdict.
 use bsv_sdk::script::{LockingScript, UnlockingScript};
 use bsv_sdk::transaction::{Transaction, TransactionInput, TransactionOutput};
 use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::storage::tracker_rule::{Coin, ScriptRefusal};
 
+/// A height after Genesis and before Chronicle at which a coin is proven.
+const AFTER_GENESIS: u32 = 800_000;
+
 fn script_refusal(tx: &Transaction, sources: &[TransactionOutput]) -> Option<ScriptRefusal> {
+    script_refusal_at(tx, sources, Some(AFTER_GENESIS))
+}
+
+fn script_refusal_at(
+    tx: &Transaction,
+    sources: &[TransactionOutput],
+    proven_height: Option<u32>,
+) -> Option<ScriptRefusal> {
     let coins: Vec<Coin> = sources
         .iter()
         .map(|output| Coin {
             output: output.clone(),
-            proven_height: None,
+            proven_height,
         })
         .collect();
     rust_wallet_infra::storage::tracker_rule::script_refusal(
@@ -61,4 +74,34 @@ fn an_extra_stack_item_is_refused_under_the_standard_word() {
 #[test]
 fn missing_sources_are_no_verdict() {
     assert!(script_refusal(&subject(""), &[]).is_none());
+}
+// A coin with no stored proof has no known era: it may be from before
+// Genesis, which this server does not judge. Its spend is no verdict, even
+// when its script fails under the spend's own era: the action is sent and
+// the network judges it.
+#[test]
+fn a_failing_spend_of_a_coin_with_no_stored_proof_is_no_verdict() {
+    let r = script_refusal_at(&subject(""), &[output("00")], None);
+    assert!(
+        matches!(r, Some(ScriptRefusal::NotJudged { input: 0, .. })),
+        "{r:?}"
+    );
+}
+#[test]
+fn a_failing_spend_of_a_coin_proven_after_genesis_is_a_refusal() {
+    let r = script_refusal_at(&subject(""), &[output("00")], Some(AFTER_GENESIS));
+    assert!(matches!(r, Some(ScriptRefusal::Fails(_))), "{r:?}");
+}
+#[test]
+fn a_failing_spend_of_a_coin_proven_before_genesis_is_no_verdict() {
+    let r = script_refusal_at(&subject(""), &[output("00")], Some(600_000));
+    assert!(
+        matches!(r, Some(ScriptRefusal::NotJudged { input: 0, .. })),
+        "{r:?}"
+    );
+}
+#[test]
+fn a_passing_spend_of_a_coin_with_no_stored_proof_is_not_a_refusal() {
+    let r = script_refusal_at(&subject(""), &[output("51")], None);
+    assert!(!matches!(r, Some(ScriptRefusal::Fails(_))), "{r:?}");
 }

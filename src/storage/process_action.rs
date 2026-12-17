@@ -671,9 +671,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         bench.lap("write_batch_and_req");
 
         // With no judgment above (a held or delayed transaction, or no input
-        // BEEF), the one-input check against the caller's stored parents: a
-        // script that fails under the node's word ends the action here.
-        // Missing local parent bytes, and a spend not judged, are no verdict.
+        // BEEF), the one-input check against the caller's stored parents and
+        // their stored proofs: a script that fails under the node's word, for
+        // a coin proven at or after Genesis, ends the action here. Missing
+        // local parent bytes, a coin with no stored proof, and any other
+        // spend not judged, are no verdict.
         let fails = if judged_here {
             None
         } else {

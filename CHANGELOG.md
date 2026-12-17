@@ -164,12 +164,17 @@ are named by their program and their date, and the manifest then read 0.1.0.
   The same holds where a client reports its own post failed
   (`updateTransactionStatusAfterBroadcast`). The payment doors still refuse
   a payment they do not judge (`ERR_NOT_JUDGED`).
-- **Where no input BEEF is judged** (a held or delayed action, or none
-  stored), `processAction` checks each input by bsv-rs's one-input door
-  under the same word and budgets, against the caller's own stored parent,
-  the coin's height its stored proof; a coin with no stored proof is judged
-  in the spend's era. A script that fails there fails the action and
-  releases its inputs; a parent not held here is no verdict.
+- **Where the server holds no input BEEF for the action** (a held or
+  delayed action, or none stored), `processAction` ends the caller's own
+  action only for a coin whose proof it holds: each input is checked by
+  bsv-rs's one-input door under the same word and budgets, against the
+  caller's own stored parent and that parent's stored proof. A coin proven
+  at or after Genesis whose script fails there fails the action and
+  releases its inputs. A coin with no stored proof has no known era (it
+  may be from before Genesis), so it is not judged: the action is sent as
+  any other and the network judges it, nothing marked failed or invalid
+  and no refusal recorded; the same for a coin proven before Genesis and
+  for a parent not held here.
 - **A payment presented at rest that no broadcaster has taken stays
   `unproven`** and is sent again by the monitor on each pass, whatever a
   broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
@@ -197,7 +202,13 @@ are named by their program and their date, and the manifest then read 0.1.0.
   mined, refused, and the first sent once its lock time has passed; a delayed action
   taken; a P2SH output, a coin's era by its input BEEF and a failing script
   refused before any write; a coin from before Genesis sent, with an input
-  BEEF and with none, and after a client's failed post kept as it was.
+  BEEF and with none, and after a client's failed post kept as it was; a
+  delayed action with no input BEEF and a failing script, queued for its
+  send when its coin has no stored proof or one before Genesis, ended when
+  its coin's stored proof is after Genesis; a pay-to-public-key-hash spend
+  of a coin with no stored proof queued.
+- `tests/tracker_rule.rs`: the one-input check of a failing script by the
+  coin's stored proof: none, before Genesis and after Genesis.
 - `tests/coin_era_doors.rs`: the rule for a coin's era on every row of the
   stack's coin-era vectors (`tests/fixtures/coin-era-vectors.json`), and
   those rows through both doors; an unproven parent over old coins with a
