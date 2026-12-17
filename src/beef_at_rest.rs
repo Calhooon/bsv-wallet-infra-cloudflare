@@ -1132,13 +1132,15 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
 
     /// Run the other readings of `walked`, keeping the first input, in txid
     /// order, they do not take: an input whose coin the walk does not hold
-    /// is not taken.
+    /// is not taken. A transaction's readings stop at its first input not
+    /// taken ([`other_readings`]): no later input of it comes first.
     fn read_walked(&mut self, walked: Vec<Walked>) {
         let (tip, _, spend_era) = self.spend();
         let word = NodeWord::at(tip);
         for w in walked {
-            // Every unsettled input is read: one whose coin the walk does not
-            // hold is not judged (`other`).
+            // Each unsettled input is read up to the transaction's first
+            // not taken: one whose coin the walk does not hold is not judged
+            // (`other`).
             let inputs: Vec<&Unsettled> = w.inputs.iter().collect();
             let read = other_readings(
                 &word,
@@ -1312,15 +1314,80 @@ pub fn other_readings_run() -> u64 {
     OTHER_READINGS_RUN.with(std::cell::Cell::get)
 }
 
+/// The work of the other readings this thread has run ([`other_readings`])
+/// since the last [`take_readings_spent`], in the work budget's units. A
+/// transaction's other readings charge each input that passes to the
+/// transaction's one total, held to the budget's per-transaction bound, and
+/// stop at the first input that is not taken, which runs inside the
+/// per-input bound: they spend at most the per-transaction bound and one
+/// input's bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadingsSpent {
+    /// Each run of an input in an era but the spend's.
+    pub inputs: u64,
+    /// The units charged to transactions' totals, by inputs that pass.
+    pub charged: u64,
+    /// The most units charged to one transaction's total.
+    pub most_charged: u64,
+    /// The most runs of one transaction's inputs not charged to its total.
+    pub most_uncharged: u64,
+}
+
+thread_local! {
+    static READINGS_SPENT: std::cell::Cell<ReadingsSpent> = const {
+        std::cell::Cell::new(ReadingsSpent {
+            inputs: 0,
+            charged: 0,
+            most_charged: 0,
+            most_uncharged: 0,
+        })
+    };
+}
+
+/// The work of the other readings this thread has run since the last call
+/// ([`ReadingsSpent`]); the next call counts from here.
+pub fn take_readings_spent() -> ReadingsSpent {
+    READINGS_SPENT.with(|s| s.replace(ReadingsSpent::default()))
+}
+
+/// One transaction's other readings, added to this thread's
+/// [`ReadingsSpent`]; in the Worker, one line of the log.
+fn spent_on(of: usize, one: ReadingsSpent) {
+    READINGS_SPENT.with(|s| {
+        let mut all = s.get();
+        all.inputs += one.inputs;
+        all.charged += one.charged;
+        all.most_charged = all.most_charged.max(one.charged);
+        all.most_uncharged = all.most_uncharged.max(one.most_uncharged);
+        s.set(all);
+    });
+    #[cfg(target_arch = "wasm32")]
+    worker::console_log!(
+        "otherReadings: {} of {} inputs run, {} units charged",
+        one.inputs,
+        of,
+        one.charged
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = of;
+}
+
 /// The other readings of one transaction's unsettled inputs (`inputs`, in
-/// order; `raw` the transaction): for each era but the spend's, one reading
-/// of the transaction, each input a run of the library's one-input door at
-/// that era's first height under the same word and memory budget
-/// ([`NodeWord::input_rules`]), bounded as the verifier's own pass is by the
-/// work budget's two bounds: each input's run, and the reading's total
-/// charged after each input in order by the library's own rule
-/// (`budget`: [`node_word::SCRIPT_WORK_BUDGET`]). An input a reading does not reach
-/// past a bound is not judged (`workBudget`), never taken.
+/// order; `raw` the transaction), up to and including the first input that
+/// is not taken: each input, for each era but the spend's, a run of the
+/// library's one-input door at that era's first height under the same word
+/// and memory budget ([`NodeWord::input_rules`]), bounded as the
+/// verifier's own pass is by the work budget's two bounds: each input's
+/// run, and the transaction's one total, charged after each input that
+/// passes, in order, by the library's own rule (`budget`:
+/// [`node_word::SCRIPT_WORK_BUDGET`]). An input past a bound is not judged
+/// (`workBudget`), never taken. The readings stop at the first input that
+/// does not pass every reading (refused, not judged, before Genesis, or
+/// its coin not in the payment): the payment's answer is the least
+/// transaction and input not taken, so no later input of this transaction
+/// can be it. So a transaction's other readings spend at most the
+/// per-transaction bound in inputs that pass and one input's bound in the
+/// input that ends them ([`ReadingsSpent`]).
 fn other_readings(
     word: &NodeWord,
     budget: bsv_sdk::transaction::WorkBudget,
@@ -1336,94 +1403,83 @@ fn other_readings(
     // by every input's run, as the verifier's own pass shares them.
     let prepared = bsv_sdk::transaction::SpendingTransaction::from_bytes(raw)
         .map_err(bsv_sdk::transaction::InputRefusal::Transaction);
-    // (passes, fails) of each input, or why it is not judged.
-    let mut tally: Vec<Result<(u32, u32), Others>> = inputs
-        .iter()
-        .map(|u| {
-            if u.eras.contains(&Era::BeforeGenesis) {
-                Err(Others::BeforeGenesis)
-            } else if u.coin.is_none() {
-                Err(Others::Declined(node_word::NotJudged {
-                    cause: node_word::OTHER,
-                    detail: "the coin's output is not in the payment".to_string(),
-                }))
-            } else {
-                Ok((0, 0))
-            }
-        })
-        .collect();
-    for era in [Era::AfterGenesis, Era::AfterChronicle] {
-        if era == spend_era {
-            continue;
-        }
-        let Some(h) = era.first_height(word.chain()) else {
-            continue;
+    let mut spent = ReadingsSpent::default();
+    let mut total: u64 = 0;
+    let mut read = Vec::with_capacity(inputs.len());
+    for u in inputs {
+        // (passes, fails) of the input, or why it is not judged.
+        let mut tally: Result<(u32, u32), Others> = if u.eras.contains(&Era::BeforeGenesis) {
+            Err(Others::BeforeGenesis)
+        } else if u.coin.is_none() {
+            Err(Others::Declined(node_word::NotJudged {
+                cause: node_word::OTHER,
+                detail: "the coin's output is not in the payment".to_string(),
+            }))
+        } else {
+            Ok((0, 0))
         };
-        let mut total = 0;
-        let mut stopped: Option<node_word::NotJudged> = None;
-        for (u, t) in inputs.iter().zip(tally.iter_mut()) {
-            if !u.eras.contains(&era) || t.is_err() {
+        for era in [Era::AfterGenesis, Era::AfterChronicle] {
+            if era == spend_era || !u.eras.contains(&era) {
                 continue;
             }
-            if let Some(n) = &stopped {
-                *t = Err(Others::Declined(n.clone()));
+            let Some(h) = era.first_height(word.chain()) else {
                 continue;
-            }
-            let Some((sats, lock)) = &u.coin else {
-                continue;
+            };
+            let (Ok((pass, fail)), Some((sats, lock))) = (&mut tally, &u.coin) else {
+                break;
             };
             let rules = match word.input_rules(Some(h)) {
                 Ok(rules) => rules,
                 Err(n) => {
-                    *t = Err(Others::Declined(n));
-                    continue;
+                    tally = Err(Others::Declined(n));
+                    break;
                 }
             };
             let run = match &prepared {
                 Ok(tx) => tx.verify_input(u.vin as usize, lock, *sats, &rules),
                 Err(e) => Err(e.clone()),
             };
-            match run {
+            spent.inputs += 1;
+            let n = match run {
                 Ok(done) => match budget.charge(&mut total, u.vin, done.work_spent) {
                     Ok(()) => {
-                        if let Ok((pass, _)) = t {
-                            *pass += 1;
-                        }
+                        spent.charged += done.work_spent;
+                        *pass += 1;
+                        continue;
                     }
-                    Err(cause) => {
-                        let n = node_word::NotJudged::of(&cause);
-                        *t = Err(Others::Declined(n.clone()));
-                        stopped = Some(n);
-                    }
+                    Err(cause) => node_word::NotJudged::of(&cause),
                 },
                 Err(bsv_sdk::transaction::InputRefusal::Invalid(_)) => {
-                    if let Ok((_, fail)) = t {
-                        *fail += 1;
-                    }
+                    spent.most_uncharged += 1;
+                    *fail += 1;
+                    continue;
                 }
                 Err(bsv_sdk::transaction::InputRefusal::Declined(e)) => {
-                    let n = node_word::NotJudged::of_budget(e.resource_limit, e.message.clone());
-                    *t = Err(Others::Declined(n.clone()));
-                    stopped = Some(n);
+                    node_word::NotJudged::of_budget(e.resource_limit, e.message.clone())
                 }
-                Err(e) => {
-                    *t = Err(Others::Declined(node_word::NotJudged {
-                        cause: node_word::OTHER,
-                        detail: e.to_string(),
-                    }))
-                }
-            }
+                Err(e) => node_word::NotJudged {
+                    cause: node_word::OTHER,
+                    detail: e.to_string(),
+                },
+            };
+            spent.most_uncharged += 1;
+            tally = Err(Others::Declined(n));
+            break;
         }
-    }
-    tally
-        .into_iter()
-        .map(|t| match t {
+        let others = match tally {
             Err(others) => others,
             Ok((_, 0)) => Others::AllPass,
             Ok((0, _)) => Others::AllFail,
             Ok(_) => Others::Mixed,
-        })
-        .collect()
+        };
+        let ends = !matches!(others, Others::AllPass);
+        read.push(others);
+        if ends {
+            break;
+        }
+    }
+    spent_on(inputs.len(), spent);
+    read
 }
 
 impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H> {
@@ -1946,8 +2002,7 @@ mod tests {
 
     /// Each other reading of a transaction is bounded as the verifier's own
     /// pass is: its inputs charged in order to one total, and an input past
-    /// the total, and every input after it, not judged (`workBudget`),
-    /// never taken.
+    /// the total not judged (`workBudget`), never taken, and the last read.
     #[test]
     fn a_reading_of_a_transaction_stops_at_its_total() {
         use super::{coin_era, node_word, other_readings, ChainTip, NodeWord, Others, Unsettled};
@@ -1992,13 +2047,12 @@ mod tests {
             .with_per_input(Some(1 << 31))
             .with_per_transaction(Some(one));
         let read = other_readings(&word, narrow, spend, &raw, &refs);
+        assert_eq!(read.len(), 2, "{read:?}");
         assert!(matches!(read[0], Others::AllPass), "{read:?}");
-        for o in &read[1..] {
-            assert!(
-                matches!(o, Others::Declined(n) if n.cause == node_word::WORK_BUDGET),
-                "{read:?}"
-            );
-        }
+        assert!(
+            matches!(&read[1], Others::Declined(n) if n.cause == node_word::WORK_BUDGET),
+            "{read:?}"
+        );
         assert_eq!(
             inputs[1].verdict(&read[1], spend, true),
             coin_era::Verdict::NotJudged(node_word::WORK_BUDGET)

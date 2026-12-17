@@ -32,16 +32,18 @@ use std::collections::{HashMap, HashSet};
 
 use bsv_sdk::transaction::beef_stream::{ChainTip, Verdict};
 use bsv_sdk::transaction::{ChainTracker, ChainTrackerError};
-use rust_wallet_infra::beef_at_rest::{other_readings_run, read_at_rest, Roots, TipFrom};
+use rust_wallet_infra::beef_at_rest::{
+    other_readings_run, read_at_rest, take_readings_spent, ReadingsSpent, Roots, TipFrom,
+};
 use rust_wallet_infra::error::Error;
-use rust_wallet_infra::node_word::NodeWord;
+use rust_wallet_infra::node_word::{NodeWord, SCRIPT_WORK_FIGURE};
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
 
 #[path = "support/beef_shapes.rs"]
 mod beef_shapes;
 mod support;
-use beef_shapes::{atomic, beef, bump_of, id, varint, Entry, Rng, V2};
+use beef_shapes::{atomic, beef, bump_of, id, varint, Entry, Rng, V1, V2};
 use support::beef_chain::Chunked;
 
 const GENESIS: u32 = 620_538;
@@ -59,6 +61,23 @@ const NO_ERA: &[u8] = &[0x00];
 const OLDER_ONLY: &[u8] = &[0x00, 0x63, 0x65, 0x68, 0x51];
 /// `OP_2 OP_2MUL OP_4 OP_EQUAL`: passes for a coin after Chronicle only.
 const NEWER_ONLY: &[u8] = &[0x52, 0x8d, 0x54, 0x87];
+/// `OP_1 OP_NOP OP_NOP OP_NOP`: passes in every era, four bytes.
+const ANY_ERA_4: &[u8] = &[0x51, 0x61, 0x61, 0x61];
+/// `OP_0 OP_NOP OP_NOP OP_NOP`: fails in every era, four bytes.
+const NO_ERA_4: &[u8] = &[0x00, 0x61, 0x61, 0x61];
+
+/// A lock that passes for a coin after Chronicle only, its other reading
+/// charged in units by `n` (`OP_0 OP_IF OP_VERIF OP_ELSE OP_1` and `n` of
+/// `OP_DUP OP_SHA256 OP_DROP`, then `OP_DROP OP_0 OP_VERIFY OP_ENDIF
+/// OP_ENDIF OP_1`).
+fn newer_only_of(n: usize) -> Vec<u8> {
+    let mut s = vec![0x00, 0x63, 0x65, 0x67, 0x51];
+    for _ in 0..n {
+        s.extend_from_slice(&[0x76, 0xa8, 0x75]);
+    }
+    s.extend_from_slice(&[0x75, 0x00, 0x69, 0x68, 0x68, 0x51]);
+    s
+}
 
 // =============================================================================
 // Answers
@@ -125,9 +144,11 @@ fn tip_at(tip: u32) -> Option<ChainTip> {
     Some(ChainTip::new(tip, MTP))
 }
 
-/// The inline door, and how many transactions' other readings it ran.
-fn inline(bytes: &[u8], tip: u32) -> (A, u64) {
+/// The inline door, how many transactions' other readings it ran, and
+/// their work.
+fn inline(bytes: &[u8], tip: u32) -> (A, u64, ReadingsSpent) {
     let before = other_readings_run();
+    take_readings_spent();
     let a = match block_on(inline_script_check(
         bytes,
         "the subject",
@@ -138,12 +159,13 @@ fn inline(bytes: &[u8], tip: u32) -> (A, u64) {
         Ok(()) => A::Taken,
         Err(e) => A::of(&e),
     };
-    (a, other_readings_run() - before)
+    (a, other_readings_run() - before, take_readings_spent())
 }
 
 /// The at-rest door, its source read `size` bytes at a time.
-fn at_rest(bytes: &[u8], tip: u32, size: usize) -> (A, u64) {
+fn at_rest(bytes: &[u8], tip: u32, size: usize) -> (A, u64, ReadingsSpent) {
     let before = other_readings_run();
+    take_readings_spent();
     let a = match block_on(read_at_rest(
         &mut Chunked { inner: bytes, size },
         Some(&EveryRoot),
@@ -154,7 +176,7 @@ fn at_rest(bytes: &[u8], tip: u32, size: usize) -> (A, u64) {
         Ok(_) => A::Taken,
         Err(e) => A::of(&e.into()),
     };
-    (a, other_readings_run() - before)
+    (a, other_readings_run() - before, take_readings_spent())
 }
 
 struct Tracker(Option<ChainTip>);
@@ -174,17 +196,21 @@ impl ChainTracker for Tracker {
     }
 }
 
-/// The library's own verifier on the bytes: its refusal of the form, if it
-/// refuses the form (not a spend), by its kind.
-fn library_refuses_form(bytes: &[u8], tip: u32) -> Option<String> {
-    let verdict = block_on(NodeWord::at(tip_at(tip)).verifier().run(
+/// The library's own verifier on the bytes, alone (no walk): its verdict.
+fn library_verdict(bytes: &[u8], tip: u32) -> Verdict {
+    block_on(NodeWord::at(tip_at(tip)).verifier().run(
         &mut Chunked {
             inner: bytes,
             size: 1 << 16,
         },
         &Tracker(tip_at(tip)),
     ))
-    .expect("the bytes are read");
+    .expect("the bytes are read")
+}
+
+/// The library's refusal of the form, if its verifier refuses the form
+/// (not a spend), by its kind.
+fn library_refuses_form(verdict: &Verdict) -> Option<String> {
     match verdict {
         Verdict::Invalid { kind, .. } => Some(format!("{kind:?}")),
         _ => None,
@@ -205,7 +231,13 @@ struct T {
     locks: Vec<Vec<u8>>,
     mined: Option<u32>,
     carried: bool,
+    /// It also spends a coin from outside the payment.
+    outside: bool,
 }
+
+/// A set with what lies above its proven transactions taken out, and the
+/// copies written of it.
+type Trimmed = (Vec<T>, Vec<(usize, Name)>);
 
 /// How one copy of a transaction is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +248,8 @@ enum Name {
     Unnamed,
     /// Naming the BUMP at this place, which does not carry it.
     Wrong(u64),
+    /// Its txid alone (V2).
+    TxidOnly,
 }
 
 /// A set written in a form: the set's transactions (the last the
@@ -224,6 +258,8 @@ struct Form<'a> {
     set: &'a [T],
     salt: u32,
     copies: Vec<(usize, Name)>,
+    /// BEEF V1 or V2.
+    version: u32,
 }
 
 struct Written {
@@ -260,13 +296,17 @@ fn raws(set: &[T], salt: u32) -> Vec<Vec<u8>> {
     let mut ids: Vec<[u8; 32]> = Vec::new();
     let mut raws = Vec::new();
     for (k, t) in set.iter().enumerate() {
+        let mut outside = [0xA0u8; 32];
+        outside[..4].copy_from_slice(&salt.to_le_bytes());
+        outside[4] = k as u8;
         let inputs: Vec<([u8; 32], u32)> = if t.spends.is_empty() {
-            let mut outside = [0xA0u8; 32];
-            outside[..4].copy_from_slice(&salt.to_le_bytes());
-            outside[4] = k as u8;
             vec![(outside, 0)]
         } else {
-            t.spends.iter().map(|(p, v)| (ids[*p], *v)).collect()
+            let mut inputs: Vec<_> = t.spends.iter().map(|(p, v)| (ids[*p], *v)).collect();
+            if t.outside {
+                inputs.push((outside, 0));
+            }
+            inputs
         };
         let raw = raw_tx(&inputs, &t.locks);
         ids.push(id(&raw));
@@ -301,12 +341,13 @@ impl Form<'_> {
             .map(|(k, name)| match (name, bump_of_tx[*k]) {
                 (Name::Named, Some(i)) => Entry::Proven(i, raws[*k].clone()),
                 (Name::Wrong(i), _) => Entry::Proven(*i, raws[*k].clone()),
+                (Name::TxidOnly, _) => Entry::TxidOnly(id(&raws[*k])),
                 _ => Entry::Raw(raws[*k].clone()),
             })
             .collect();
         let subject = id(raws.last().unwrap());
         Written {
-            bytes: atomic(subject, &beef(V2, &bumps, &entries)),
+            bytes: atomic(subject, &beef(self.version, &bumps, &entries)),
             txids: raws.iter().map(|r| display(&id(r))).collect(),
             bump_of: bump_of_tx,
         }
@@ -317,10 +358,19 @@ impl Form<'_> {
     /// folded proven; up to a copy whose claim is false, where the library
     /// refuses the form if it reads that far.
     fn usual(&self) -> Form<'_> {
-        let bump_of_tx = self.write().bump_of;
+        // A 64-byte transaction's proof is set aside: it is folded as one
+        // that names none.
+        let lengths: Vec<usize> = raws(self.set, self.salt).iter().map(Vec::len).collect();
+        let bump_of_tx: Vec<Option<u64>> = self
+            .write()
+            .bump_of
+            .into_iter()
+            .zip(&lengths)
+            .map(|(b, len)| b.filter(|_| *len != 64))
+            .collect();
         let parents = |k: usize| -> Option<HashSet<usize>> {
             let t = &self.set[k];
-            if t.spends.is_empty() {
+            if t.spends.is_empty() || t.outside {
                 // A coin from outside the payment: never in.
                 None
             } else {
@@ -328,7 +378,10 @@ impl Form<'_> {
             }
         };
         let mut folded: Vec<(usize, Name)> = Vec::new();
+        // In the library's index: written raw, or a txid alone (a BUMP
+        // proves it), which a transaction waiting for it reads as in.
         let mut is_in: HashSet<usize> = HashSet::new();
+        let mut raw_in: HashSet<usize> = HashSet::new();
         let mut held: Vec<(usize, usize)> = Vec::new();
         let ready = |k: usize, is_in: &HashSet<usize>| {
             parents(k).is_some_and(|ps| ps.iter().all(|p| is_in.contains(p)))
@@ -336,14 +389,21 @@ impl Form<'_> {
         for (at, (k, name)) in self.copies.iter().enumerate() {
             match name {
                 Name::Wrong(_) => break,
-                Name::Named if bump_of_tx[*k].is_some() => {
+                Name::TxidOnly => {
                     if is_in.insert(*k) {
+                        folded.push((*k, Name::TxidOnly));
+                    }
+                }
+                Name::Named if bump_of_tx[*k].is_some() => {
+                    if raw_in.insert(*k) {
+                        is_in.insert(*k);
                         folded.push((*k, Name::Named));
                     }
                 }
                 _ => {
                     if ready(*k, &is_in) {
-                        if is_in.insert(*k) {
+                        if raw_in.insert(*k) {
+                            is_in.insert(*k);
                             folded.push((*k, Name::Unnamed));
                         }
                     } else {
@@ -355,7 +415,8 @@ impl Form<'_> {
             // on the wire first, until none is ready.
             while let Some(i) = held.iter().position(|(_, h)| ready(*h, &is_in)) {
                 let (_, h) = held.remove(i);
-                if is_in.insert(h) {
+                if raw_in.insert(h) {
+                    is_in.insert(h);
                     folded.push((h, Name::Unnamed));
                 }
             }
@@ -364,7 +425,47 @@ impl Form<'_> {
             set: self.set,
             salt: self.salt,
             copies: folded,
+            version: self.version,
         }
+    }
+
+    /// The usual form without what lies above its proven transactions:
+    /// each transaction the subject reaches over the inputs of transactions
+    /// folded unproven, proofs carried for those alone.
+    fn without_above_proven(&self) -> Option<Trimmed> {
+        let folded: HashMap<usize, Name> = self.copies.iter().copied().collect();
+        let subject = self.set.len() - 1;
+        let mut reached = HashSet::from([subject]);
+        let mut next = vec![subject];
+        while let Some(k) = next.pop() {
+            if matches!(folded.get(&k), Some(Name::Named | Name::TxidOnly)) {
+                continue;
+            }
+            for (p, _) in &self.set[k].spends {
+                if reached.insert(*p) {
+                    next.push(*p);
+                }
+            }
+        }
+        if self.copies.iter().all(|(k, _)| reached.contains(k)) {
+            return None;
+        }
+        let set: Vec<T> = self
+            .set
+            .iter()
+            .enumerate()
+            .map(|(k, t)| T {
+                carried: t.carried && reached.contains(&k),
+                ..t.clone()
+            })
+            .collect();
+        let copies = self
+            .copies
+            .iter()
+            .copied()
+            .filter(|(k, _)| reached.contains(k))
+            .collect();
+        Some((set, copies))
     }
 }
 
@@ -377,9 +478,30 @@ struct Judged {
 
 fn judge(form: &Form, tip: u32, size: usize) -> Judged {
     let w = form.write();
-    let (fi, ri) = inline(&w.bytes, tip);
-    let (fa, ra) = at_rest(&w.bytes, tip, size);
+    let (fi, ri, si) = inline(&w.bytes, tip);
+    let (fa, ra, sa) = at_rest(&w.bytes, tip, size);
     let mut wrong = Vec::new();
+    // (vi) A transaction's other readings charge at most its total's bound
+    // to it, and run at most one input not charged.
+    for (door, spent) in [("inline", si), ("at rest", sa)] {
+        if spent.most_charged > SCRIPT_WORK_FIGURE || spent.most_uncharged > 1 {
+            wrong.push(format!(
+                "{door}: a transaction's other readings charged {} units and ran {} inputs \
+                 not charged",
+                spent.most_charged, spent.most_uncharged
+            ));
+        }
+    }
+    // (vii) A door takes only what the library's verifier, alone on the
+    // bytes, takes.
+    let verdict = library_verdict(&w.bytes, tip);
+    if (fi == A::Taken || fa == A::Taken) && !matches!(verdict, Verdict::Valid { .. }) {
+        wrong.push(format!(
+            "inline {}, at rest {}; the library alone: {verdict:?}",
+            fi.short(),
+            fa.short()
+        ));
+    }
     let distinct = form
         .copies
         .iter()
@@ -404,7 +526,7 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
             wrong.push(format!("{door} {a:?}: the walk did not read the payment"));
         }
     }
-    let usual = match library_refuses_form(&w.bytes, tip) {
+    let usual = match library_refuses_form(&verdict) {
         // A form the library refuses as a form: that refusal at both doors.
         Some(kind) => {
             for (door, a) in [("inline", &fi), ("at rest", &fa)] {
@@ -419,8 +541,31 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
         None => {
             let usual = form.usual();
             let u = usual.write();
-            let (ui, rui) = inline(&u.bytes, tip);
-            let (ua, rua) = at_rest(&u.bytes, tip, size);
+            let (ui, rui, _) = inline(&u.bytes, tip);
+            let (ua, rua, _) = at_rest(&u.bytes, tip, size);
+            // (viii) Nothing above a proven transaction makes a door take:
+            // a form taken is taken without it.
+            if fi == A::Taken || fa == A::Taken {
+                if let Some((set, copies)) = usual.without_above_proven() {
+                    let trimmed = Form {
+                        set: &set,
+                        salt: form.salt,
+                        copies,
+                        version: form.version,
+                    }
+                    .write();
+                    let (ti, _, _) = inline(&trimmed.bytes, tip);
+                    let (ta, _, _) = at_rest(&trimmed.bytes, tip, size);
+                    if (fi == A::Taken && ti != A::Taken) || (fa == A::Taken && ta != A::Taken) {
+                        wrong.push(format!(
+                            "taken, and without what lies above its proven transactions: \
+                             inline {}, at rest {}",
+                            ti.short(),
+                            ta.short()
+                        ));
+                    }
+                }
+            }
             // (i) Each door answers as on the usual form; (iii) so takes
             // nothing the usual form does not.
             if fi != ui || fa != ua {
@@ -463,6 +608,7 @@ fn t(spends: &[(usize, u32)], locks: &[&[u8]], mined: Option<u32>) -> T {
         locks: locks.iter().map(|l| l.to_vec()).collect(),
         mined,
         carried: mined.is_some(),
+        outside: false,
     }
 }
 
@@ -566,6 +712,7 @@ fn the_named_forms_answer_as_their_usual_form() {
             set,
             salt: 0x0084_0001,
             copies,
+            version: V2,
         };
         for size in [1 << 16, 13] {
             let j = judge(&form, NOW, size);
@@ -609,16 +756,28 @@ const HEIGHTS: [u32; 6] = [
 
 /// A small random set: one to three proven roots at heights on each side
 /// of both activations; one to four transactions over them in chains and
-/// fans, some mined; the subject over every transaction no other spends.
-/// Each output is spent once in the set. Locks: one that passes in every
-/// era, one that fails in every era, one for the older era only, one for
-/// the newer only.
+/// fans, some mined, each with one to three outputs and now and then a
+/// coin from outside the payment as well; the subject over every
+/// transaction no other spends. Each output is spent once in the set.
+/// Locks: one that passes in every era, one that fails in every era, one
+/// for the older era only, one for the newer only, and one for the newer
+/// only whose other reading is charged in units; a transaction of one
+/// input and one output now and then 64 bytes long.
 fn draw_set(r: &mut Rng) -> Vec<T> {
     let lock = |r: &mut Rng| -> Vec<u8> {
-        match r.below(10) {
+        match r.below(12) {
             0..=4 => ANY_ERA.to_vec(),
             5 => NO_ERA.to_vec(),
             6 | 7 => OLDER_ONLY.to_vec(),
+            8 | 9 => NEWER_ONLY.to_vec(),
+            _ => newer_only_of(1 + r.below(3) as usize),
+        }
+    };
+    // One output of four bytes: with one input, 64 bytes.
+    let short = |r: &mut Rng| -> Vec<u8> {
+        match r.below(4) {
+            0 | 1 => ANY_ERA_4.to_vec(),
+            2 => NO_ERA_4.to_vec(),
             _ => NEWER_ONLY.to_vec(),
         }
     };
@@ -626,13 +785,19 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
     let mut set = Vec::new();
     let mut unspent: Vec<(usize, u32)> = Vec::new();
     for k in 0..1 + r.below(3) as usize {
+        let locks = if r.below(10) == 0 {
+            vec![short(r)]
+        } else {
+            vec![lock(r), lock(r)]
+        };
+        unspent.extend((0..locks.len() as u32).map(|v| (k, v)));
         set.push(T {
             spends: Vec::new(),
-            locks: vec![lock(r), lock(r)],
+            locks,
             mined: Some(height(r)),
             carried: r.below(12) != 0,
+            outside: false,
         });
-        unspent.extend([(k, 0), (k, 1)]);
     }
     for _ in 0..1 + r.below(4) {
         let k = set.len();
@@ -643,14 +808,21 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
             }
             spends.push(unspent.remove(r.below(unspent.len() as u64) as usize));
         }
+        let outside = r.below(10) == 0;
+        let locks = if spends.len() == 1 && !outside && r.below(6) == 0 {
+            vec![short(r)]
+        } else {
+            (0..1 + r.below(3)).map(|_| lock(r)).collect()
+        };
         let mined = (r.below(3) == 0).then(|| height(r));
+        unspent.extend((0..locks.len() as u32).map(|v| (k, v)));
         set.push(T {
             spends,
-            locks: vec![lock(r), lock(r)],
+            locks,
             mined,
             carried: r.below(5) != 0,
+            outside,
         });
-        unspent.extend([(k, 0), (k, 1)]);
     }
     // The subject spends one output of each transaction none spends.
     let spent: HashSet<usize> = set
@@ -659,22 +831,31 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         .collect();
     let spends: Vec<(usize, u32)> = (0..set.len())
         .filter(|k| !spent.contains(k))
-        .map(|k| (k, r.below(2) as u32))
+        .map(|k| (k, r.below(set[k].locks.len() as u64) as u32))
         .collect();
     let mined = (r.below(8) == 0).then(|| height(r));
+    let locks = if spends.len() == 1 && r.below(6) == 0 {
+        vec![ANY_ERA_4.to_vec()]
+    } else {
+        vec![ANY_ERA.to_vec()]
+    };
     set.push(T {
         spends,
-        locks: vec![ANY_ERA.to_vec()],
+        locks,
         mined,
         carried: true,
+        outside: false,
     });
     set
 }
 
-/// A form drawn freely: each transaction written one to three times, each
-/// copy naming its carried proof or not, now and then naming a BUMP that
-/// does not carry it; the copies in any order.
+/// A form drawn freely: BEEF V2 or, one in four, V1; each transaction
+/// written one to three times, each copy naming its carried proof or not,
+/// now and then naming a BUMP that does not carry it, and in V2 now and
+/// then a carried transaction's txid alone as well; the copies in any
+/// order.
 fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
+    let version = if r.below(4) == 0 { V1 } else { V2 };
     let n_bumps = set
         .iter()
         .filter(|t| t.mined.is_some() && t.carried)
@@ -686,8 +867,8 @@ fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
             10..=16 => 2,
             _ => 3,
         };
+        let carried = t.mined.is_some() && t.carried;
         for _ in 0..n {
-            let carried = t.mined.is_some() && t.carried;
             let name = if r.below(60) == 0 {
                 Name::Wrong(r.below(n_bumps + 1))
             } else if carried && r.below(3) != 0 {
@@ -696,6 +877,9 @@ fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
                 Name::Unnamed
             };
             copies.push((k, name));
+        }
+        if version == V2 && carried && r.below(10) == 0 {
+            copies.push((k, Name::TxidOnly));
         }
     }
     for i in (1..copies.len()).rev() {
@@ -706,6 +890,7 @@ fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
         set,
         salt,
         copies: copies.clone(),
+        version,
     }
     .write();
     for (k, name) in &mut copies {
@@ -715,7 +900,52 @@ fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
             }
         }
     }
-    Form { set, salt, copies }
+    Form {
+        set,
+        salt,
+        copies,
+        version,
+    }
+}
+
+/// Which of the property's dimensions a form draws.
+fn dimensions(set: &[T], form: &Form) -> [(&'static str, bool); 8] {
+    let raws = raws(set, form.salt);
+    let inner = &set[..set.len() - 1];
+    let usual_above = form.usual().without_above_proven().is_some();
+    [
+        ("BEEF V1", form.version == V1),
+        (
+            "a txid alone",
+            form.copies.iter().any(|(_, n)| *n == Name::TxidOnly),
+        ),
+        ("a 64-byte transaction", raws.iter().any(|r| r.len() == 64)),
+        (
+            "an intermediate of one output",
+            inner
+                .iter()
+                .any(|t| !t.spends.is_empty() && t.locks.len() == 1),
+        ),
+        (
+            "an intermediate of several outputs",
+            inner
+                .iter()
+                .any(|t| !t.spends.is_empty() && t.locks.len() > 1),
+        ),
+        (
+            "a coin from outside below a non-root",
+            set.iter().any(|t| t.outside),
+        ),
+        ("a transaction above a proven one", usual_above),
+        (
+            "a lock whose other reading is charged",
+            set.iter().any(|t| {
+                t.locks
+                    .iter()
+                    .any(|l| l.len() > NEWER_ONLY.len() + 2 && l[3] == 0x67)
+            }),
+        ),
+    ]
 }
 
 fn forms_count() -> u64 {
@@ -742,11 +972,17 @@ fn every_form_answers_as_its_usual_form() {
     let started = std::time::Instant::now();
     let mut differ: Vec<(usize, String)> = Vec::new();
     let mut tally: HashMap<String, u64> = HashMap::new();
+    let mut dims: HashMap<&str, u64> = HashMap::new();
     for n in 0..count {
         let set = draw_set(&mut r);
         let form = draw_form(&set, &mut r, n as u32);
         let tip = if r.below(4) == 0 { CHRONICLE - 1 } else { NOW };
         let size = if r.below(4) == 0 { 13 } else { 1 << 16 };
+        for (dim, drawn) in dimensions(&set, &form) {
+            if drawn {
+                *dims.entry(dim).or_default() += 1;
+            }
+        }
         let j = judge(&form, tip, size);
         let key = match (&j.usual, &j.form.1) {
             (None, _) => "a refusal of the form".to_string(),
@@ -778,6 +1014,9 @@ fn every_form_answers_as_its_usual_form() {
         started.elapsed().as_secs_f64()
     );
     differ.sort_by_key(|(len, _)| *len);
+    let mut dims: Vec<_> = dims.into_iter().collect();
+    dims.sort();
+    println!("forms drawing each dimension: {dims:?}");
     println!("{} of {count} forms differ", differ.len());
     if let Some((_, smallest)) = differ.first() {
         println!("the smallest: {smallest}");
@@ -852,6 +1091,7 @@ fn the_spend_height_is_one_value_for_a_payment() {
                 set,
                 salt: 0x0084_0003,
                 copies: copies.clone(),
+                version: V2,
             };
             let w = form.write();
             let s = w.txids[3].clone();
@@ -906,10 +1146,11 @@ fn two_spenders_of_one_coin() {
                 set,
                 salt: 0x0084_0002,
                 copies: order.clone(),
+                version: V2,
             };
             let w = form.write();
-            let (i, _) = inline(&w.bytes, NOW);
-            let (a, _) = at_rest(&w.bytes, NOW, 1 << 16);
+            let (i, _, _) = inline(&w.bytes, NOW);
+            let (a, _, _) = at_rest(&w.bytes, NOW, 1 << 16);
             let named = |x: &A| match x {
                 A::Typed { txid, .. } => w
                     .txids
@@ -928,4 +1169,126 @@ fn two_spenders_of_one_coin() {
             assert_eq!(i, a, "{name} {order:?}");
         }
     }
+}
+
+/// A transaction's other readings stop at its first input that is not
+/// taken: G proven at 700,000; U unproven over it, its two outputs passing
+/// for a coin after Chronicle only; the subject spending both. At both
+/// doors (the at-rest door read in chunks of 64 KiB and of 13 bytes): not
+/// judged (`coinEraUnsettled`) at the subject's input 0, one input's other
+/// reading run, nothing charged past the transaction's total.
+#[test]
+fn a_transactions_other_readings_stop_at_its_first_input_not_taken() {
+    use Name::{Named as N, Unnamed as U};
+    let lock = newer_only_of(3);
+    let set = vec![
+        t(&[], &[ANY_ERA], Some(700_000)),
+        t(&[(0, 0)], &[&lock, &lock], None),
+        t(&[(1, 0), (1, 1)], &[ANY_ERA], None),
+    ];
+    let form = Form {
+        set: &set,
+        salt: 0x0084_0004,
+        copies: vec![(0, N), (1, U), (2, U)],
+        version: V2,
+    };
+    let w = form.write();
+    let mut wrong = Vec::new();
+    let mut runs = Vec::new();
+    for (door, (a, _, spent)) in [
+        ("inline", inline(&w.bytes, NOW)),
+        ("at rest 64 KiB", at_rest(&w.bytes, NOW, 1 << 16)),
+        ("at rest 13 B", at_rest(&w.bytes, NOW, 13)),
+    ] {
+        println!(
+            "{door}: {}; other readings: {} inputs run, {} units charged, at most {} \
+             inputs of one transaction not charged",
+            a.short(),
+            spent.inputs,
+            spent.charged,
+            spent.most_uncharged
+        );
+        runs.push(spent.inputs);
+        let right = matches!(&a, A::Typed { code, cause, txid, input }
+            if code == "ERR_NOT_JUDGED" && cause == "coinEraUnsettled"
+                && *txid == w.txids[2] && *input == Some(0));
+        if !right {
+            wrong.push(format!("{door}: {}", a.short()));
+        }
+        if spent.inputs != 1 || spent.most_uncharged > 1 {
+            wrong.push(format!("{door}: {spent:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "inputs run {runs:?}: {}",
+        wrong.join("; ")
+    );
+}
+
+/// The subject spends a proven X, and the payment carries X's parent Q,
+/// unproven, with what Q rests on: C unproven over G proven at 700,000,
+/// and Q spending C's output under a lock the eras read differently.
+/// Each door answers not judged (`coinEraUnsettled`) naming Q, its input
+/// 0: half one, the lock passes for a coin after Chronicle only; half two,
+/// for a coin before it only. The same payment without what lies above X
+/// is taken at both doors.
+#[test]
+fn a_payment_carrying_an_unproven_transaction_above_a_proven_one_is_not_judged() {
+    use Name::{Named as N, Unnamed as U};
+    let mut wrong = Vec::new();
+    for (half, lock) in [("one", NEWER_ONLY), ("two", OLDER_ONLY)] {
+        let set = vec![
+            t(&[], &[ANY_ERA], Some(700_000)),
+            t(&[(0, 0)], &[lock], None),
+            t(&[(1, 0)], &[ANY_ERA], None),
+            t(&[(2, 0)], &[ANY_ERA], Some(945_000)),
+            t(&[(3, 0)], &[ANY_ERA], None),
+        ];
+        for copies in [
+            vec![(0, N), (1, U), (2, U), (3, N), (4, U)],
+            vec![(3, N), (4, U), (2, U), (1, U), (0, N)],
+        ] {
+            let form = Form {
+                set: &set,
+                salt: 0x0084_0005,
+                copies: copies.clone(),
+                version: V2,
+            };
+            let w = form.write();
+            for (door, a) in [
+                ("inline", inline(&w.bytes, NOW).0),
+                ("at rest", at_rest(&w.bytes, NOW, 1 << 16).0),
+            ] {
+                println!(
+                    "half {half}, {copies:?}, {door}: {} (Q is {})",
+                    a.short(),
+                    w.txids[2]
+                );
+                let right = matches!(&a, A::Typed { code, cause, txid, input }
+                    if code == "ERR_NOT_JUDGED" && cause == "coinEraUnsettled"
+                        && *txid == w.txids[2] && *input == Some(0));
+                if !right {
+                    wrong.push(format!("half {half} {copies:?} {door}: {}", a.short()));
+                }
+            }
+            let (set, copies) = form.usual().without_above_proven().expect("Q lies above X");
+            let trimmed = Form {
+                set: &set,
+                salt: 0x0084_0005,
+                copies,
+                version: V2,
+            }
+            .write();
+            for (door, a) in [
+                ("inline", inline(&trimmed.bytes, NOW).0),
+                ("at rest", at_rest(&trimmed.bytes, NOW, 1 << 16).0),
+            ] {
+                if a != A::Taken {
+                    wrong.push(format!("half {half} without Q, {door}: {}", a.short()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

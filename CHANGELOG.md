@@ -126,7 +126,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   and that input, never as invalid and never taken. Each other reading of a
   coin's era is bounded the same way: one reading of a transaction, read
   once and shared by its inputs as the verifier's own pass shares it, its
-  inputs charged in order to one total under both bounds. So one
+  inputs that pass charged in order to one total under both bounds, and
+  stopped at its first input that is not taken (the payment's answer is the
+  least transaction and input not taken): a transaction's other readings
+  spend at most 2^31 units in inputs that pass and one input's 2^31 units
+  in the input that ends them. So one
   transaction, however often it is written, costs at most two passes (the
   spend's era, and the one older era its coins' intervals can touch), each
   stopped after the input that crosses 2^31 units. The other readings of a
@@ -206,6 +210,17 @@ are named by their program and their date, and the manifest then read 0.1.0.
   any other and the network judges it, nothing marked failed or invalid
   and no refusal recorded; the same for a coin proven before Genesis and
   for a parent not held here.
+- **A payment whose subject spends a proven transaction and which also
+  carries that transaction's unproven ancestors is judged on them**: where
+  one of them spends a coin whose era its interval does not settle, both
+  doors answer `ERR_NOT_JUDGED`, `cause: "coinEraUnsettled"`, naming that
+  transaction, and `processAction` sends such an action with no verdict.
+  The remedy is to present the payment without what lies above its proven
+  transactions. Nothing above a proven transaction makes a door take
+  (`docs/DIVERGENCES.md` row 38).
+- **An AtomicBEEF carrying a transaction its subject does not reach is
+  refused at both doors**: inline as its structure; at rest, the first
+  refusal its stream meets (`docs/DIVERGENCES.md` row 39).
 - **A payment presented at rest that no broadcaster has taken stays
   `unproven`** and is sent again by the monitor on each pass, whatever a
   broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
@@ -239,7 +254,10 @@ are named by their program and their date, and the manifest then read 0.1.0.
   of a coin with no stored proof queued; a spend of an unproven coin over a
   coin proven before Chronicle, locked by `OP_0 OP_IF OP_VERIF OP_ENDIF
   OP_1`, sent with no verdict, and the same lock on a coin proven after
-  Chronicle refused before any write.
+  Chronicle refused before any write; a send whose two inputs are not
+  taken, sent with no verdict, one input's other reading run; and a send
+  over a proven transaction whose input BEEF carries its unproven parent
+  above it, in both halves of row 38, sent with no verdict.
 - `tests/tracker_rule.rs`: the one-input check of a failing script by the
   coin's stored proof: none, before Genesis and after Genesis; and a
   failing script after a coin with no stored proof.
@@ -289,7 +307,19 @@ are named by their program and their date, and the manifest then read 0.1.0.
   not judged; no form answered with the walk's own `other`; and a payment
   whose proofs lie on both sides of Chronicle, in each order, with no tip
   and a tip below them, read 1, 13 and 65,536 bytes at a time: one spend
-  height, the same answer at both doors.
+  height, the same answer at both doors. The property's forms are BEEF V1
+  and V2, with a carried transaction's txid alone now and then, 64-byte
+  transactions, transactions of one to three outputs, a coin from outside
+  the payment below a transaction it does not prove, transactions above a
+  proven one, and a lock whose other reading is charged in units; and
+  three more lines: no transaction's other readings charge more than its
+  total's bound or run more than one input not charged; a door takes only
+  what bsv-rs's verifier, alone on the bytes, takes; a form taken is taken
+  without what lies above its proven transactions. At both doors, a
+  subject whose two inputs are not taken, one input's other reading run;
+  and a payment over a proven transaction carrying its unproven parent
+  above it, both halves of row 38, not judged naming that parent, and
+  taken without it.
 - `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
   its limit, one read shared by concurrent payments, a silent header
   service remembered and asked again, a proof above the held tip at both
@@ -302,7 +332,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
   written without naming it ahead of its parent, and a chain with its
   prefixes written again, read once; and five payments in which a copy
   names its proof after an earlier copy waits for a parent, each answered
-  at both doors as its usual form.
+  at both doors as its usual form; at both doors, a subject whose two
+  inputs are not taken, one input's other reading run (read from the
+  Worker's log line); both halves of row 38; and row 39's two answers.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 
