@@ -144,29 +144,40 @@ pub enum SendJudgment {
 /// stored input BEEF with the signed transaction `raw_tx` merged, cut to the
 /// transaction and its ancestors (an AtomicBEEF, the form a payment door
 /// reads), judged by the payment doors' own judgment
-/// (`crate::beef_at_rest::judge`) under the node's `word`, its tip never
-/// below the highest height the bundle proves, as the doors take theirs.
-/// Each coin's height is the proof the BEEF carries for it. Every answer is mapped
-/// ([`SendJudgment`]); `None` when the input BEEF and the signed
-/// transaction do not make one BEEF, so there is no BEEF to judge.
+/// ([`crate::beef_at_rest::read_at_rest`]) under the node's word at the tip
+/// of `word`, never below the highest height the bundle proves, as the
+/// doors take theirs. Each coin's era is settled as at the doors: a coin the
+/// bundle proves at the height of its proof, one it does not under every era
+/// its creator's interval of heights touches. The bundle's proofs are the
+/// signer's own, each root taken as carried. The answers map by the
+/// signer's rule ([`SendJudgment`]): a spend every reading refuses, not
+/// final, or spending a coinbase not matured is refused before anything is
+/// written; a spend whose readings differ, or that reaches before Genesis,
+/// or that the judgment does not judge for any other cause, is sent with no
+/// verdict, and the network judges it. `None` when the input BEEF and the
+/// signed transaction do not make one BEEF, so there is no BEEF to judge.
 pub async fn judgment_before_send(
     input_beef: &[u8],
     raw_tx: &[u8],
     word: &NodeWord,
 ) -> Option<SendJudgment> {
-    use crate::beef_at_rest::AtRestError;
-    let (bytes, highest) = bsv_sdk::transaction::Beef::from_binary(input_beef)
+    use crate::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
+    let bytes = bsv_sdk::transaction::Beef::from_binary(input_beef)
         .and_then(|mut beef| {
             let txid = beef.merge_raw_tx(raw_tx.to_vec(), None)?.txid();
-            let highest = beef.bumps().iter().map(|b| b.block_height).max();
-            Ok((beef.to_binary_atomic(txid)?, highest))
+            beef.to_binary_atomic(txid)
         })
         .ok()?;
-    // The tip as the payment doors take it: never below the highest height
-    // the bundle proves (`node_word::no_older_than`).
-    let word = NodeWord::at(crate::node_word::no_older_than(word.tip(), highest));
-    let mut source = crate::beef_at_rest::SliceSource(&bytes);
-    Some(match crate::beef_at_rest::judge(&mut source, &word).await {
+    let mut source = SliceSource(&bytes);
+    let judged = read_at_rest(
+        &mut source,
+        Some(&OwnProofs),
+        bytes.len() as u64,
+        Roots::Checked,
+        TipFrom::Held(word.tip()),
+    )
+    .await;
+    Some(match judged {
         Ok(_) => SendJudgment::Taken,
         Err(
             e @ (AtRestError::SpendRefused { .. }
@@ -178,6 +189,16 @@ pub async fn judgment_before_send(
         }
         Err(e) => SendJudgment::NotJudged(e.verdict_words()),
     })
+}
+
+/// The signer's own bundle: every root it carries is taken as carried, as
+/// the wallet stored it.
+struct OwnProofs;
+
+impl crate::services::chaintracker::HeaderService for OwnProofs {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> std::result::Result<bool, String> {
+        Ok(true)
+    }
 }
 
 /// Append against the current DB value, so concurrent posts cannot lose notes.

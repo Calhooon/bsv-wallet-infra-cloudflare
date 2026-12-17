@@ -1073,7 +1073,7 @@ fn the_work_budget_is_the_stacks_figure() {
     let total = (per_tx.as_str(), None);
     let rows: Vec<BudgetRow> = vec![
         (
-            "one input, 1,023 x 2 MiB hashed: within 2^31",
+            "one input within the per-input bound of 2^31 units",
             build(&case(
                 "w",
                 "",
@@ -1086,7 +1086,7 @@ fn the_work_budget_is_the_stacks_figure() {
             None,
         ),
         (
-            "one input, 1,024 x 2 MiB hashed: past 2^31",
+            "one input past the per-input bound of 2^31 units",
             build(&case(
                 "w",
                 "",
@@ -1099,7 +1099,7 @@ fn the_work_budget_is_the_stacks_figure() {
             Some(per_input),
         ),
         (
-            "two inputs, 600 x 2 MiB hashed each: each within, the total past",
+            "two inputs each within the per-input bound, together past the transaction's 2^31 units",
             two_inputs(600),
             V::NotJudged,
             Some(total),

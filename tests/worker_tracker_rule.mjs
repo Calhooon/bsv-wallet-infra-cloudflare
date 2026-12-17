@@ -1427,7 +1427,7 @@ try {
   // An action of the caller's spending one stored coin: `parent` (its output 0), carried in the action's
   // input BEEF with a proof at `beefHeight` (none: no input BEEF), and a stored proof at `provenHeight`.
   // `sign`: the child, signed by the caller from the parent (none: the child unlocks with nothing).
-  const action = async (n, { parentLock = TRUE, parent, beefHeight = 800000 + n, provenHeight = null, lockTime = 0, sequence = 0xffffffff, outputs = [TRUE], sign }) => {
+  const action = async (n, { parentLock = TRUE, parent, beefHeight = 800000 + n, inputBeef, provenHeight = null, lockTime = 0, sequence = 0xffffffff, outputs = [TRUE], sign }) => {
     parent ??= tx([{ prev: Buffer.alloc(32, n % 256), vout: n, script: Buffer.alloc(0), sequence: 0xffffffff }], [parentLock], 0)
     const child = sign ? await sign(parent) : tx([{ prev: hash(parent), vout: 0, script: Buffer.alloc(0), sequence }], outputs, lockTime)
     let provenId = null
@@ -1437,7 +1437,7 @@ try {
     }
     await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, proven_tx_id) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?, ?)", owner, `signer-parent-${n}`, txid(parent), parent, provenId)
     const parentId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`signer-parent-${n}`).first()).transaction_id
-    await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, 'unsigned', 1, 'fixture', ?, ?, ?)", owner, `signer-${n}`, txid(child), child, beefHeight === null ? null : provenBeef(parent, beefHeight))
+    await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, 'unsigned', 1, 'fixture', ?, ?, ?)", owner, `signer-${n}`, txid(child), child, inputBeef ?? (beefHeight === null ? null : provenBeef(parent, beefHeight)))
     const childId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`signer-${n}`).first()).transaction_id
     await sexec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 0, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", owner, parentId, sBasket, txid(parent), parentLock, childId)
     await sexec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unprocessed')", txid(child), child)
@@ -1578,6 +1578,23 @@ try {
     const r = await processIt(a, { isDelayed: true })
     assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
     assert.deepEqual(await state(a), queued)
+  })
+  // OP_0 OP_IF OP_VERIF OP_ENDIF OP_1: passes for a coin before Chronicle only.
+  const OLDER_ONLY = Buffer.from([0x00, 0x63, 0x65, 0x68, 0x51])
+  await check('s15 a send spending an unproven coin locked by OP_0 OP_IF OP_VERIF OP_ENDIF OP_1, its input BEEF proving the coin\'s parent at 700,000 (before Chronicle): the readings differ, no verdict: sent, nothing marked failed or invalid, no refusal recorded', async () => {
+    const grand = tx([{ prev: Buffer.alloc(32, 0x5a), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0)
+    const parent = tx([{ prev: hash(grand), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [OLDER_ONLY], 0)
+    const inputBeef = Buffer.concat([bumped(grand, 700000), Buffer.from([2, 1, 0]), grand, Buffer.from([0]), parent])
+    const a = await action(16, { parent, parentLock: OLDER_ONLY, inputBeef })
+    const before = signerPosts
+    const r = await processIt(a)
+    console.log(`  s15: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+    await sentUnjudged(a, r, before)
+  })
+  await check('s16 the same lock on a coin its input BEEF proves at 945,000 (after Chronicle): ERR_SPEND_REFUSED, nothing written, nothing posted', async () => {
+    const a = await action(17, { parentLock: OLDER_ONLY, beefHeight: 945000 })
+    const before = signerPosts
+    await refusedBeforeAnyWrite(a, await processIt(a), before, 'ERR_SPEND_REFUSED')
   })
 } finally { await signer.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)

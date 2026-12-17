@@ -12,13 +12,22 @@
 //!   amount out of range at an input whose coin's era is not settled is that
 //!   refusal at both doors;
 //! - `a_subject_carried_twice_is_proven_alike_at_both_doors`;
-//! - `two_transactions_spending_one_coin_are_refused_in_every_order`.
+//! - `two_transactions_spending_one_coin_are_refused_in_every_order`;
+//! - `a_proof_an_entry_does_not_name_is_waited_on_as_the_library_waits`: a
+//!   transaction a BUMP carries, written without naming it, ahead of its
+//!   parent: each door answers as for the same set written in the usual
+//!   order, whatever the size of the reads;
+//! - `a_transaction_carried_again_is_read_once`: a chain over a coin proven
+//!   before Chronicle, then its prefixes written again: each transaction's
+//!   other readings run once, as for the chain written once.
 
 use std::time::{Duration, Instant};
 
 use bsv_sdk::transaction::beef_stream::ChainTip;
 use bsv_sdk::transaction::Beef;
-use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestReading, Roots, TipFrom};
+use rust_wallet_infra::beef_at_rest::{
+    other_readings_run, read_at_rest, AtRestReading, Roots, TipFrom,
+};
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
@@ -312,5 +321,150 @@ fn two_transactions_spending_one_coin_are_refused_in_every_order() {
             assert_eq!(inline, "ERR_SPEND_REFUSED", "old {old}, order {order:?}");
             assert_eq!(at_rest, inline, "old {old}, order {order:?}");
         }
+    }
+}
+
+/// `OP_0 OP_IF OP_VERIF OP_ENDIF OP_1`: passes for a coin after Genesis and
+/// before Chronicle (`OP_VERIF` in an unexecuted branch is skipped), fails
+/// for a coin after Chronicle (it opens a branch the script never closes).
+const OLDER_ONLY: &[u8] = &[0x00, 0x63, 0x65, 0x68, 0x51];
+
+/// The at-rest door with the source read `size` bytes at a time.
+fn at_rest_in(bytes: &[u8], size: usize) -> String {
+    answer(
+        block_on(read_at_rest(
+            &mut Chunked { inner: bytes, size },
+            Some(&EveryRoot),
+            bytes.len() as u64,
+            Roots::Checked,
+            tip(),
+        ))
+        .map(|_| ())
+        .map_err(Error::from),
+    )
+}
+
+/// A transaction a BUMP carries, written without naming its BUMP, is
+/// unproven where the library reads it: it waits for its parent, and its
+/// children with it. Q is proven before Chronicle with an output of 150,000
+/// bytes; X spends Q, a BUMP carries X, and X is written with no index; U
+/// spends X, its output locked by [`OLDER_ONLY`]; the subject S spends U.
+/// Written X, U, S ahead of Q, as written Q first with X's index named, or
+/// with X unnamed: not judged at both doors, the readings differ, whatever
+/// the size of the reads.
+#[test]
+fn a_proof_an_entry_does_not_name_is_waited_on_as_the_library_waits() {
+    let mut filler = vec![0x00, 0x6a, 0x4e];
+    filler.extend_from_slice(&150_000u32.to_le_bytes());
+    filler.resize(filler.len() + 150_000, 0);
+    let q = tx(&[([0xA7; 32], 0)], &[(1_000, TRUE), (0, &filler)]);
+    let x = tx(&[(id(&q), 0)], &[(1_000, TRUE), (0, TRUE)]);
+    let u = tx(&[(id(&x), 0)], &[(1_000, OLDER_ONLY), (0, TRUE)]);
+    let s = tx(&[(id(&u), 0)], &[(900, TRUE)]);
+    let bumps = [bump_of(OLD - 1, id(&q)), bump_of(OLD, id(&x))];
+    let unsettled = "ERR_NOT_JUDGED coinEraUnsettled".to_string();
+    for (name, entries) in [
+        (
+            "X, U and S ahead of Q, X unnamed",
+            vec![
+                Entry::Raw(x.clone()),
+                Entry::Raw(u.clone()),
+                Entry::Raw(s.clone()),
+                Entry::Proven(0, q.clone()),
+            ],
+        ),
+        (
+            "Q first, X named",
+            vec![
+                Entry::Proven(0, q.clone()),
+                Entry::Proven(1, x.clone()),
+                Entry::Raw(u.clone()),
+                Entry::Raw(s.clone()),
+            ],
+        ),
+        (
+            "Q first, X unnamed",
+            vec![
+                Entry::Proven(0, q.clone()),
+                Entry::Raw(x.clone()),
+                Entry::Raw(u.clone()),
+                Entry::Raw(s.clone()),
+            ],
+        ),
+        (
+            "X named, U and S ahead of Q",
+            vec![
+                Entry::Proven(1, x.clone()),
+                Entry::Raw(u.clone()),
+                Entry::Raw(s.clone()),
+                Entry::Proven(0, q.clone()),
+            ],
+        ),
+    ] {
+        let bytes = atomic(id(&s), &beef(V2, &bumps, &entries));
+        let (got, _) = both(&bytes);
+        let small = at_rest_in(&bytes, 97);
+        println!(
+            "{name}: inline {}, at rest {}, at rest read 97 bytes at a time {small}",
+            got.0, got.1
+        );
+        assert_eq!(got, (unsettled.clone(), unsettled.clone()), "{name}");
+        assert_eq!(small, unsettled, "{name}, small reads");
+    }
+}
+
+/// The bytes of a chain over a coin proven before Chronicle with two
+/// outputs (the second never spent): U1 spends its first, U2 to U`m` each
+/// spend the one before, the subject spends U`m`; each output locked by
+/// `lock`. With `again`, the chain's prefixes U1..U`k` are written again
+/// after it, `k` from `m` down to 2.
+fn chain_again(m: usize, lock: &[u8], again: bool) -> Vec<u8> {
+    let p = proven(0xA8, 2, 1_000);
+    let mut links = Vec::new();
+    let mut prev = id(&p);
+    for _ in 0..m {
+        let t = tx(&[(prev, 0)], &[(1_000, lock)]);
+        prev = id(&t);
+        links.push(t);
+    }
+    let s = tx(&[(prev, 0)], &[(900, TRUE)]);
+    let mut entries = vec![Entry::Proven(0, p.clone())];
+    entries.extend(links.iter().cloned().map(Entry::Raw));
+    entries.push(Entry::Raw(s.clone()));
+    if again {
+        for k in (2..=m).rev() {
+            entries.extend(links[..k].iter().cloned().map(Entry::Raw));
+        }
+    }
+    atomic(id(&s), &beef(V2, &[bump_of(OLD, id(&p))], &entries))
+}
+
+/// A transaction's other readings run once however often it is carried, as
+/// the library keeps a repeat's first copy and runs nothing again: a chain
+/// of ten over a coin proven before Chronicle, each link's coin read in
+/// both eras, then its prefixes written again. The readings each door runs
+/// are those of the chain written once.
+#[test]
+fn a_transaction_carried_again_is_read_once() {
+    let taken = ("taken".to_string(), "taken".to_string());
+    for (name, lock) in [("any era", TRUE), ("older only", OLDER_ONLY)] {
+        let mut runs = Vec::new();
+        for again in [false, true] {
+            let bytes = chain_again(10, lock, again);
+            let before = other_readings_run();
+            let inline_answer = inline(&bytes);
+            let at_inline = other_readings_run() - before;
+            let rest_answer = at_rest(&bytes);
+            let at_rest_runs = other_readings_run() - before - at_inline;
+            println!(
+                "{name}, prefixes again {again}: inline {inline_answer} ({at_inline} readings), \
+                 at rest {rest_answer} ({at_rest_runs} readings)"
+            );
+            if name == "any era" {
+                assert_eq!((inline_answer, rest_answer), taken.clone(), "{name}");
+            }
+            runs.push((at_inline, at_rest_runs));
+        }
+        assert_eq!(runs[1], runs[0], "{name}: readings with the repeats");
     }
 }

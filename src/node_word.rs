@@ -17,8 +17,9 @@
 //! the two budgets below are the only figures of the server's own in a
 //! script's judgment. Both payment doors hand the word and the budgets to the
 //! library's stream verifier ([`NodeWord::verifier`], run by
-//! `crate::beef_at_rest::judge`), which resolves the word for each input
-//! itself, and `processAction` judges what it sends by the same judgment;
+//! `crate::beef_at_rest::read_at_rest`), which resolves the word for each
+//! input itself, and `processAction` judges what it sends by the same
+//! judgment;
 //! its one-input check, where it judges no input BEEF, asks the library's
 //! one-input door under the same word and budgets
 //! ([`NodeWord::input_rules`]).
@@ -210,9 +211,12 @@ thread_local! {
     /// The highest height this isolate has seen confirmed: a root the
     /// header client checked, or a tip it read.
     static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// When the newest read that has answered began (ms since epoch): only
-    /// a read begun at or after it changes the held tip or the silence.
-    static ANSWERED: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) };
+    /// How many reads of the tip this isolate has begun: each read's place
+    /// in the order reads begin, whatever the clock says.
+    static BEGUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The place of the newest read that has answered: only a read begun
+    /// after it changes the held tip or the silence.
+    static ANSWERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How often a request waiting on another request's read looks for its
@@ -303,7 +307,7 @@ pub fn forget_tip() {
     HELD_TIP.with(|held| *held.borrow_mut() = None);
     SEEN.with(|seen| seen.set(0));
     SILENT_SINCE.with(|s| *s.borrow_mut() = None);
-    ANSWERED.with(|a| a.set(i64::MIN));
+    ANSWERED.with(|a| a.set(0));
 }
 
 /// `tip`, never below `highest`, the highest checked height a payment
@@ -331,8 +335,10 @@ pub fn no_older_than(tip: Option<ChainTip>, highest: Option<u32>) -> Option<Chai
 /// (its request may have ended without answering). `None` when the header
 /// service does not answer or its headers do not make a tip ([`tip_of`]).
 /// A failed read's silence is counted from when it ended. Only a read begun
-/// at or after the newest read to answer changes the held tip or the
-/// silence: a read that ends late changes neither. A tip is never
+/// after the newest read to answer, in the order reads begin whatever the
+/// clock says, changes the held tip or the silence: a read that ends late
+/// changes neither, and a read begun after the clock steps backward
+/// replaces the tip held before. A tip is never
 /// below the highest height this isolate has seen confirmed
 /// ([`saw_header_at`]): a read that answers below it (one begun before a
 /// newer root was checked) is not held, and its answer is lifted to that
@@ -366,6 +372,10 @@ pub async fn mining_tip<H: HeaderService>(
             pause(TIP_WAIT_STEP_MS).await;
         }
     }
+    let place = BEGUN.with(|b| {
+        b.set(b.get() + 1);
+        b.get()
+    });
     let reader = Reader(Rc::new(RefCell::new(Reading {
         started: now,
         answer: None,
@@ -376,9 +386,9 @@ pub async fn mining_tip<H: HeaderService>(
     // A read that began before the newest one to answer changes nothing
     // held: neither the tip that read holds nor its silence.
     let newest = ANSWERED.with(|a| {
-        let newest = now >= a.get();
+        let newest = place > a.get();
         if newest {
-            a.set(now);
+            a.set(place);
         }
         newest
     });
@@ -757,6 +767,49 @@ mod tests {
         let next = block_on(mining_tip(&late, || past + 100));
         assert_eq!(next, Some(ChainTip::new(H, 5)), "the newer tip is held");
         assert_eq!(late.asked.get(), 2, "nothing asked again");
+        forget_tip();
+    }
+
+    /// A clock that steps backward holds no older answer: a tip held at
+    /// one time, the clock set back half an hour, a newer tip read then is
+    /// the one held, and once the clock passes the first time again the
+    /// older tip is not answered.
+    #[test]
+    fn a_clock_that_steps_backward_holds_no_older_tip() {
+        forget_tip();
+        let first = Served {
+            answer: Some(chain([5; 11])),
+            asked: Cell::new(0),
+        };
+        let newer = Served {
+            answer: Some(chain([7; 11])),
+            asked: Cell::new(0),
+        };
+        let t = 10_000_000;
+        assert_eq!(
+            block_on(mining_tip(&first, || t)),
+            Some(ChainTip::new(H, 5))
+        );
+        let back = t - 1_800_000;
+        assert_eq!(
+            block_on(mining_tip(&newer, || back)),
+            Some(ChainTip::new(H, 7))
+        );
+        assert_eq!(
+            block_on(mining_tip(&newer, || back + 100)),
+            Some(ChainTip::new(H, 7)),
+            "the newer tip is held"
+        );
+        let asked = newer.asked.get();
+        assert_eq!(
+            block_on(mining_tip(&newer, || t + 10)),
+            Some(ChainTip::new(H, 7)),
+            "the older tip is not answered"
+        );
+        println!(
+            "reads of the newer service: {asked} then {}",
+            newer.asked.get()
+        );
         forget_tip();
     }
 

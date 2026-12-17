@@ -17,7 +17,10 @@
 //     next honest payment at the newer height is taken;
 //  7. the walk of a payment is one step a transaction and an input whatever their order: a chain
 //     written every child ahead of its parent, at both doors; and a subject whose inputs are each
-//     read in both eras reads its transaction once.
+//     read in both eras reads its transaction once;
+//  8. a transaction a BUMP carries, written without naming it, waits for its parent as the
+//     library's verifier waits: the same set written in the usual order, the same verdict at both
+//     doors; and a transaction written again after its coins are spent is read once.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -67,12 +70,14 @@ const atomic = entries => {
 }
 // An AtomicBEEF (V2) of `wire` in that order, a transaction named twice written twice, the
 // subject `subject`.
+// An entry `{ ..., unnamed: true }` is written without naming the BUMP that carries it.
 const atomicWire = (wire, subject) => {
-  const proven = [...new Set(wire.filter(e => e.height !== undefined))]
+  const key = e => e.raw.toString('hex')
+  const proven = [...new Map(wire.filter(e => e.height !== undefined).map(e => [key(e), e])).values()]
   const bumps = proven.map(e => Buffer.concat([varint(e.height), Buffer.from([1, 1, 0, 2]), hash(e.raw)]))
-  const body = wire.map(e => e.height === undefined
+  const body = wire.map(e => e.height === undefined || e.unnamed
     ? Buffer.concat([Buffer.from([0]), e.raw])
-    : Buffer.concat([Buffer.from([1]), varint(proven.indexOf(e)), e.raw]))
+    : Buffer.concat([Buffer.from([1]), varint(proven.findIndex(p => key(p) === key(e))), e.raw]))
   return Buffer.concat([u32(0x01010101), hash(subject.raw), u32(0xefbe0002), varint(bumps.length), ...bumps,
     varint(wire.length), ...body])
 }
@@ -458,6 +463,65 @@ try {
     const [v, ms] = await timed(() => door('at rest', [g, u, x]))
     console.log(`  ${inputs} inputs read in both eras, at rest: ${v} in ${ms} ms`)
     await check('7b a subject whose every input is read in both eras, at rest: taken', async () => assert.equal(v, 'taken'))
+  }
+
+  // 8a. A transaction a BUMP carries, written without naming it, ahead of its parent: Q proven
+  // before Chronicle with an output of 150,000 bytes; X spending Q, carried at the next height and
+  // written with no index; U spending X, its output locked by OP_0 OP_IF OP_VERIF OP_ENDIF OP_1
+  // (passes for a coin before Chronicle only); the subject spending U. Written X, U, S, then Q,
+  // as written Q first with X named: not judged at both doors, the readings differ.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    const OLDER_ONLY = Buffer.from([0x00, 0x63, 0x65, 0x68, 0x51])
+    const filler = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4e]), u32(150000), Buffer.alloc(150000)])
+    const q = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE], [0, filler]]), height: 699999 }
+    const x = { raw: tx([[hash(q.raw), 0, Buffer.alloc(0)]], [[1000, OP_TRUE], [0, OP_TRUE]]), height: 700000 }
+    const u = { raw: tx([[hash(x.raw), 0, Buffer.alloc(0)]], [[1000, OLDER_ONLY], [0, OP_TRUE]]) }
+    const s = subjectOf(u.raw)
+    for (const [name, wire] of [['X, U and S ahead of Q, X unnamed', [{ ...x, unnamed: true }, u, s, q]], ['Q first, X named', [q, x, u, s]]]) {
+      for (const form of ['at rest', 'inline']) {
+        await check(`8a ${name}, ${form}: not judged (coinEraUnsettled)`, async () => {
+          const v = await door(form, wire, s)
+          console.log(`  ${name}, ${form}: ${v}`)
+          assert.equal(v, 'ERR_NOT_JUDGED coinEraUnsettled')
+        })
+      }
+    }
+  }
+
+  // 8b. A transaction written again after its coins are spent is read once: a coin proven before
+  // Chronicle with two outputs; U1 spends the first, its output locked by a lock that hashes 4 MB
+  // forty times (passing in both eras); U2 to U10 a chain over it, the subject over U10. Written
+  // once, and with the prefixes U1..Uk written again after it (k from 10 down to 2): U2's coin is
+  // read in both eras, once, so the repeats cost about what the bytes written once cost.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    const weighed = Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x9c, 0x08, 0x3d]), Buffer.from([0x80]),
+      Buffer.concat(Array.from({ length: 40 }, () => Buffer.from([0x76, 0xa8, 0x75]))), Buffer.from([0x75, 0x51])])
+    const again = repeat => {
+      const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE], [1000, OP_TRUE]]), height: 700000 + (++marker % 1000) }
+      const links = []
+      let prev = hash(p.raw)
+      for (let i = 0; i < 10; i++) { const t = { raw: tx([[prev, 0, Buffer.alloc(0)]], [[1000, i === 0 ? weighed : OP_TRUE]]) }; links.push(t); prev = hash(t.raw) }
+      const s = subjectOf(links[9].raw)
+      const wire = [p, ...links, s]
+      if (repeat) for (let k = 10; k >= 2; k--) wire.push(...links.slice(0, k))
+      return [wire, s]
+    }
+    for (const form of ['at rest', 'inline']) {
+      const [w1, s1] = again(false)
+      const [once, msOnce] = await timed(() => door(form, w1, s1))
+      const [w2, s2] = again(true)
+      const [twice, msAgain] = await timed(() => door(form, w2, s2))
+      console.log(`  ${form}: written once ${once} in ${msOnce} ms; its prefixes again ${twice} in ${msAgain} ms`)
+      await check(`8b a chain and its prefixes written again, ${form}: taken, each transaction read once`, async () => {
+        assert.equal(once, 'taken')
+        assert.equal(twice, 'taken')
+        assert.ok(msAgain < msOnce * 2, `again ${msAgain} ms, once ${msOnce} ms`)
+      })
+    }
   }
 } finally {
   for (const mf of instances) await mf.dispose()

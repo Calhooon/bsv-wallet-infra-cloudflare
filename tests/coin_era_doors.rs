@@ -15,9 +15,14 @@
 //!   proof under a lock only the newer era runs; the same with its proof; an
 //!   honest chain over a coin proven after Chronicle; an honest parent over
 //!   old coins paying to a public key hash;
+//! - `a_lock_that_passes_for_an_older_coin_only`: `OP_0 OP_IF OP_VERIF
+//!   OP_ENDIF OP_1`, at both doors and at `processAction`'s judgment of what
+//!   it sends;
 //! - `a_coin_of_any_true_height_in_its_interval`: the property over the
 //!   coin's true height on both sides of each boundary, with and without a
-//!   newer proven coin under its creator.
+//!   newer proven coin under its creator, with its proven creator's BUMP
+//!   named by its entry or not, at both doors and at `processAction`'s
+//!   judgment of what it sends.
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::primitives::bsv::sighash::{
@@ -51,6 +56,10 @@ pub const MTP: u32 = 1_700_000_000;
 const NEWER_ONLY: [u8; 4] = [0x52, 0x8d, 0x54, 0x87];
 /// `OP_TRUE`: passes in every era a door runs.
 const ANY_ERA: [u8; 1] = [0x51];
+/// `OP_0 OP_IF OP_VERIF OP_ENDIF OP_1`: passes only for a coin after Genesis
+/// and before Chronicle (the older era skips `OP_VERIF` in a branch not
+/// run; the newer one opens a branch with it that is never closed).
+const OLDER_ONLY: [u8; 5] = [0x00, 0x63, 0x65, 0x68, 0x51];
 
 // =============================================================================
 // Verdicts
@@ -146,6 +155,9 @@ pub struct Tx {
 
 pub struct Built {
     pub bytes: Vec<u8>,
+    /// The bundle without the subject, its transactions in the shape's
+    /// order: the input BEEF of the subject as the signer holds it.
+    pub input_beef: Vec<u8>,
     /// The judged spend: the subject, its one input spending `coin`'s output
     /// 0 locked by `lock`.
     pub subject: Vec<u8>,
@@ -166,6 +178,18 @@ pub fn build(shape: &[Tx], coin: usize, lock: &[u8]) -> Built {
 /// position in the shape, or `shape.len()` for the subject; a position named
 /// twice is the same transaction written twice.
 pub fn build_wire(shape: &[Tx], coin: usize, lock: &[u8], wire: &[usize]) -> Built {
+    build_named(shape, coin, lock, wire, &[])
+}
+
+/// [`build_wire`] with each proven transaction at a position of `unnamed`
+/// written without naming its BUMP (the BUMP is still carried).
+pub fn build_named(
+    shape: &[Tx],
+    coin: usize,
+    lock: &[u8],
+    wire: &[usize],
+    unnamed: &[usize],
+) -> Built {
     let mut bumps = Vec::new();
     let mut entries = Vec::new();
     let mut ids: Vec<[u8; 32]> = Vec::new();
@@ -193,7 +217,11 @@ pub fn build_wire(shape: &[Tx], coin: usize, lock: &[u8], wire: &[usize]) -> Bui
         match t.proven {
             Some(h) => {
                 bumps.push(bump_of(u64::from(h), txid));
-                entries.push(Entry::Proven(bumps.len() as u64 - 1, raw));
+                if unnamed.contains(&k) {
+                    entries.push(Entry::Raw(raw));
+                } else {
+                    entries.push(Entry::Proven(bumps.len() as u64 - 1, raw));
+                }
             }
             None => entries.push(Entry::Raw(raw)),
         }
@@ -205,11 +233,13 @@ pub fn build_wire(shape: &[Tx], coin: usize, lock: &[u8], wire: &[usize]) -> Bui
         Vec::new()
     };
     let subject = raw_tx(&[(ids[coin], 0, unlock)], &[ANY_ERA.to_vec()]);
+    let input_beef = beef(V2, &bumps, &entries);
     entries.push(Entry::Raw(subject.clone()));
     let written: Vec<Entry> = wire.iter().map(|k| entries[*k].clone()).collect();
     let bundle = beef(V2, &bumps, &written);
     Built {
         bytes: atomic(id(&subject), &bundle),
+        input_beef,
         subject,
         lock: lock.to_vec(),
     }
@@ -229,6 +259,14 @@ pub fn orders(n: usize) -> Vec<Vec<usize>> {
         }
     }
     all
+}
+
+/// `order`, then every transaction of it but the last written again: a
+/// repeat of the payment's prefix once its coins are spent.
+pub fn prefix_again(order: &[usize]) -> Vec<usize> {
+    let mut wire = order.to_vec();
+    wire.extend_from_slice(&order[..order.len() - 1]);
+    wire
 }
 
 /// `order` with each transaction but the last written a second time, right
@@ -326,6 +364,15 @@ fn both(b: &Built, tip: Option<u32>) -> (V, V) {
     (doors::inline(b, tip, true), doors::at_rest(b, tip))
 }
 
+/// `processAction`'s answer a door's answer maps to: what every reading
+/// refuses is refused before the send, what a door does not judge is sent.
+fn signer_of(door: &V) -> V {
+    match door {
+        V::NotJudged(_) => V::Other("sent".into()),
+        other => other.clone(),
+    }
+}
+
 // =============================================================================
 // The stack's coin-era vectors
 // =============================================================================
@@ -342,10 +389,7 @@ fn lock_for(judgment: &[&str]) -> Option<Vec<u8>> {
     match (ag, ac) {
         (true, true) => Some(ANY_ERA.to_vec()),
         (false, true) => Some(NEWER_ONLY.to_vec()),
-        // A lock that passes for a coin after Genesis and fails for one
-        // after Chronicle: under the standard word every opcode the newer
-        // era adds is refused, or a discouraged NOP, for an older coin, so
-        // no lock passes only for the older coin.
+        (true, false) => Some(OLDER_ONLY.to_vec()),
         _ => None,
     }
 }
@@ -504,13 +548,8 @@ fn the_stacks_coin_era_vectors_through_both_doors() {
             .collect();
         let tip = row["door_tip"].as_u64().map(|t| t as u32);
         let hypothesis = row["hypothesis"].as_bool().unwrap();
-        let (lock, built_as) = match lock_for(&judgment) {
-            Some(l) => (l, "exact"),
-            // `lag-taken` alone: its one reading at the door is after
-            // Genesis, so a lock that passes there and after Chronicle
-            // reads the same at the door; the node's verdict differs.
-            None if name == "lag-taken" => (ANY_ERA.to_vec(), "after Genesis and after"),
-            None => panic!("{name}: the row's judgment {judgment:?} cannot be built"),
+        let Some(lock) = lock_for(&judgment) else {
+            panic!("{name}: the row's judgment {judgment:?} cannot be built")
         };
         // An ancestry with no checked height: the shape's first transaction
         // has no input and no proof. It is built proven, and judged by the
@@ -547,11 +586,7 @@ fn the_stacks_coin_era_vectors_through_both_doors() {
                         want.short()
                     ));
                 }
-                if hypothesis
-                    && row["node_verdict"] == "fail"
-                    && *got == V::Taken
-                    && built_as == "exact"
-                {
+                if hypothesis && row["node_verdict"] == "fail" && *got == V::Taken {
                     wrong.push(format!(
                         "{name} {door} order {wire:?}: taken where the node fails"
                     ));
@@ -561,7 +596,7 @@ fn the_stacks_coin_era_vectors_through_both_doors() {
         }
         let (inline, rest) = &answers[0];
         report.push(format!(
-            "{name}: lock {built_as}; rule {}; inline {}; at rest {}; node {}; {} orders",
+            "{name}: rule {}; inline {}; at rest {}; node {}; {} orders",
             expected(row).short(),
             inline.short(),
             rest.as_ref()
@@ -610,6 +645,51 @@ fn an_unproven_parent_over_old_coins_with_a_newer_only_lock() {
     proven[2].proven = Some(910_000);
     let b = build(&proven, 2, &NEWER_ONLY);
     assert_eq!(both(&b, Some(NOW)), (V::Refused, V::Refused));
+}
+
+/// `OP_0 OP_IF OP_VERIF OP_ENDIF OP_1`, which passes only for a coin after
+/// Genesis and before Chronicle: a coin proven in the older era is taken at
+/// both doors and sent by `processAction`; one proven in the newer era is
+/// refused at all three; one whose creator is unproven over a coin proven
+/// in the older era is not judged at both doors (the readings differ) and
+/// sent by `processAction`, where the network judges it.
+#[test]
+fn a_lock_that_passes_for_an_older_coin_only() {
+    let proven = |h| {
+        [Tx {
+            inputs: vec![None],
+            proven: Some(h),
+        }]
+    };
+    let older = build(&proven(700_000), 0, &OLDER_ONLY);
+    assert!(node(&older, Some(700_000), NOW));
+    assert_eq!(both(&older, Some(NOW)), (V::Taken, V::Taken));
+    assert_eq!(doors::signer(&older, Some(NOW)), V::Taken);
+    let newer = build(&proven(950_000), 0, &OLDER_ONLY);
+    assert!(!node(&newer, Some(950_000), NOW));
+    assert_eq!(both(&newer, Some(NOW)), (V::Refused, V::Refused));
+    assert_eq!(doors::signer(&newer, Some(NOW)), V::Refused);
+    let shape = [
+        Tx {
+            inputs: vec![None],
+            proven: Some(700_000),
+        },
+        Tx {
+            inputs: vec![Some(0)],
+            proven: None,
+        },
+    ];
+    let unproven = build(&shape, 1, &OLDER_ONLY);
+    assert!(
+        node(&unproven, Some(700_001), NOW),
+        "mined in the older era"
+    );
+    assert!(!node(&unproven, None, NOW), "not mined");
+    let unsettled = V::NotJudged("coinEraUnsettled".into());
+    for tip in [Some(NOW), None] {
+        assert_eq!(both(&unproven, tip), (unsettled.clone(), unsettled.clone()));
+        assert_eq!(doors::signer(&unproven, tip), V::Other("sent".into()));
+    }
 }
 
 /// An honest chain: the unproven parent spends a coin proven after
@@ -710,6 +790,7 @@ fn a_transaction_carried_twice_changes_nothing() {
     let bumps = [bump_of(700_000, id(&p))];
     let at = |entries: &[Entry]| Built {
         bytes: atomic(id(&s), &beef(V2, &bumps, entries)),
+        input_beef: Vec::new(),
         subject: s.clone(),
         lock: NEWER_ONLY.to_vec(),
     };
@@ -773,6 +854,7 @@ fn heavy_payment(n: usize, lock_time: u32, sequence: u32) -> Built {
     let entries = [Entry::Proven(0, g), Entry::Raw(p), Entry::Raw(x.clone())];
     Built {
         bytes: atomic(id(&x), &beef(V2, &bumps, &entries)),
+        input_beef: Vec::new(),
         subject: x,
         lock: heavy_lock(),
     }
@@ -822,8 +904,16 @@ fn the_other_readings_are_inside_the_transactions_work_budget() {
 /// boundary: a door never takes what the node, at the true height, refuses;
 /// never answers "refused" for what the node takes at some height in the
 /// interval; and takes every case whose interval touches one era where the
-/// node takes it. Each case is also written in every order of its
-/// transactions, and with each written twice: the verdict never moves.
+/// node takes it. `processAction`'s judgment of the same spend refuses it
+/// where a door refuses it and sends what a door does not judge. Each case
+/// is also written in every order of its transactions, with each written
+/// twice, and with its prefix written again: the verdict never moves.
+/// Without a newer coin, each case is also built with its floor given by a
+/// transaction a BUMP carries over the coin proven at `floor`, written with
+/// its BUMP named and without, in every order, the at-rest door also read
+/// 13 bytes at a time: the verdict never moves; `processAction` answers as
+/// a door answers the bundle it judges (cut to the subject's ancestry by
+/// the library, which keeps no BUMP an entry does not name).
 #[test]
 fn a_coin_of_any_true_height_in_its_interval() {
     let chain = ChainParams::mainnet();
@@ -842,8 +932,9 @@ fn a_coin_of_any_true_height_in_its_interval() {
         Some(CHRONICLE + 3),
     ];
     let tips = [CHRONICLE - 2, CHRONICLE - 1, CHRONICLE, NOW];
-    let locks: [(&str, Vec<u8>); 3] = [
+    let locks: [(&str, Vec<u8>); 4] = [
         ("newer only", NEWER_ONLY.to_vec()),
+        ("older only", OLDER_ONLY.to_vec()),
         ("any era", ANY_ERA.to_vec()),
         ("key hash", p2pkh()),
     ];
@@ -894,6 +985,7 @@ fn a_coin_of_any_true_height_in_its_interval() {
                     let mut wires = orders(n);
                     wires.push(repeated(&(0..n).collect::<Vec<_>>()));
                     wires.push(repeated(&(0..n).rev().collect::<Vec<_>>()));
+                    wires.push(prefix_again(&(0..n).collect::<Vec<_>>()));
                     for wire in &wires {
                         orders_run += 1;
                         let other = both(&build_wire(&shape, coin, lock, wire), Some(tip));
@@ -902,6 +994,73 @@ fn a_coin_of_any_true_height_in_its_interval() {
                                 "floor {floor} newer {newer:?} tip {tip} lock {lname}: \
                                  order {wire:?} {other:?}, in order {in_order:?}"
                             ));
+                        }
+                    }
+                    let signed = doors::signer(&b, Some(tip));
+                    if signed != signer_of(&in_order.1) {
+                        wrong.push(format!(
+                            "floor {floor} newer {newer:?} tip {tip} lock {lname}: \
+                             processAction {signed:?}, the doors {in_order:?}"
+                        ));
+                    }
+                    // The floor through a transaction a BUMP carries, its
+                    // BUMP named by its entry and not, over a coin proven a
+                    // block before it (after Genesis: run where unnamed).
+                    if newer.is_none() && floor > GENESIS {
+                        let carried = [
+                            Tx {
+                                inputs: vec![None],
+                                proven: Some(floor - 1),
+                            },
+                            Tx {
+                                inputs: vec![Some(0)],
+                                proven: Some(floor),
+                            },
+                            Tx {
+                                inputs: vec![Some(1)],
+                                proven: None,
+                            },
+                        ];
+                        let all: Vec<usize> = (0..4).collect();
+                        for unnamed in [&[][..], &[1][..]] {
+                            let mut wires = orders(4);
+                            wires.push(prefix_again(&all));
+                            for wire in &wires {
+                                orders_run += 1;
+                                let c = build_named(&carried, 2, lock, wire, unnamed);
+                                let other = (
+                                    doors::inline(&c, Some(tip), true),
+                                    doors::at_rest(&c, Some(tip)),
+                                );
+                                let small = doors::at_rest_in(&c, Some(tip), 13);
+                                if other != in_order || small != in_order.1 {
+                                    wrong.push(format!(
+                                        "floor {floor} tip {tip} lock {lname}: carried, \
+                                         unnamed {unnamed:?} order {wire:?} {other:?}, \
+                                         small reads {small:?}, in order {in_order:?}"
+                                    ));
+                                }
+                            }
+                            // The signer judges its bundle as the library
+                            // cuts it to the subject's ancestry, which keeps
+                            // no BUMP an entry does not name: X unnamed is
+                            // then unproven there, as at a door.
+                            let c = build_named(&carried, 2, lock, &all, unnamed);
+                            let signed = doors::signer(&c, Some(tip));
+                            let judged = if unnamed.is_empty() {
+                                in_order.1.clone()
+                            } else {
+                                let mut cut = carried.clone();
+                                cut[1].proven = None;
+                                doors::at_rest(&build(&cut, 2, lock), Some(tip))
+                            };
+                            if signed != signer_of(&judged) {
+                                wrong.push(format!(
+                                    "floor {floor} tip {tip} lock {lname}: carried, \
+                                     unnamed {unnamed:?}: processAction {signed:?}, \
+                                     at rest on its bundle {judged:?}"
+                                ));
+                            }
                         }
                     }
                     for (door, got) in [("inline", in_order.0), ("at rest", in_order.1)] {
@@ -944,7 +1103,9 @@ const ORDER_SEED: u64 = 0x0084_0841_6A5D_C0DE;
 /// A payment of many transactions (three proven, all before Chronicle or
 /// one after it, eight unproven spending them and each other) written in forty
 /// orders shuffled from [`ORDER_SEED`], with each lock: the verdict at
-/// each door is the verdict of the bytes written parent first.
+/// each door is the verdict of the bytes written parent first. Then the
+/// same with a fourth proven transaction, spending the first, written with
+/// its BUMP named and without, in twenty orders each.
 #[test]
 fn a_payment_of_many_transactions_in_shuffled_orders() {
     let mut state = ORDER_SEED;
@@ -1013,6 +1174,76 @@ fn a_payment_of_many_transactions_in_shuffled_orders() {
                     }
                 }
                 println!("proven {heights:?} lock {lname} tip {tip:?}: {in_order:?}");
+            }
+        }
+    }
+    // A fourth proven transaction a BUMP carries, spending the first's
+    // output, written with its BUMP named and without: the unproven ones
+    // spend it in the first's place. Each shuffle at both doors and at rest
+    // read 13 bytes at a time, as the bytes written parent first and named.
+    let mut carried_shape = Vec::new();
+    let mut unspent: Vec<usize> = vec![3, 1, 2];
+    for k in 4..12 {
+        let take = if k == 11 {
+            unspent.len()
+        } else {
+            1 + next(2).min(unspent.len() - 1)
+        };
+        let mut inputs = Vec::new();
+        for _ in 0..take {
+            inputs.push(Some(unspent.remove(next(unspent.len()))));
+        }
+        carried_shape.push(inputs);
+        unspent.push(k);
+    }
+    for heights in [
+        [700_000, 800_000, CHRONICLE - 10],
+        [700_000, CHRONICLE - 10, CHRONICLE + 10],
+    ] {
+        let mut txs: Vec<Tx> = heights
+            .iter()
+            .map(|h| Tx {
+                inputs: vec![None],
+                proven: Some(*h),
+            })
+            .collect();
+        txs.push(Tx {
+            inputs: vec![Some(0)],
+            proven: Some(heights[0] + 1_000),
+        });
+        txs.extend(carried_shape.iter().map(|inputs| Tx {
+            inputs: inputs.clone(),
+            proven: None,
+        }));
+        let coin = txs.len() - 1;
+        let n = txs.len() + 1;
+        for (lname, lock) in [
+            ("newer only", NEWER_ONLY.to_vec()),
+            ("older only", OLDER_ONLY.to_vec()),
+            ("any era", ANY_ERA.to_vec()),
+        ] {
+            for tip in [Some(NOW), Some(CHRONICLE - 1), None] {
+                let in_order = both(&build(&txs, coin, &lock), tip);
+                for _ in 0..20 {
+                    let mut wire: Vec<usize> = (0..n).collect();
+                    for i in (1..n).rev() {
+                        wire.swap(i, next(i + 1));
+                    }
+                    for unnamed in [&[][..], &[3][..]] {
+                        runs += 1;
+                        let b = build_named(&txs, coin, &lock, &wire, unnamed);
+                        let got = both(&b, tip);
+                        let small = doors::at_rest_in(&b, tip, 13);
+                        if got != in_order || small != in_order.1 {
+                            wrong.push(format!(
+                                "carried, proven {heights:?} lock {lname} tip {tip:?} \
+                                 unnamed {unnamed:?} order {wire:?}: {got:?}, small reads \
+                                 {small:?}, in order {in_order:?}"
+                            ));
+                        }
+                    }
+                }
+                println!("carried, proven {heights:?} lock {lname} tip {tip:?}: {in_order:?}");
             }
         }
     }
