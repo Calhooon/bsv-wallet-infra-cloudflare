@@ -218,9 +218,18 @@ are named by their program and their date, and the manifest then read 0.1.0.
   The remedy is to present the payment without what lies above its proven
   transactions. Nothing above a proven transaction makes a door take
   (`docs/DIVERGENCES.md` row 38).
-- **An AtomicBEEF carrying a transaction its subject does not reach is
-  refused at both doors**: inline as its structure; at rest, the first
-  refusal its stream meets (`docs/DIVERGENCES.md` row 39).
+- **An AtomicBEEF that is not a payment by a check a stream can make
+  only at its end is refused at both doors**: a transaction waiting for
+  a parent the bytes never carry, the subject missing, or a transaction
+  the subject does not reach. Inline, the door that holds the whole
+  bytes answers their structure (`-32602`, no member) before any script
+  is run; at rest, the door that reads a stream answers the first
+  refusal its stream meets: where another transaction of the bytes is
+  refused or not judged before the stream's end (a script,
+  `ERR_NOT_JUDGED`, `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, a budget),
+  that typed answer, and where none is, their structure. The answer of
+  record for such bytes is the structure refusal (`docs/DIVERGENCES.md`
+  row 39).
 - **A payment presented at rest that no broadcaster has taken stays
   `unproven`** and is sent again by the monitor on each pass, whatever a
   broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
@@ -255,7 +264,7 @@ are named by their program and their date, and the manifest then read 0.1.0.
   coin proven before Chronicle, locked by `OP_0 OP_IF OP_VERIF OP_ENDIF
   OP_1`, sent with no verdict, and the same lock on a coin proven after
   Chronicle refused before any write; a send whose two inputs are not
-  taken, sent with no verdict, one input's other reading run; and a send
+  taken, sent with no verdict; and a send
   over a proven transaction whose input BEEF carries its unproven parent
   above it, in both halves of row 38, sent with no verdict.
 - `tests/tracker_rule.rs`: the one-input check of a failing script by the
@@ -333,8 +342,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   prefixes written again, read once; and five payments in which a copy
   names its proof after an earlier copy waits for a parent, each answered
   at both doors as its usual form; at both doors, a subject whose two
-  inputs are not taken, one input's other reading run (read from the
-  Worker's log line); both halves of row 38; and row 39's two answers.
+  inputs are not taken, not judged at its input 0; both halves of row
+  38; and row 39's two answers.
 
 ## 0.8.3, 2026-12-13: bsv-rs 0.9.10; relinquish answers for the caller's own row; processAction compares the signed outputs
 

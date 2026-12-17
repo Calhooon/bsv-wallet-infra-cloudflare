@@ -24,8 +24,10 @@
 //  9. a copy naming its proof, of a transaction whose earlier copy waits for a parent: five
 //     payments, each answered at both doors as its usual form (each transaction once, where the
 //     library's verifier takes it, proven where it proves it);
-// 10. a transaction's other readings stop at its first input not taken: one input's run, read
-//     from the Worker's log line, at both doors;
+// 10. a transaction's other readings stop at its first input not taken: not judged at its
+//     subject's input 0, at both doors, in the Worker runtime (the count of inputs run is held
+//     natively by `tests/every_form.rs`
+//     `a_transactions_other_readings_stop_at_its_first_input_not_taken`);
 // 11. a subject over a proven transaction whose unproven parent the payment carries: not judged
 //     naming that parent at both doors, in both halves; without it, taken;
 // 12. an AtomicBEEF carrying a transaction the subject does not reach: refused at both doors,
@@ -190,27 +192,6 @@ const options = {
     BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'false', BROADCASTER: 'arc', BEEF_AT_REST_BUCKET: BUCKET },
   d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService: outbound,
 }
-// The Worker's log lines of other readings, in order, and who waits for the next.
-const readings = []
-let onReading = null
-options.handleRuntimeStdio = (stdout, stderr) => {
-  for (const stream of [stdout, stderr]) {
-    let pending = ''
-    stream.on('data', chunk => {
-      pending += chunk.toString()
-      const lines = pending.split('\n')
-      pending = lines.pop()
-      for (const line of lines) {
-        const m = /otherReadings: (\d+) of (\d+) inputs run, (\d+) units charged/.exec(line)
-        if (!m) { if (line.trim()) console.log(line); continue }
-        readings.push({ run: Number(m[1]), of: Number(m[2]), charged: Number(m[3]) })
-        if (onReading) { const f = onReading; onReading = null; f(readings[readings.length - 1]) }
-      }
-    })
-  }
-}
-// The next log line of other readings (the line a judgment writes as it runs).
-const nextReading = () => new Promise(resolve => { onReading = resolve })
 let failed = 0, ran = 0
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 const timed = async f => { const t = Date.now(); const v = await f(); return [v, Date.now() - t] }
@@ -621,26 +602,22 @@ try {
   }
 
   // 10. A transaction's other readings stop at its first input not taken: G proven at 700,000;
-  // U over it, unproven, two outputs whose lock passes for a coin after Chronicle only; the
-  // subject spending both. Not judged at the subject's input 0; one input's other reading run.
+  // U over it, unproven, two outputs under a lock that passes for a coin after Chronicle only;
+  // the subject spending both. The answer in the Worker runtime: not judged at the subject's
+  // input 0. The count of inputs run (one) is held natively by `tests/every_form.rs`
+  // `a_transactions_other_readings_stop_at_its_first_input_not_taken`.
   {
     door = await boot()
     served = tipAt(980000)
-    // OP_0 OP_IF OP_VERIF OP_ELSE OP_1 (OP_DUP OP_SHA256 OP_DROP) x3 OP_DROP OP_0 OP_VERIFY
-    // OP_ENDIF OP_ENDIF OP_1
     const lock = Buffer.from([0x00, 0x63, 0x65, 0x67, 0x51, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x75, 0x00, 0x69, 0x68, 0x68, 0x51])
     for (const form of ['inline', 'at rest']) {
       const g = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE]]), height: 700000 }
       const u = { raw: tx([[hash(g.raw), 0, Buffer.alloc(0)]], [[400, lock], [400, lock]]) }
       const s = { raw: tx([[hash(u.raw), 0, Buffer.alloc(0)], [hash(u.raw), 1, Buffer.alloc(0)]], [[700 - (++marker % 300), OP_TRUE]]) }
-      const line = nextReading()
       const v = await door(form, [g, u, s])
-      const r = await line
-      console.log(`  10 ${form}: ${v}; other readings: ${r.run} of ${r.of} inputs run, ${r.charged} units charged`)
-      await check(`10 two inputs, the first not taken, ${form}: not judged (coinEraUnsettled), one input's other reading run`, async () => {
+      console.log(`  10 ${form}: ${v}`)
+      await check(`10 two inputs, the first not taken, ${form}: not judged (coinEraUnsettled)`, async () => {
         assert.equal(v, 'ERR_NOT_JUDGED coinEraUnsettled')
-        assert.equal(r.of, 2)
-        assert.equal(r.run, 1)
       })
     }
   }

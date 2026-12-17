@@ -33,30 +33,8 @@ const SHIFTS = [
   ['OP_RSHIFT by -1', NEGATIVE_ONE, OP_RSHIFT, false],
 ]
 let posts = 0
-// The Worker's log lines of other readings, and who waits for the next.
-let onReading = null
-const stdio = (stdout, stderr) => {
-  for (const stream of [stdout, stderr]) {
-    let pending = ''
-    stream.on('data', chunk => {
-      pending += chunk.toString()
-      const lines = pending.split('\n')
-      pending = lines.pop()
-      for (const line of lines) {
-        const m = /otherReadings: (\d+) of (\d+) inputs run, (\d+) units charged/.exec(line)
-        // The end of a processAction call that reached its end: no reading after it.
-        if (!m && onReading && line.includes('BENCH process_action.total')) { const f = onReading; onReading = null; f(null) }
-        if (!m) { if (line.trim()) console.log(line); continue }
-        if (onReading) { const f = onReading; onReading = null; f({ run: Number(m[1]), of: Number(m[2]), charged: Number(m[3]) }) }
-      }
-    })
-  }
-}
-// The next log line of other readings (the line a judgment writes as it runs), or null at the
-// end of a processAction call that wrote none.
-const nextReading = () => new Promise(resolve => { onReading = resolve })
 const boot = async (bindings, outboundService) => {
-  const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'), handleRuntimeStdio: stdio,
+  const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'),
     modulesRules: [{ type: 'ESModule', include: ['**/*.js', '**/*.mjs'] }, { type: 'CompiledWasm', include: ['**/*.wasm'] }],
     compatibilityDate: '2024-01-01', host: '127.0.0.1', port: 0,
     bindings: { SERVER_PRIVATE_KEY: PrivateKey.fromRandom().toHex(), MONITOR_TRIGGER_KEY: 'fixture-monitor', ...bindings },
@@ -1627,25 +1605,21 @@ try {
       : Buffer.concat([Buffer.from([1, proven.indexOf(e)]), e.raw]))
     return Buffer.concat([u32(0xefbe0002), Buffer.from([bumps.length]), ...bumps, Buffer.from([entries.length]), ...body])
   }
-  // OP_0 OP_IF OP_VERIF OP_ELSE OP_1 (OP_DUP OP_SHA256 OP_DROP) x3 OP_DROP OP_0 OP_VERIFY
-  // OP_ENDIF OP_ENDIF OP_1: passes for a coin after Chronicle only.
+  // A lock that passes for a coin after Chronicle only: the send's other readings stop at its
+  // first input not taken, and its answer here is the Worker's (the count of inputs run is held
+  // natively by `tests/every_form.rs`
+  // `a_transactions_other_readings_stop_at_its_first_input_not_taken`).
   const LATER = Buffer.from([0x00, 0x63, 0x65, 0x67, 0x51, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x75, 0x00, 0x69, 0x68, 0x68, 0x51])
-  await check('s17 a send spending two outputs of an unproven coin whose creator its input BEEF proves at 700,000, each under a lock for a coin after Chronicle only: no verdict, sent; one input\'s other reading run', async () => {
+  await check('s17 a send spending two outputs of an unproven coin whose creator its input BEEF proves at 700,000, each under a lock for a coin after Chronicle only: no verdict, sent', async () => {
     const grand = { raw: tx([{ prev: Buffer.alloc(32, 0x5b), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE, TRUE], 0), height: 700000 }
     const parent = tx([0, 1].map(vout => ({ prev: hash(grand.raw), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [LATER, LATER], 0)
     const sign = async p => tx([0, 1].map(vout => ({ prev: hash(p), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [TRUE], 0)
     const a = await action(18, { parent, parentLock: LATER, inputBeef: beefOf([grand, { raw: parent }]), sign })
     headerRoots.set(700000, Buffer.from(hash(grand.raw)).reverse().toString('hex'))
     const before = signerPosts
-    const line = nextReading()
     const r = await processIt(a)
     console.log(`  s17: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
     await sentUnjudged(a, r, before)
-    const read = await line
-    console.log(`  s17: other readings: ${read ? `${read.run} of ${read.of} inputs run, ${read.charged} units charged` : 'none'}`)
-    assert.ok(read, 'no other readings')
-    assert.equal(read.of, 2)
-    assert.equal(read.run, 1)
   })
   // The send spends X, its input BEEF proving X at 945,000 and carrying X's parent Q, unproven,
   // over C, unproven, over G proven at 700,000, C's output under a lock the eras read

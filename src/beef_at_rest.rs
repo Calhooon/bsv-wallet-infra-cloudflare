@@ -1351,8 +1351,8 @@ pub fn take_readings_spent() -> ReadingsSpent {
 }
 
 /// One transaction's other readings, added to this thread's
-/// [`ReadingsSpent`]; in the Worker, one line of the log.
-fn spent_on(of: usize, one: ReadingsSpent) {
+/// [`ReadingsSpent`].
+fn spent_on(one: ReadingsSpent) {
     READINGS_SPENT.with(|s| {
         let mut all = s.get();
         all.inputs += one.inputs;
@@ -1361,15 +1361,6 @@ fn spent_on(of: usize, one: ReadingsSpent) {
         all.most_uncharged = all.most_uncharged.max(one.most_uncharged);
         s.set(all);
     });
-    #[cfg(target_arch = "wasm32")]
-    worker::console_log!(
-        "otherReadings: {} of {} inputs run, {} units charged",
-        one.inputs,
-        of,
-        one.charged
-    );
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = of;
 }
 
 /// The other readings of one transaction's unsettled inputs (`inputs`, in
@@ -1478,7 +1469,7 @@ fn other_readings(
             break;
         }
     }
-    spent_on(inputs.len(), spent);
+    spent_on(spent);
     read
 }
 

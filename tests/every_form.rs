@@ -66,10 +66,10 @@ const ANY_ERA_4: &[u8] = &[0x51, 0x61, 0x61, 0x61];
 /// `OP_0 OP_NOP OP_NOP OP_NOP`: fails in every era, four bytes.
 const NO_ERA_4: &[u8] = &[0x00, 0x61, 0x61, 0x61];
 
-/// A lock that passes for a coin after Chronicle only, its other reading
-/// charged in units by `n` (`OP_0 OP_IF OP_VERIF OP_ELSE OP_1` and `n` of
-/// `OP_DUP OP_SHA256 OP_DROP`, then `OP_DROP OP_0 OP_VERIFY OP_ENDIF
-/// OP_ENDIF OP_1`).
+/// A lock that passes for a coin after Chronicle only, `n` its one
+/// parameter: the tests that spend it hold that a transaction's other
+/// readings stop at its first input not taken, inside the work budget's
+/// bounds.
 fn newer_only_of(n: usize) -> Vec<u8> {
     let mut s = vec![0x00, 0x63, 0x65, 0x67, 0x51];
     for _ in 0..n {
