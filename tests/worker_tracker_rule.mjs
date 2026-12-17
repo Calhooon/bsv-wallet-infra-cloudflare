@@ -1631,8 +1631,8 @@ try {
   // OP_ENDIF OP_ENDIF OP_1: passes for a coin after Chronicle only.
   const LATER = Buffer.from([0x00, 0x63, 0x65, 0x67, 0x51, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x76, 0xa8, 0x75, 0x75, 0x00, 0x69, 0x68, 0x68, 0x51])
   await check('s17 a send spending two outputs of an unproven coin whose creator its input BEEF proves at 700,000, each under a lock for a coin after Chronicle only: no verdict, sent; one input\'s other reading run', async () => {
-    const grand = { raw: tx([{ prev: Buffer.alloc(32, 0x5b), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0), height: 700000 }
-    const parent = tx([{ prev: hash(grand.raw), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [LATER, LATER], 0)
+    const grand = { raw: tx([{ prev: Buffer.alloc(32, 0x5b), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE, TRUE], 0), height: 700000 }
+    const parent = tx([0, 1].map(vout => ({ prev: hash(grand.raw), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [LATER, LATER], 0)
     const sign = async p => tx([0, 1].map(vout => ({ prev: hash(p), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [TRUE], 0)
     const a = await action(18, { parent, parentLock: LATER, inputBeef: beefOf([grand, { raw: parent }]), sign })
     headerRoots.set(700000, Buffer.from(hash(grand.raw)).reverse().toString('hex'))
