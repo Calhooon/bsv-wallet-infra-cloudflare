@@ -59,7 +59,6 @@ rusqlite = { version = "0.32", features = ["bundled", "limits"] }
 
 # The tests' build of SHA-256 (the `sha2` crate, which bsv-rs hashes with) is
 # optimised: the payment doors' work budget rows (tests/payment_doors_agree.rs)
-# hash 2^31 bytes a run at each door, minutes at opt-level 0. The release
-# build is not touched.
+# hash 2^31 bytes a run at each door. The release build is not touched.
 [profile.dev.package.sha2]
 opt-level = 3
