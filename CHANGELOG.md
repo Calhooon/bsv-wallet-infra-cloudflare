@@ -222,14 +222,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
   only at its end is refused at both doors**: a transaction waiting for
   a parent the bytes never carry, the subject missing, or a transaction
   the subject does not reach. Inline, the door that holds the whole
-  bytes answers their structure (`-32602`, no member) before any script
-  is run; at rest, the door that reads a stream answers the first
-  refusal its stream meets: where another transaction of the bytes is
-  refused or not judged before the stream's end (a script,
-  `ERR_NOT_JUDGED`, `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, a budget),
-  that typed answer, and where none is, their structure. The answer of
-  record for such bytes is the structure refusal (`docs/DIVERGENCES.md`
-  row 39).
+  bytes, with `BEEF_VERIFICATION` `strict` (the default), refuses them
+  `-32602` with no member before any script is run; at rest, the door
+  that reads a stream answers the first refusal its stream meets: where
+  another transaction of the bytes is refused or not judged before the
+  stream's end (a script, `ERR_NOT_JUDGED`, `ERR_NOT_FINAL`,
+  `ERR_IMMATURE_COINBASE`, a budget), that typed answer, and where none
+  is, their structure. The answer of record for such bytes is the
+  structure refusal (`docs/DIVERGENCES.md` row 39).
 - **A payment presented at rest that no broadcaster has taken stays
   `unproven`** and is sent again by the monitor on each pass, whatever a
   broadcaster answers; with `INTERNALIZE_ZERO_CONF` on, a basket
