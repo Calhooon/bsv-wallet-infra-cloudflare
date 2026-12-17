@@ -32,9 +32,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
   creator. Each transaction is placed once, where bsv-rs's verifier first
   takes it: a copy whose entry names a BUMP that carries its txid is placed
   proven where it is read, as the verifier folds it, even where an earlier
-  copy of it waits for a parent. A door takes a payment only where its own
-  walk placed the subject; a payment the verifier takes and the walk has
-  not placed is `ERR_NOT_JUDGED`, `cause: "other"`. The walk that settles them takes one
+  copy of it waits for a parent. A door takes a payment only where its walk
+  placed the subject and read its inputs: a payment the verifier takes is
+  `ERR_NOT_JUDGED`, `cause: "other"`, where the walk has not placed the
+  subject, has not placed a transaction it came to, or holds an input whose
+  coin's interval touches more than one era without that coin, naming the
+  transaction and the input. The spend's height is one value for a
+  payment, fixed when the tip is taken, after every proof is checked and
+  before any transaction is placed. The walk that settles them takes one
   step for each transaction and each input, whatever the order: the
   transactions that wait are keyed by txid, each with the count of its
   creators not yet placed, and a creator's placing wakes only those that
@@ -278,8 +283,13 @@ are named by their program and their date, and the manifest then read 0.1.0.
   doors; each transaction's other readings run at most once; both doors
   agree. 20,000 forms in the suite, more under `EVERY_FORM_COUNT`. And at
   both doors, five payments in which a copy names its proof after an
-  earlier copy waits for a parent, each answered as its usual form; and a
-  walk that has not placed the subject, not judged.
+  earlier copy waits for a parent, each answered as its usual form; a
+  walk that has not placed the subject, one that holds an unsettled input
+  without its coin, and one with a transaction it could not place, each
+  not judged; no form answered with the walk's own `other`; and a payment
+  whose proofs lie on both sides of Chronicle, in each order, with no tip
+  and a tip below them, read 1, 13 and 65,536 bytes at a time: one spend
+  height, the same answer at both doors.
 - `tests/worker_coin_era.mjs`: in the Worker runtime, the tip's read past
   its limit, one read shared by concurrent payments, a silent header
   service remembered and asked again, a proof above the held tip at both

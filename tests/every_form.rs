@@ -20,8 +20,11 @@
 //!   it names) equals that door's answer on the usual form; a form the
 //!   library refuses as a form is refused so at both doors; a transaction's
 //!   other readings run at most once; nothing is taken that the usual form
-//!   does not take; both doors agree. `EVERY_FORM_COUNT` sets how many
-//!   forms are drawn (20,000 by default), `EVERY_FORM_SEED` the seed.
+//!   does not take; both doors agree; no answer is the walk's own
+//!   `other`. `EVERY_FORM_COUNT` sets how many forms are drawn (20,000 by
+//!   default), `EVERY_FORM_SEED` the seed.
+//! - `the_spend_height_is_one_value_for_a_payment`: proofs on both sides of
+//!   Chronicle in each order, with no tip and a tip below them: one answer;
 //! - `two_spenders_of_one_coin`: the library's answer, at both doors in
 //!   each order.
 
@@ -393,6 +396,14 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
             "readings run {ri} inline, {ra} at rest, of {distinct} transactions"
         ));
     }
+    // (v) The walk places every transaction it comes to and reads every
+    // input it owes a reading: no answer is its own `other`.
+    let walk_short = |a: &A| matches!(a, A::Typed { code, cause, .. } if code == "ERR_NOT_JUDGED" && cause == "other");
+    for (door, a) in [("inline", &fi), ("at rest", &fa)] {
+        if walk_short(a) {
+            wrong.push(format!("{door} {a:?}: the walk did not read the payment"));
+        }
+    }
     let usual = match library_refuses_form(&w.bytes, tip) {
         // A form the library refuses as a form: that refusal at both doors.
         Some(kind) => {
@@ -420,6 +431,9 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
                     ui.short(),
                     ua.short()
                 ));
+            }
+            if walk_short(&ui) || walk_short(&ua) {
+                wrong.push("the usual form: the walk did not read the payment".to_string());
             }
             if (fi == A::Taken && ui != A::Taken) || (fa == A::Taken && ua != A::Taken) {
                 wrong.push("taken where the usual form is not".to_string());
@@ -779,6 +793,88 @@ fn every_form_answers_as_its_usual_form() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// The spend's height is one value for a payment: every proof is checked
+/// before the tip is taken and any transaction placed. P proven before
+/// Chronicle; M proven at Chronicle; Q unproven over P, its output passing
+/// for an older coin only; the subject spending Q and M. With no tip, and
+/// with a tip below M's height, the proofs in each order, each copy named
+/// or not, and the at-rest door reading 1, 13 and 65,536 bytes at a time:
+/// each answers `coinEraUnsettled` at the subject's spend of Q, at both
+/// doors.
+#[test]
+fn the_spend_height_is_one_value_for_a_payment() {
+    use Name::{Named as N, Unnamed as U};
+    let p_first = vec![
+        t(&[], &[OLDER_ONLY], Some(800_000)),
+        t(&[], &[ANY_ERA], Some(CHRONICLE)),
+        t(&[(0, 0)], &[OLDER_ONLY], None),
+        t(&[(2, 0), (1, 0)], &[ANY_ERA], None),
+    ];
+    let m_first = vec![
+        t(&[], &[ANY_ERA], Some(CHRONICLE)),
+        t(&[], &[OLDER_ONLY], Some(800_000)),
+        t(&[(1, 0)], &[OLDER_ONLY], None),
+        t(&[(2, 0), (0, 0)], &[ANY_ERA], None),
+    ];
+    let judge_at = |bytes: &[u8], tip: Option<ChainTip>, size: usize| -> (A, A) {
+        let inline = match block_on(inline_script_check(
+            bytes,
+            "the subject",
+            Some(&EveryRoot),
+            Roots::Checked,
+            TipFrom::Held(tip),
+        )) {
+            Ok(()) => A::Taken,
+            Err(e) => A::of(&e),
+        };
+        let at_rest = match block_on(read_at_rest(
+            &mut Chunked { inner: bytes, size },
+            Some(&EveryRoot),
+            bytes.len() as u64,
+            Roots::Checked,
+            TipFrom::Held(tip),
+        )) {
+            Ok(_) => A::Taken,
+            Err(e) => A::of(&e.into()),
+        };
+        (inline, at_rest)
+    };
+    let mut wrong = Vec::new();
+    for (name, set) in [("P first", &p_first), ("M first", &m_first)] {
+        for copies in [
+            vec![(0, N), (1, N), (2, U), (3, U)],
+            vec![(3, U), (2, U), (1, N), (0, N)],
+            vec![(2, U), (0, N), (3, U), (1, N)],
+        ] {
+            let form = Form {
+                set,
+                salt: 0x0084_0003,
+                copies: copies.clone(),
+            };
+            let w = form.write();
+            let s = w.txids[3].clone();
+            for tip in [None, tip_at(CHRONICLE - 2)] {
+                for size in [1, 13, 1 << 16] {
+                    let (i, a) = judge_at(&w.bytes, tip, size);
+                    for (door, x) in [("inline", &i), ("at rest", &a)] {
+                        let right = matches!(x, A::Typed { code, cause, input, .. }
+                            if code == "ERR_NOT_JUDGED" && cause == "coinEraUnsettled" && *input == Some(0))
+                            && matches!(x, A::Typed { txid, .. } if *txid == s);
+                        if !right {
+                            wrong.push(format!(
+                                "{name} {copies:?}, tip {:?}, read {size}: {door} {}",
+                                tip.map(|t| t.height),
+                                x.short()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Two spenders of one coin in one payment: the library's answer, which

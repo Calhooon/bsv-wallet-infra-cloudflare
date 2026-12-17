@@ -678,7 +678,7 @@ enum Claim {
 /// otherwise be placed again ([`Live::again`]); a copy of a waiting
 /// transaction whose entry proves it places it proven there, and it waits no
 /// more, as the verifier folds it. A door takes a payment only where the
-/// walk placed the subject ([`Tee::settle`]). The walk
+/// walk placed the subject and read its inputs ([`Tee::settle`]). The walk
 /// does one step of work for each transaction and each of its inputs,
 /// whatever the order: the transactions that wait are keyed by txid, each
 /// with the count of its creators not yet placed, and a creator's placing
@@ -740,6 +740,9 @@ struct Tee<'s, 'h, S, H> {
     ended: bool,
     /// The walk has placed the subject.
     reached: bool,
+    /// The first transaction the walk came to and could not place, and the
+    /// input whose creator had no output left.
+    unplaced: Option<(u64, Hash32, u32)>,
 }
 
 impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
@@ -781,6 +784,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             named,
             ended: false,
             reached: false,
+            unplaced: None,
         }
     }
 
@@ -845,7 +849,13 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                 .is_valid_root_for_height(&display_hex(&root), h)
                 .await
             {
-                Ok(true) => self.highest = self.highest.max(Some(h)),
+                Ok(true) => {
+                    // Every root is checked before the tip is taken: the
+                    // spend's height is one value from the first
+                    // transaction placed to the payment's answer.
+                    debug_assert!(self.tip.lock().expect("one thread").is_none());
+                    self.highest = self.highest.max(Some(h));
+                }
                 Ok(false) => return Err(not_carried()),
                 Err(e) => return Err(AtRestError::Headers(format!("height {height}: {e}"))),
             }
@@ -997,11 +1007,16 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     /// is the first BUMP that carries it; with none, it is unproven, its
     /// floor the greatest height its creators give. Each transaction that
     /// waits on it and waits on nothing else is released. A transaction that
-    /// spends a creator with no output left (an output spent before in the
-    /// payment) stays held: the verifier refuses the spend.
+    /// spends a creator with no output left is not placed, and the payment
+    /// is not judged ([`Tee::settle`]).
     fn place(&mut self, offset: u64, txid: Hash32, body: TxBody, proven: bool, spend: u32) {
         if !proven {
-            if body.inputs.iter().any(|i| !self.live.contains_key(&i.prev)) {
+            if let Some(vin) = body
+                .inputs
+                .iter()
+                .position(|i| !self.live.contains_key(&i.prev))
+            {
+                self.unplaced.get_or_insert((offset, txid, vin as u32));
                 self.held.insert(
                     txid,
                     Held {
@@ -1116,14 +1131,15 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     }
 
     /// Run the other readings of `walked`, keeping the first input, in txid
-    /// order, they do not take.
+    /// order, they do not take: an input whose coin the walk does not hold
+    /// is not taken.
     fn read_walked(&mut self, walked: Vec<Walked>) {
         let (tip, _, spend_era) = self.spend();
         let word = NodeWord::at(tip);
         for w in walked {
-            // A coin the payment holds no more was spent ahead of this
-            // transaction: the verifier refuses this spend.
-            let inputs: Vec<&Unsettled> = w.inputs.iter().filter(|u| u.coin.is_some()).collect();
+            // Every unsettled input is read: one whose coin the walk does not
+            // hold is not judged (`other`).
+            let inputs: Vec<&Unsettled> = w.inputs.iter().collect();
             let read = other_readings(
                 &word,
                 node_word::SCRIPT_WORK_BUDGET,
@@ -1154,9 +1170,11 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     /// a coinbase's depth, a budget, and a script whose coin has one era are
     /// each what the node says in every era. A failing script at an
     /// unsettled input is that input's reading in the spend's era, and its
-    /// other readings settle it. An accepted payment has every unsettled
-    /// input's other readings run; the first, in txid order, that is not
-    /// taken is the payment's answer.
+    /// other readings settle it. An accepted payment is taken only where the
+    /// walk placed the subject and every transaction it came to, and has
+    /// every unsettled input's other readings run; the first, in txid order,
+    /// that is not taken (an input whose coin the walk does not hold is not)
+    /// is the payment's answer.
     fn settle(
         &mut self,
         judged: Result<Vec<(u64, Hash32)>, AtRestError>,
@@ -1179,6 +1197,20 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     input: None,
                     cause: "the walk of the payment's transactions did not place the subject \
                             the verifier took"
+                        .to_string(),
+                    word: node_word::OTHER,
+                });
+            }
+            // A door takes a payment only where its walk placed every
+            // transaction it came to and read each input it owes a reading.
+            Ok(_) if self.unplaced.is_some() => {
+                let (offset, txid, vin) = self.unplaced.expect("checked");
+                return Err(AtRestError::NotJudged {
+                    offset,
+                    txid: display_hex(&txid),
+                    input: Some(vin),
+                    cause: "the walk of the payment's transactions could not place this \
+                            transaction: the creator this input names has no output left"
                         .to_string(),
                     word: node_word::OTHER,
                 });
@@ -2011,6 +2043,100 @@ mod tests {
             }) => assert_eq!(word, node_word::OTHER),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A walk at rest with the subject placed and the tip taken, as the
+    /// verifier's acceptance finds it.
+    fn placed_walk<'s>(
+        source: &'s mut super::SliceSource<'static>,
+    ) -> super::Tee<'s, 'static, super::SliceSource<'static>, NoRoots> {
+        use super::{ChainTip, Roots, Tee, TipFrom};
+        let tip = std::sync::Arc::new(std::sync::Mutex::new(Some(Some(ChainTip::new(
+            967_896,
+            1_700_000_000,
+        )))));
+        let mut tee = Tee::new(source, None, 0, Roots::Checked, TipFrom::Held(None), tip);
+        tee.reached = true;
+        tee
+    }
+
+    struct NoRoots;
+    impl super::HeaderService for NoRoots {
+        async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// The answer a walk's acceptance gives: not judged (`other`), naming
+    /// the transaction and the input.
+    fn not_judged_at(
+        answer: Result<Vec<(u64, super::Hash32)>, super::AtRestError>,
+        txid: super::Hash32,
+        vin: u32,
+    ) {
+        match answer {
+            Err(super::AtRestError::NotJudged {
+                word,
+                txid: named,
+                input,
+                ..
+            }) => {
+                assert_eq!(word, super::node_word::OTHER);
+                assert_eq!(named, super::display_hex(&txid));
+                assert_eq!(input, Some(vin));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A door takes a payment only where its walk read every input it owes
+    /// a reading: an unsettled input whose coin the walk does not hold is not
+    /// judged (`other`), never taken.
+    #[test]
+    fn an_unsettled_input_without_its_coin_is_not_judged() {
+        use super::{coin_era, SliceSource, Unsettled, Walked};
+        let mut source = SliceSource(&[]);
+        let mut tee = placed_walk(&mut source);
+        tee.walked.push(Walked {
+            txid: [9; 32],
+            raw: vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0].into_boxed_slice(),
+            inputs: vec![Unsettled {
+                txid: [9; 32],
+                offset: 0,
+                vin: 1,
+                eras: vec![coin_era::Era::AfterGenesis, coin_era::Era::AfterChronicle],
+                coin: None,
+            }],
+        });
+        not_judged_at(tee.settle(Ok(Vec::new())), [9; 32], 1);
+    }
+
+    /// A door takes a payment only where its walk placed every transaction
+    /// it came to: one whose creator has no output left when its turn comes
+    /// is not judged (`other`), naming that transaction and input.
+    #[test]
+    fn a_transaction_the_walk_cannot_place_is_not_judged() {
+        use super::{SliceSource, TxBody};
+        use bsv_sdk::transaction::beef_stream::InputRef;
+        let mut source = SliceSource(&[]);
+        let mut tee = placed_walk(&mut source);
+        let input = |prev: [u8; 32]| InputRef {
+            at: 0,
+            prev,
+            vout: 0,
+            script: 0..0,
+            sequence: u32::MAX,
+        };
+        let body = TxBody {
+            raw: Vec::new(),
+            version: 1,
+            inputs: vec![input([7; 32]), input([6; 32])],
+            outputs: Vec::new(),
+            lock_time: 0,
+        };
+        let (_, spend, _) = tee.spend();
+        tee.place(40, [8; 32], body, false, spend);
+        not_judged_at(tee.settle(Ok(Vec::new())), [8; 32], 0);
     }
 
     #[test]
