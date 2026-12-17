@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
-const { AuthFetch, ProtoWallet, PrivateKey, Transaction, P2PKH } = await import(process.env.BSV_SDK_MODULE)
+const { AuthFetch, ProtoWallet, PrivateKey, Transaction, P2PKH, LockingScript } = await import(process.env.BSV_SDK_MODULE)
 const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
 const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
@@ -1638,6 +1638,87 @@ try {
       await sentUnjudged(a, r, before)
     })
   }
+  // A coin of the wallet's, C, whose stored input BEEF carries an unproven chain down to a proven
+  // creator: G proven at `height`; A spends G's pay-to-public-key-hash output, signed by G's key or
+  // (`wrongKey`) by another key, a well-formed signature by a key whose hash is not the output's,
+  // which fails in every era; B spends A's output and C spends B's, each signed rightly; C pays the
+  // wallet. The wallet's own spend of C is built from createAction's answer and signed rightly.
+  const WALLET = PrivateKey.fromRandom()
+  const payTo = k => new P2PKH().lock(k.toAddress())
+  const spendOf = async (source, key, satoshis, to) => {
+    const t = new Transaction()
+    t.addInput({ sourceTransaction: source, sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(key) })
+    t.addOutput({ satoshis, lockingScript: payTo(to) })
+    await t.sign()
+    return t
+  }
+  const chainCoin = async (n, height, wrongKey) => {
+    const [kg, ka, kb] = [PrivateKey.fromRandom(), PrivateKey.fromRandom(), PrivateKey.fromRandom()]
+    const gLock = Buffer.from(payTo(kg).toBinary())
+    const gRaw = Buffer.concat([u32(1), Buffer.from([1]), Buffer.alloc(32, n), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([1]), sats(100000), Buffer.from([gLock.length]), gLock, u32(0)])
+    const a = await spendOf(Transaction.fromBinary([...gRaw]), wrongKey ? PrivateKey.fromRandom() : kg, 99000, ka)
+    const b = await spendOf(a, ka, 98000, kb)
+    const c = await spendOf(b, kb, 97000, WALLET)
+    const [aRaw, bRaw, cRaw] = [a, b, c].map(t => Buffer.from(t.toBinary()))
+    headerRoots.set(height, txid(gRaw))
+    await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, 'unproven', 0, 'fixture', ?, ?, ?)", owner, `chain-${n}`, txid(cRaw), cRaw, beefOf([{ raw: gRaw, height }, { raw: aRaw }, { raw: bRaw }, { raw: cRaw }]))
+    const cId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`chain-${n}`).first()).transaction_id
+    await sexec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, change) VALUES (?, ?, ?, 0, 97000, 'storage', 'change', 'P2PKH', ?, ?, 1, 1)", owner, cId, sBasket, txid(cRaw), Buffer.from(payTo(WALLET).toBinary()))
+    return { tx: c, txid: txid(cRaw), outpoint: `${txid(cRaw)}.0`, a: txid(aRaw) }
+  }
+  // createAction naming the coin alone, then the spender it asks for, signed by the wallet's key.
+  const ownSpend = async coin => {
+    const cr = await srpc('createAction', [{ identityKey: '' }, { description: 'an own spend', inputs: [{ outpoint: coin.outpoint, inputDescription: 'the coin' }], outputs: [{ lockingScript: payTo(PrivateKey.fromRandom()).toHex(), satoshis: 1000, outputDescription: 'a payment' }], options: { namedInputsOnly: true } }])
+    assert.ok(cr.result, JSON.stringify(cr))
+    const res = cr.result
+    assert.deepEqual(res.inputs.map(i => `${i.sourceTxid}.${i.sourceVout}`), [coin.outpoint])
+    const t = new Transaction(res.version, [], [], res.lockTime)
+    t.addInput({ sourceTransaction: coin.tx, sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(WALLET), sequence: 0xffffffff })
+    for (const o of [...res.outputs].sort((x, y) => x.vout - y.vout)) t.addOutput({ satoshis: o.satoshis, lockingScript: o.lockingScript ? LockingScript.fromHex(o.lockingScript) : payTo(WALLET) })
+    await t.sign()
+    const child = Buffer.from(t.toBinary())
+    const actionId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(res.reference).first()).transaction_id
+    return { reference: res.reference, txid: txid(child), child, actionId }
+  }
+  const asHex = (_, v) => v instanceof ArrayBuffer ? Buffer.from(v).toString('hex') : ArrayBuffer.isView(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex') : v
+  const rowsOf = async (sql, ...binds) => JSON.parse(JSON.stringify((await sdb.prepare(sql).bind(...binds).all()).results, asHex))
+  // What the call could write: the action's row, its outputs, the proof requests, the coin's row.
+  const written = async (s, coin) => ({
+    action: await rowsOf('SELECT * FROM transactions WHERE transaction_id = ?', s.actionId),
+    outputs: await rowsOf('SELECT * FROM outputs WHERE transaction_id = ? ORDER BY vout', s.actionId),
+    requests: await rowsOf('SELECT * FROM proven_tx_reqs ORDER BY proven_tx_req_id'),
+    coin: await rowsOf('SELECT * FROM outputs WHERE txid = ? AND vout = 0', coin.txid),
+  })
+  const coinRow = async coin => ({ ...(await sdb.prepare('SELECT spendable, spent_by FROM outputs WHERE txid = ? AND vout = 0').bind(coin.txid).first()) })
+  await check('s19 an own spend, built by createAction and signed rightly, of a coin whose stored input BEEF carries an unproven chain down to a proven creator, one transaction of which spends with a signature by a key not the coin\'s (it fails in every era): ERR_SPEND_REFUSED naming that transaction and its input, nothing written, nothing posted; abortAction then frees the coin', async () => {
+    const coin = await chainCoin(0x61, 930021, true)
+    const s = await ownSpend(coin)
+    const before = await written(s, coin), posts = signerPosts
+    assert.equal(before.action[0].status, 'unsigned')
+    assert.deepEqual(await coinRow(coin), { spendable: 0, spent_by: s.actionId })
+    const r = await processIt(s)
+    console.log(`  s19: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r.error))
+    assert.equal(r.error.data.code, 'ERR_SPEND_REFUSED', JSON.stringify(r.error))
+    assert.equal(r.error.data.txid, coin.a, `the refusal names ${r.error.data.txid}, not the chain's failing transaction`)
+    assert.notEqual(r.error.data.txid, s.txid); assert.notEqual(r.error.data.txid, coin.txid)
+    assert.equal(r.error.data.input, 0, JSON.stringify(r.error))
+    assert.equal(signerPosts, posts, 'posted')
+    assert.deepEqual(await written(s, coin), before, 'a row moved')
+    const a = await srpc('abortAction', [{ identityKey: '' }, { reference: s.reference }]); assert.ok(a.result, JSON.stringify(a))
+    assert.deepEqual(await coinRow(coin), { spendable: 1, spent_by: null })
+  })
+  await check('s19 its twin, the same chain with that transaction signed by the coin\'s own key: sent as an ordinary action', async () => {
+    const coin = await chainCoin(0x62, 930022, false)
+    const s = await ownSpend(coin)
+    const posts = signerPosts
+    const r = await processIt(s)
+    console.log(`  s19 twin: ${JSON.stringify(r.error ? r.error.data ?? r.error : 'sent').slice(0, 160)}`)
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, posts + 1, 'not posted')
+    assert.deepEqual(r.result.sendWithResults.map(x => [x.txid, x.status]), [[s.txid, 'unproven']])
+    assert.equal((await rowsOf('SELECT status FROM transactions WHERE transaction_id = ?', s.actionId))[0].status, 'unproven')
+    assert.deepEqual(await coinRow(coin), { spendable: 0, spent_by: s.actionId })
+  })
 } finally { await signer.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

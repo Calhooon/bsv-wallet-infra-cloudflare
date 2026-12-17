@@ -264,12 +264,21 @@ are named by their program and their date, and the manifest then read 0.1.0.
   coin proven before Chronicle, locked by `OP_0 OP_IF OP_VERIF OP_ENDIF
   OP_1`, sent with no verdict, and the same lock on a coin proven after
   Chronicle refused before any write; a send whose two inputs are not
-  taken, sent with no verdict; and a send
+  taken, sent with no verdict; a send
   over a proven transaction whose input BEEF carries its unproven parent
-  above it, in both halves of row 38, sent with no verdict.
+  above it, in both halves of row 38, sent with no verdict; and the
+  wallet's own spend, built by `createAction` and signed, of a coin whose
+  stored input BEEF carries an unproven chain down to a proven creator,
+  one transaction of which spends with a signature by a key not its
+  coin's: refused before any write, naming that transaction and its
+  input, nothing posted, and the coin freed by `abortAction`; with that
+  transaction signed rightly, sent.
 - `tests/tracker_rule.rs`: the one-input check of a failing script by the
-  coin's stored proof: none, before Genesis and after Genesis; and a
-  failing script after a coin with no stored proof.
+  coin's stored proof: none, before Genesis and after Genesis; a
+  failing script after a coin with no stored proof; and the judgment
+  before a send of that signed own spend over that stored chain: refused,
+  naming the transaction signed by the wrong key and its input; with it
+  signed rightly, taken.
 - `tests/coin_era_doors.rs`: the rule for a coin's era on every row of the
   stack's coin-era vectors (`tests/fixtures/coin-era-vectors.json`), and
   those rows through both doors; an unproven parent over old coins with a
