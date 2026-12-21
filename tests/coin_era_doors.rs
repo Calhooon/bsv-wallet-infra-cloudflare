@@ -816,13 +816,36 @@ fn a_transaction_carried_twice_changes_nothing() {
     }
 }
 
-/// A lock that passes in every era a door runs; two of them pass a
-/// transaction's total of 2^31.
+// The heavy lock is sized on the LIBRARY's accounting of a straddling
+// input's work (bsv-rs's), not on this crate's budget. Up to bsv-rs 0.9.14
+// the library charges an unproven coin's input one run, in the spend's era;
+// from 0.9.15 (Calhooon/bsv-rs#1793) it runs the input in every era the
+// coin's height can lie in and charges the sum. This crate's requirement
+// admits both lines, so the lock's hash count is pinned per line, each sized
+// so that one input's charge fits 2^31 and two inputs' pass it. The earlier
+// line's figure is removed when this repository's bsv-rs requirement moves
+// to 0.9.15 or later.
+
+/// The heavy lock's hash count up to bsv-rs 0.9.14: one run of about
+/// 1.2e9 units per input (300 hashes of 3,999,900 bytes).
+const HEAVY_HASHES_TO_0_9_14: usize = 300;
+/// The heavy lock's hash count from bsv-rs 0.9.15: an input whose coin
+/// straddles Chronicle is charged two runs of about 0.6e9 units each.
+const HEAVY_HASHES_FROM_0_9_15: usize = 150;
+
+/// A lock that passes in every era a door runs; on the library's line, one
+/// input of it is charged inside a transaction's total of 2^31 and two of
+/// them pass it.
 fn heavy_lock() -> Vec<u8> {
+    let hashes = if support::library_line::judges_every_era() {
+        HEAVY_HASHES_FROM_0_9_15
+    } else {
+        HEAVY_HASHES_TO_0_9_14
+    };
     let mut s = vec![0x51, 0x03];
     s.extend_from_slice(&3_999_900u32.to_le_bytes()[..3]);
     s.push(0x80);
-    for _ in 0..300 {
+    for _ in 0..hashes {
         s.extend_from_slice(&[0x76, 0xa8, 0x75]);
     }
     s.extend_from_slice(&[0x75, 0x51]);
