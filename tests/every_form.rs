@@ -1176,10 +1176,22 @@ fn two_spenders_of_one_coin() {
 /// for a coin after Chronicle only; the subject spending both. At both
 /// doors (the at-rest door read in chunks of 64 KiB and of 13 bytes): not
 /// judged (`coinEraUnsettled`) at the subject's input 0, one input's other
-/// reading run, nothing charged past the transaction's total.
+/// reading run (none from bsv-rs 0.9.15, whose verifier stops there itself),
+/// nothing charged past the transaction's total.
 #[test]
 fn a_transactions_other_readings_stop_at_its_first_input_not_taken() {
     use Name::{Named as N, Unnamed as U};
+    // This server's own other readings of the subject's input 0: one up to
+    // bsv-rs 0.9.14, whose stream verifier judges the spend's era alone; none
+    // from 0.9.15 (Calhooon/bsv-rs#1793), whose verifier judges every era the
+    // coin's height can lie in and stops at that input with
+    // `CoinEraUnsettled`. The earlier line's figure goes when this
+    // repository's bsv-rs requirement moves to 0.9.15 or later.
+    let readings = if support::library_line::judges_every_era() {
+        0
+    } else {
+        1
+    };
     let lock = newer_only_of(3);
     let set = vec![
         t(&[], &[ANY_ERA], Some(700_000)),
@@ -1215,7 +1227,7 @@ fn a_transactions_other_readings_stop_at_its_first_input_not_taken() {
         if !right {
             wrong.push(format!("{door}: {}", a.short()));
         }
-        if spent.inputs != 1 || spent.most_uncharged > 1 {
+        if spent.inputs != readings || spent.most_uncharged > readings {
             wrong.push(format!("{door}: {spent:?}"));
         }
     }
