@@ -91,9 +91,10 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   return { mf, base, db, rpc, session, exec, seed, row, locked }
 }
 let failed = 0, ran = 0
-// ERR_TX_REFUSED's message (word for word in tests/refusal_messages.rs), and the words of an
-// invalid refusal held on the request.
+// ERR_TX_REFUSED's messages (word for word in tests/refusal_messages.rs): a refusal recorded, and
+// none on record; and the words of an invalid refusal held on the request.
 const REFUSED = /^The network's nodes refused transaction [0-9a-f]{64} at this time\. /
+const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and no reason is on record\. /
 const heldWords = t => `Transaction ${t} rejected by network (invalid tx): Arcade submit HTTP 400: local fixture structural refusal`
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 const { mf, base, db, rpc, session, exec, seed, row, locked } = await boot({ BROADCASTER: 'arc' }, async request => {
@@ -1064,8 +1065,8 @@ try {
     assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.accepted, true); assert.equal(r.result.isMerge, false); assert.equal(r.result.satoshis, 1000)
     assert.equal(posts, expectPosts, 'submissions in B\'s call')
   }
-  const refusedB = (r, posts, expectPosts) => {
-    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, REFUSED)
+  const refusedB = (r, posts, expectPosts, message = REFUSED) => {
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, message)
     assert.equal(posts, expectPosts, 'submissions in B\'s call')
   }
   for (const [label, n, txStatus, reqStatus] of [
@@ -1096,12 +1097,12 @@ try {
     assert.deepEqual(await rowOf(t, userB), { tx: 'unproven', spendable: 1 })
     assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
   })
-  for (const [label, n, reqStatus] of [['refused by the network (invalid)', 5050, 'invalid'], ['a double spend (doubleSpend)', 5060, 'doubleSpend']]) {
+  for (const [label, n, reqStatus, message] of [['refused by the network (invalid)', 5050, 'invalid', UNRECORDED], ['a double spend (doubleSpend)', 5060, 'doubleSpend', REFUSED]]) {
     await check(`st3 A's request stands ${label}: B's call is refused as a refusal by the network, nothing sent; B's row failed, its output not offered; A's row and the request as they were`, async () => {
       heldArcade = 'accept'
       const { atomic, t } = await holdA(n, 'failed', reqStatus)
       const { r, posts } = await presentB(n, atomic)
-      refusedB(r, posts, 0)
+      refusedB(r, posts, 0, message)
       assert.deepEqual(await rowOf(t, userB), { tx: 'failed', spendable: 0 })
       assert.deepEqual(await reqOf(t), { status: reqStatus, taken: false })
       assert.deepEqual(await rowOf(t, userA), { tx: 'failed', spendable: null })
@@ -1136,7 +1137,7 @@ try {
     const n = 5090
     const { atomic, t } = await holdA(n, 'nosend', 'nosend')
     const { r, posts } = await presentB(n, atomic)
-    refusedB(r, posts, 1)
+    refusedB(r, posts, 1, UNRECORDED)
     assert.deepEqual(await rowOf(t, userB), { tx: 'failed', spendable: 0 })
     assert.deepEqual(await reqOf(t), { status: 'nosend', taken: false })
     assert.deepEqual(await rowOf(t, userA), { tx: 'nosend', spendable: null })
