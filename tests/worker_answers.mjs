@@ -311,9 +311,9 @@ try {
   }
   const internalizeB = (n, atomic, index = 0) => rpcB('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'a payment', labels: [], seekPermission: false }])
   // ERR_TX_REFUSED's messages (word for word in tests/refusal_messages.rs).
-  const REFUSED = /^The network's nodes refused transaction [0-9a-f]{64} at this time\. /
+  const REFUSED = /^Transaction [0-9a-f]{64} was refused at this time\. /
   const ABORTED = /^The sending of transaction [0-9a-f]{64} was ended here before the network was known to take it\. /
-  const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and no reason is on record\. /
+  const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and this answer carries no reason\. /
   const refusalOf = async t => {
     const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
     const h = JSON.parse(r.history || '{}').refusal ?? null

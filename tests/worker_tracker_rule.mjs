@@ -91,10 +91,10 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   return { mf, base, db, rpc, session, exec, seed, row, locked }
 }
 let failed = 0, ran = 0
-// ERR_TX_REFUSED's messages (word for word in tests/refusal_messages.rs): a refusal recorded, and
-// none on record; and the words of an invalid refusal held on the request.
-const REFUSED = /^The network's nodes refused transaction [0-9a-f]{64} at this time\. /
-const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and no reason is on record\. /
+// ERR_TX_REFUSED's messages (word for word in tests/refusal_messages.rs): a transaction
+// refused, and one whose answer carries no reason; and the words of an invalid refusal held on the request.
+const REFUSED = /^Transaction [0-9a-f]{64} was refused at this time\. /
+const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and this answer carries no reason\. /
 const heldWords = t => `Transaction ${t} rejected by network (invalid tx): Arcade submit HTTP 400: local fixture structural refusal`
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 const { mf, base, db, rpc, session, exec, seed, row, locked } = await boot({ BROADCASTER: 'arc' }, async request => {

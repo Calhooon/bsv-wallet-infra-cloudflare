@@ -2386,19 +2386,22 @@ fn held_refusal_member(answer: &str) -> &'static str {
 
 /// The answer of an internalizeAction whose transaction was refused, after
 /// the payment is stored: the first sentence says what holds for its
-/// `data.refusal` (`member`); the second is the same for each, since a caller
-/// does the same in each case. The words a broadcaster gave stay on the
-/// request.
+/// `data.refusal` (`member`) and names no refuser, because the outcome is
+/// written from a broadcaster's word and from this server's own findings
+/// alike; the second is the same for each, since a caller does the same in
+/// each case. The words a broadcaster gave stay on the request.
 pub fn tx_refused_error(txid: &str, member: &str) -> Error {
     let what = match member {
         "invalidTx" | "doubleSpend" => {
-            format!("The network's nodes refused transaction {txid} at this time.")
+            format!("Transaction {txid} was refused at this time.")
         }
         "aborted" => format!(
             "The sending of transaction {txid} was ended here before the network was known to \
              take it."
         ),
-        _ => format!("Transaction {txid} is not taken at this time, and no reason is on record."),
+        _ => format!(
+            "Transaction {txid} is not taken at this time, and this answer carries no reason."
+        ),
     };
     Error::Refused {
         message: format!(
