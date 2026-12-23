@@ -6,10 +6,10 @@ identity authentication.
 
 ## Version and architecture
 
-The crate is `bsv-wallet-infra-cloudflare` 0.8.0 in [Cargo.toml](Cargo.toml),
+The crate is `bsv-wallet-infra-cloudflare` 0.8.5 in [Cargo.toml](Cargo.toml),
 with **bsv-rs 0.9.15** (the caret) and **bsv-middleware-cloudflare =0.8.1**
-(core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. The newest
-tag is `v0.7.12`; 0.8.0 is released when `v0.8.0` is tagged (see Releases below).
+(core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. A version
+is released when its tag is pushed (see Releases below).
 
 [src/lib.rs](src/lib.rs) handles HTTP and authentication,
 [src/dispatch.rs](src/dispatch.rs) routes JSON-RPC methods, and
@@ -139,8 +139,9 @@ cron trigger in [wrangler.toml](wrangler.toml) (`*/5 * * * *`) runs the monitor.
 
 ## What a refusal of a payment means
 
-`internalizeAction` refuses a payment, inline or at rest, with `-32602` and a
-`data.code`. **Only a credit ends a payment's record**: until the payment is
+`internalizeAction` refuses a payment, inline or at rest, with `-32602`; a
+typed refusal carries a `data.code`, and one of a payment that is not whole
+carries none. **Only a credit ends a payment's record**: until the payment is
 credited, the caller keeps it.
 
 | `data.code` | Stored when it is answered | What the caller does |
@@ -148,14 +149,17 @@ credited, the caller keeps it.
 | `ERR_SPEND_REFUSED` | nothing | The transaction was judged under the network's relay rules, which refuse it as presented: ask for a new payment, and keep the refused one's record. |
 | `ERR_NOT_FINAL` | nothing | Present the same payment again, never a new one. |
 | `ERR_IMMATURE_COINBASE` | nothing | Present the same payment again, never a new one. |
-| `ERR_NOT_JUDGED` | nothing | Present the same payment again, never a new one; `data.cause` says why it was not judged. |
+| `ERR_NOT_JUDGED` | nothing | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a creator since mined, its proof now carried; the missing bytes now carried; a mining tip now served. |
 | `ERR_TX_REFUSED` | the payment may be | The transaction was refused, ended or not taken at this time. Treat it as no answer: present the same payment again, and do not pay a second time. |
+| none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, or a transaction the bundle needs is not in it. Present the payment again once it is whole, never a new payment for the same purchase. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
 
-The message of a typed refusal is part of the wire: it changes only with the
-test's table ([tests/refusal_messages.rs](tests/refusal_messages.rs)) and a
+A payment past the byte figure is `ERR_PAYMENT_SIZE`, told above. The messages
+in the table of [tests/refusal_messages.rs](tests/refusal_messages.rs) are
+pinned: each is part of the wire, and changes only with that table and a
 changelog line. The middle column is held by
-[tests/worker_coin_era.mjs](tests/worker_coin_era.mjs) (section 14) and
+[tests/worker_coin_era.mjs](tests/worker_coin_era.mjs) (section 14, and section
+13 for a transaction the bundle does not carry) and
 [tests/worker_answers.mjs](tests/worker_answers.mjs) (`v1`).
 
 ## Bindings and settings

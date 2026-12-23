@@ -17,11 +17,23 @@ are named by their program and their date, and the manifest then read 0.1.0.
   budget the sum of its runs in both**: one whose two runs together pass
   2^31 units is answered `ERR_NOT_JUDGED`, `cause: "workBudget"`, at both
   payment doors.
-- **The message of a typed refusal is part of the wire**: it changes only
-  with the table of `tests/refusal_messages.rs` and a line here. The message
-  of `ERR_NOT_JUDGED`, `cause: "coinEraUnsettled"`, is this server's own
-  sentence, as in 0.8.4, and says what the caller does: present the
-  creator's proof, or the payment again once the creator is mined.
+- **bsv-rs's work charge also counts what a signature check reads**; a
+  transaction past the work figure is `ERR_NOT_JUDGED`, `cause: "workBudget"`,
+  as before.
+- **A payment this server did not judge is answered not judged.** An input
+  whose parent the payment gives by its id alone, the parent's proof carried,
+  is `ERR_NOT_JUDGED`, `cause: "other"`, at both payment doors, and the
+  message says what the caller does: present the same payment again with that
+  transaction's bytes in it, and do not pay a second time.
+  `ERR_SPEND_REFUSED` is answered only where a script ran and failed or the
+  transaction breaks a rule of its own.
+- **The messages in the table of `tests/refusal_messages.rs` are pinned**:
+  each is part of the wire, and changes only with that table and a line here.
+  `ERR_NOT_JUDGED` for a transaction's total work and `ERR_SPEND_REFUSED` for
+  an input value past the money range are this server's own sentences. So is
+  that of `ERR_NOT_JUDGED`, `cause: "coinEraUnsettled"`, as in 0.8.4, and it
+  says what the caller does: present the creator's proof, or the payment
+  again once the creator is mined.
 - **`ERR_TX_REFUSED`'s message says what holds for its `data.refusal`**:
   "Transaction {txid} was refused at this time." (`invalidTx`,
   `doubleSpend`); "The sending of transaction {txid} was ended here before
@@ -35,10 +47,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   whether anything is stored when it is answered, and what the caller does.
 - **The monitor asks no explorer whether a coin was spent elsewhere.** A coin
   spent outside this server stays offered, also after a spend of it is
-  refused, until its wallet relinquishes it (`relinquishOutput`) or the
-  checked proof of the transaction that spent it is stored here. The pass's
-  record and the answer of `POST /monitor/run` keep `ext_spends_scanned` and
-  `ext_spends_found`, retired, always 0.
+  refused, until its wallet relinquishes it (`relinquishOutput`) or
+  internalizes the transaction that spent it, or the checked proof of that
+  transaction is stored here. The pass's record and the answer of
+  `POST /monitor/run` keep `ext_spends_scanned` and `ext_spends_found`,
+  retired, always 0.
 - **The monitor's review fails a transaction, frees its inputs and withdraws
   its outputs together, and only while its request reads refused** where they
   are written.
@@ -57,11 +70,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - **`processAction` judges a spend at one height with the payment doors**:
   above the tip and above every proof the stored input BEEF carries, whether
   or not an entry names it.
+- **`CHAINTRACKS_URL` in `wrangler.toml` and `wrangler.arcade-stage.toml` is a
+  placeholder**: an operator sets its header service's URL there before a
+  deploy.
 
 ### Tests
 
-- `tests/refusal_messages.rs`: the message of every typed refusal of a
-  payment, word for word, in one table.
+- `tests/refusal_messages.rs`: messages of the typed refusals of a payment,
+  word for word, in one table: both payment doors' and `processAction`'s.
 - `tests/worker_coin_era.mjs`, section 14: each refusal given before anything
   is stored, at both doors, every row of every table as it was;
   `tests/worker_answers.mjs`, `v1`: the rows `ERR_TX_REFUSED` leaves.
@@ -81,7 +97,7 @@ are named by their program and their date, and the manifest then read 0.1.0.
   and `processAction`'s judgment under the same property.
 - `tests/every_form.rs`, `tests/worker_coin_era.mjs`,
   `tests/worker_tracker_rule.mjs`: a parent given by its txid alone. Neither
-  payment door takes it, and nothing is written; an own action is ended only
+  payment door judges it, and nothing is written; an own action is ended only
   where a reading refuses it, so one over such a parent is sent.
 
 ## 0.8.4, 2026-12-17: every payment door judges a payment under the node's word at the mining tip
