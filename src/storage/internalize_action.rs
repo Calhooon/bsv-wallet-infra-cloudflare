@@ -633,7 +633,8 @@ pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
 /// strict) none does. A spend the word refuses is refused with `data.code`
 /// `ERR_SPEND_REFUSED`; one not judged (a coin or a spend before Genesis, a
 /// coin whose era its interval does not settle, a budget passed, a check
-/// only a mining tip answers, a parent given by its id alone) with
+/// only a mining tip answers, a parent given by its id alone, an output a
+/// transaction the payment does not rest on takes) with
 /// `ERR_NOT_JUDGED` and its `data.cause`.
 pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService>(
     tx: &[u8],

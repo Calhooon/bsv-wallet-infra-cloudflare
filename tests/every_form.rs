@@ -677,7 +677,7 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
         ));
     }
     // (v) A parent the payment gives by its id alone is `other` at both
-    // doors, and there alone: the walk places every transaction it comes to
+    // doors, and there alone (a set spends no output twice): the walk places every transaction it comes to
     // and reads every input it owes a reading, so no answer is its own.
     let by_id_alone = |v: &Verdict| verdict_kind(v) == "spend refused ParentIsTxidOnly";
     let walk_short = |a: &A| matches!(a, A::Typed { code, cause, .. } if code == "ERR_NOT_JUDGED" && cause == "other");
