@@ -690,8 +690,9 @@ try {
   }
 
   // 13. A payment whose subject spends a parent given by its txid alone, whatever the unlocking
-  // script and whether or not the parent's proof is carried: refused at both doors, nothing
-  // written, also where this server stores the parent. (Its lock is `OP_2 OP_EQUAL`.)
+  // script: not judged at both doors where the parent's proof is carried, a payment that is not
+  // whole where it is not; nothing written, also where this server stores the parent. (The
+  // parent's lock is `OP_2 OP_EQUAL`.)
   {
     door = await boot()
     served = tipAt(980000)
@@ -700,11 +701,11 @@ try {
       await check(`13 ${form}: the parent itself, proven, is taken and stored`, async () => assert.equal(await door(form, [parent]), 'taken'))
       for (const [unlock, script] of [['a valid unlocking script', 0x52], ['an invalid one', 0x53]]) {
         for (const [proof, height] of [['its proof carried', parent.height], ['no proof', undefined]]) {
-          await check(`13 ${form}: a parent given by its txid alone, ${proof}, ${unlock}: refused, nothing written`, async () => {
+          await check(`13 ${form}: a parent given by its txid alone, ${proof}, ${unlock}: ${height ? 'not judged' : 'refused'}, nothing written`, async () => {
             const subject = { raw: tx([[hash(parent.raw), 0, Buffer.from([script])]], [[1000 - (++marker % 900), OP_TRUE]]) }
             const before = await door.rows()
             const v = await door(form, [{ raw: parent.raw, height, idOnly: true }, subject])
-            if (height) assert.equal(v, 'ERR_SPEND_REFUSED')
+            if (height) assert.equal(v, 'ERR_NOT_JUDGED other')
             else assert.match(v, /^error .*-32602/)
             assert.deepEqual(await door.rows(), before)
           })
@@ -732,6 +733,7 @@ try {
       ['ERR_NOT_JUDGED coinEraUnsettled', () => chainOver([700001], NEWER_ONLY)],
       ['ERR_NOT_JUDGED workBudget', () => chainOver([700002], twice)],
       ['ERR_NOT_JUDGED memoryBudget', () => over(wide)],
+      ['ERR_NOT_JUDGED other', () => { const [parent, subject] = over(OP_TRUE); return [{ ...parent, idOnly: true }, subject] }],
       ['ERR_NOT_JUDGED needsTip', () => ordinary(960000, 960001, 0xfffffffe)],
     ]
     for (const [want, payment] of cases) {

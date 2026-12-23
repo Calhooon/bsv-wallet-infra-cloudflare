@@ -672,12 +672,14 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
             "readings run {ri} inline, {ra} at rest, of {distinct} transactions"
         ));
     }
-    // (v) The walk places every transaction it comes to and reads every
-    // input it owes a reading: no answer is its own `other`.
+    // (v) A parent the payment gives by its id alone is `other` at both
+    // doors, and there alone: the walk places every transaction it comes to
+    // and reads every input it owes a reading, so no answer is its own.
+    let by_id_alone = |v: &Verdict| verdict_kind(v) == "spend refused ParentIsTxidOnly";
     let walk_short = |a: &A| matches!(a, A::Typed { code, cause, .. } if code == "ERR_NOT_JUDGED" && cause == "other");
     for (door, a) in [("inline", &fi), ("at rest", &fa)] {
-        if walk_short(a) {
-            wrong.push(format!("{door} {a:?}: the walk did not read the payment"));
+        if by_id_alone(&verdict) != walk_short(a) {
+            wrong.push(format!("{door} {a:?}; the library alone: {verdict:?}"));
         }
     }
     let usual = match library_refuses_form(&verdict) {
@@ -733,7 +735,9 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
                     ua.short()
                 ));
             }
-            if walk_short(&ui) || walk_short(&ua) {
+            if (walk_short(&ui) || walk_short(&ua))
+                && !by_id_alone(&library_verdict(&u.bytes, u.lifted(tip)))
+            {
                 wrong.push("the usual form: the walk did not read the payment".to_string());
             }
             if (fi == A::Taken && ui != A::Taken) || (fa == A::Taken && ua != A::Taken) {
@@ -1755,11 +1759,11 @@ fn paying(inputs: &[([u8; 32], u32, &[u8])], sats: u64, lock: &[u8]) -> Vec<u8> 
 
 /// The subject spends a parent the payment gives by its txid alone. Neither
 /// door takes it, whatever its unlocking script and whether or not a proof
-/// is carried: `ERR_SPEND_REFUSED` at the input where a proof of the txid is
-/// carried, a refusal of the form where none is. The signer does not judge
-/// it. With the parent's bytes beside the txid, in either order, the doors
-/// judge the spend; the signer judges it where the entry it keeps is the
-/// bytes naming their proof. (The parent's lock is `OP_2 OP_EQUAL`; `OP_2`
+/// is carried: `ERR_NOT_JUDGED`, `other`, at the input where a proof of the
+/// txid is carried, a refusal of the form where none is. The signer does not
+/// judge it. With the parent's bytes beside the txid, in either order, the
+/// doors judge the spend; the signer judges it where the entry it keeps is
+/// the bytes naming their proof. (The parent's lock is `OP_2 OP_EQUAL`; `OP_2`
 /// unlocks it, `OP_3` does not.)
 #[test]
 fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_parent_by_id_alone() {
@@ -1784,9 +1788,9 @@ fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_pa
     );
     #[rustfmt::skip]
     let rows: Vec<Row> = vec![
-        ("the id alone, proven, a valid unlock", known, good, true, vec![alone()], "refused", "not judged"),
-        ("the id alone, proven, an invalid unlock", known, bad, true, vec![alone()], "refused", "not judged"),
-        ("another id alone, proven", unknown, good, true, vec![other()], "refused", "not judged"),
+        ("the id alone, proven, a valid unlock", known, good, true, vec![alone()], "not judged", "not judged"),
+        ("the id alone, proven, an invalid unlock", known, bad, true, vec![alone()], "not judged", "not judged"),
+        ("another id alone, proven", unknown, good, true, vec![other()], "not judged", "not judged"),
         ("the id alone, no proof, a valid unlock", known, good, false, vec![alone()], "form", "not judged"),
         ("the id alone, no proof, an invalid unlock", known, bad, false, vec![alone()], "form", "not judged"),
         ("another id alone, no proof", unknown, good, false, vec![other()], "form", "not judged"),
@@ -1818,6 +1822,11 @@ fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_pa
                     if code == "ERR_SPEND_REFUSED" && *input == Some(0) =>
                 {
                     "refused"
+                }
+                A::Typed {
+                    code, cause, input, ..
+                } if code == "ERR_NOT_JUDGED" && cause == "other" && *input == Some(0) => {
+                    "not judged"
                 }
                 A::Typed { .. } => "another answer",
                 A::Form(_) => "form",
