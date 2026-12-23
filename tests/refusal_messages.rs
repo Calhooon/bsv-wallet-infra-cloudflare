@@ -1,0 +1,372 @@
+//! The message of every typed refusal of a payment, word for word: one table,
+//! each row a code, its cause, the door and the message a caller reads.
+//!
+//! A message is part of the wire: a caller on the reference's client is given
+//! it and nothing else. It changes only with this table and a changelog line.
+//! `{t}` stands for the transaction the refusal names (`data.txid`).
+
+use bsv_sdk::transaction::beef_stream::ChainTip;
+use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
+use rust_wallet_infra::door::errors::rpc_error;
+use rust_wallet_infra::error::Error;
+use rust_wallet_infra::services::chaintracker::HeaderService;
+use rust_wallet_infra::storage::internalize_action::{inline_script_check, tx_refused_error};
+
+#[path = "support/beef_shapes.rs"]
+mod beef_shapes;
+use beef_shapes::{atomic, beef, bump_of, id, varint, Entry, V2};
+
+const NOW: u32 = 967_896;
+const MTP: u32 = 1_700_000_000;
+const FINAL: u32 = u32::MAX;
+const OP_TRUE: &[u8] = &[0x51];
+const OP_FALSE: &[u8] = &[0x00];
+/// `OP_2 OP_2MUL OP_4 OP_EQUAL`: runs only for a coin after Chronicle.
+const NEWER_ONLY: &[u8] = &[0x52, 0x8d, 0x54, 0x87];
+
+/// Headers that carry every root, and serve no tip of their own.
+struct EveryRoot;
+
+impl HeaderService for EveryRoot {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+/// A transaction of one input, spending `prev`:`vout` with no script.
+fn raw_tx(
+    (prev, vout): ([u8; 32], u32),
+    sequence: u32,
+    outputs: &[(u64, &[u8])],
+    lock: u32,
+) -> Vec<u8> {
+    let mut o = 1u32.to_le_bytes().to_vec();
+    o.push(1);
+    o.extend_from_slice(&prev);
+    o.extend_from_slice(&vout.to_le_bytes());
+    // A coinbase's input carries a script; any other's is empty.
+    let script: &[u8] = if prev == [0; 32] { &[3, 1, 2, 3] } else { &[] };
+    varint(script.len() as u64, &mut o);
+    o.extend_from_slice(script);
+    o.extend_from_slice(&sequence.to_le_bytes());
+    varint(outputs.len() as u64, &mut o);
+    for (sats, lock) in outputs {
+        o.extend_from_slice(&sats.to_le_bytes());
+        varint(lock.len() as u64, &mut o);
+        o.extend_from_slice(lock);
+    }
+    o.extend_from_slice(&lock.to_le_bytes());
+    o
+}
+
+/// A payment: a creator proven at `proven`, `between` (when given) an unproven
+/// transaction that spends it and makes the coin, and the subject.
+struct Payment {
+    from: ([u8; 32], u32),
+    proven: u32,
+    /// The coin's lock, and whether an unproven transaction makes it.
+    coin: Vec<u8>,
+    unproven: bool,
+    vout: u32,
+    pays: (u64, Vec<u8>),
+    sequence: u32,
+    lock_time: u32,
+}
+
+/// An ordinary payment of a coin proven 500 blocks back.
+fn ordinary() -> Payment {
+    Payment {
+        from: ([0xAB; 32], 0),
+        proven: NOW - 500,
+        coin: OP_TRUE.to_vec(),
+        unproven: false,
+        vout: 0,
+        pays: (900, OP_TRUE.to_vec()),
+        sequence: FINAL,
+        lock_time: 0,
+    }
+}
+
+fn bytes_of(p: &Payment) -> Vec<u8> {
+    let first: &[u8] = if p.unproven { OP_TRUE } else { &p.coin };
+    let creator = raw_tx(p.from, FINAL, &[(1_000, first), (0, OP_TRUE)], 0);
+    let mut coin = id(&creator);
+    let bumps = [bump_of(u64::from(p.proven), coin)];
+    let mut entries = vec![Entry::Proven(0, creator)];
+    if p.unproven {
+        let between = raw_tx((coin, 0), FINAL, &[(1_000, &p.coin)], 0);
+        coin = id(&between);
+        entries.push(Entry::Raw(between));
+    }
+    let subject = raw_tx(
+        (coin, p.vout),
+        p.sequence,
+        &[(p.pays.0, &p.pays.1)],
+        p.lock_time,
+    );
+    entries.push(Entry::Raw(subject.clone()));
+    atomic(id(&subject), &beef(V2, &bumps, &entries))
+}
+
+/// The refusal of `p` at each door, the tip held at `tip`.
+fn refusals(p: &Payment, tip: Option<u32>) -> [(&'static str, Error); 2] {
+    let bytes = bytes_of(p);
+    let held = TipFrom::Held(tip.map(|h| ChainTip::new(h, MTP)));
+    let inline = block_on(inline_script_check(
+        &bytes,
+        "the subject",
+        Some(&EveryRoot),
+        Roots::Checked,
+        held,
+    ))
+    .expect_err("the inline door refuses it");
+    let rest = block_on(read_at_rest(
+        &mut SliceSource(&bytes),
+        Some(&EveryRoot),
+        bytes.len() as u64,
+        Roots::Checked,
+        held,
+    ))
+    .expect_err("the at-rest door refuses it");
+    [("inline", inline), ("at rest", rest.into())]
+}
+
+/// The refusal of `p` at the inline door where no root is checked
+/// (`BEEF_VERIFICATION` not strict), so that no proof's height is a floor.
+fn unchecked(p: &Payment) -> (&'static str, Error) {
+    let held = TipFrom::Held(Some(ChainTip::new(NOW, MTP)));
+    let bytes = bytes_of(p);
+    let door = inline_script_check(
+        &bytes,
+        "the subject",
+        Some(&EveryRoot),
+        Roots::Unchecked,
+        held,
+    );
+    ("inline", block_on(door).expect_err("the door refuses it"))
+}
+
+/// `OP_1 <size> OP_NUM2BIN`, `times` (`OP_DUP OP_SHA256 OP_DROP`), `OP_DROP
+/// OP_1`: one element of `size` bytes, hashed `times` times, then true.
+fn element(size: u32, times: usize) -> Vec<u8> {
+    let mut s = vec![0x51, 0x03];
+    s.extend_from_slice(&size.to_le_bytes()[..3]);
+    s.push(0x80);
+    s.extend_from_slice(&[0x76, 0xa8, 0x75].repeat(times));
+    s.extend_from_slice(&[0x75, 0x51]);
+    s
+}
+
+/// What a caller reads: the code, the cause and the message, the transaction
+/// the refusal names written `{t}`.
+fn read(e: &Error) -> (String, String, String) {
+    let wire = rpc_error(serde_json::json!(1), e);
+    let error = &wire["error"];
+    assert_eq!(error["code"], -32602, "{wire}");
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let t = text(&error["data"]["txid"]);
+    assert_eq!(t.len(), 64, "{wire}");
+    (
+        text(&error["data"]["code"]),
+        text(&error["data"]["cause"]),
+        text(&error["message"]).replace(&t, "{t}"),
+    )
+}
+
+/// A finding the walk of a payment makes that the library's verdict does
+/// not: no payment is known to give one, so each is written by hand.
+fn other(input: Option<u32>, cause: &str) -> [(&'static str, Error); 1] {
+    [(
+        "at rest",
+        AtRestError::NotJudged {
+            offset: 48,
+            txid: "77".repeat(32),
+            input,
+            cause: cause.to_string(),
+            word: rust_wallet_infra::node_word::OTHER,
+        }
+        .into(),
+    )]
+}
+
+#[test]
+fn every_typed_refusals_message_is_this_table() {
+    use rust_wallet_infra::beef_at_rest::{
+        COIN_NOT_CARRIED_TEXT, NOT_PLACED_TEXT, SUBJECT_NOT_PLACED_TEXT,
+    };
+    let tip = Some(NOW);
+    let not_final = 0xFFFF_FFFE;
+    let mut p2sh = vec![0xa9, 0x14];
+    p2sh.extend_from_slice(&[7; 20]);
+    p2sh.push(0x87);
+    let mut met: Vec<(&'static str, Error)> = Vec::new();
+    for (p, tip) in [
+        (
+            Payment {
+                coin: OP_FALSE.to_vec(),
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                pays: (900, p2sh),
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                pays: (1_001, OP_TRUE.to_vec()),
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                vout: 5,
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                sequence: not_final,
+                lock_time: NOW + 1,
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                from: ([0; 32], u32::MAX),
+                proven: NOW + 1 - 99,
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                proven: 600_000,
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                proven: 600_000,
+                unproven: true,
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                proven: 700_000,
+                unproven: true,
+                coin: NEWER_ONLY.to_vec(),
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                coin: element(3_999_900, 540),
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                coin: element(8_000_000 - 31, 0),
+                ..ordinary()
+            },
+            tip,
+        ),
+        (
+            Payment {
+                sequence: not_final,
+                lock_time: NOW,
+                ..ordinary()
+            },
+            None,
+        ),
+        (
+            Payment {
+                from: ([0; 32], u32::MAX),
+                proven: NOW - 200,
+                ..ordinary()
+            },
+            None,
+        ),
+    ] {
+        met.extend(refusals(&p, tip));
+    }
+    met.push(unchecked(&Payment {
+        unproven: true,
+        ..ordinary()
+    }));
+    met.extend(other(None, SUBJECT_NOT_PLACED_TEXT));
+    met.extend(other(Some(1), NOT_PLACED_TEXT));
+    met.extend(other(Some(1), COIN_NOT_CARRIED_TEXT));
+    for refusal in ["invalidTx", "doubleSpend", "aborted", "unrecorded"] {
+        met.push(("both", tx_refused_error(&"77".repeat(32), refusal)));
+    }
+    let table: &[(&str, &str, &str, &str)] = &[
+        ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
+        ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 162: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
+        ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: {t} does not spend (P2shOutput { vout: 0 })"),
+        ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 204: {t} does not spend (P2shOutput { vout: 0 })"),
+        ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: {t} does not spend (CreatesValue)"),
+        ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 157: {t} does not spend (CreatesValue)"),
+        ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 0 of {t} does not spend (OutputNotAvailable { vout: 5 })"),
+        ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 162: input 0 of {t} does not spend (OutputNotAvailable { vout: 5 })"),
+        ("ERR_NOT_FINAL", "", "inline", "internalize: the local script check refuses the subject: {t} is not final for the next block (lock time 967897)"),
+        ("ERR_NOT_FINAL", "", "at rest", "the BEEF at rest is refused at offset 157: {t} is not final for the next block (lock time 967897)"),
+        ("ERR_IMMATURE_COINBASE", "", "inline", "internalize: the local script check refuses the subject: input 0 of {t} spends a coinbase of height 967798 not matured for the next block"),
+        ("ERR_IMMATURE_COINBASE", "", "at rest", "the BEEF at rest is refused at offset 166: input 0 of {t} spends a coinbase of height 967798 not matured for the next block"),
+        ("ERR_NOT_JUDGED", "beforeGenesis", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (coin height 600000 is before Genesis height 620538.)"),
+        ("ERR_NOT_JUDGED", "beforeGenesis", "at rest", "the BEEF at rest is declined at offset 162: input 0 of {t} is not judged (coin height 600000 is before Genesis height 620538.); not judged invalid"),
+        ("ERR_NOT_JUDGED", "beforeGenesis", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (coin height 600000 is before Genesis height 620538.)"),
+        ("ERR_NOT_JUDGED", "beforeGenesis", "at rest", "the BEEF at rest is declined at offset 162: input 0 of {t} is not judged (coin height 600000 is before Genesis height 620538.); not judged invalid"),
+        ("ERR_NOT_JUDGED", "coinEraUnsettled", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined)"),
+        ("ERR_NOT_JUDGED", "coinEraUnsettled", "at rest", "the BEEF at rest is declined at offset 222: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined); not judged invalid"),
+        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (exceeded work budget 2147483648 units after 2143948013 units of work.)"),
+        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1791: input 0 of {t} is not judged (exceeded work budget 2147483648 units after 2143948013 units of work.); not judged invalid"),
+        ("ERR_NOT_JUDGED", "memoryBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (Stack memory usage has exceeded 8000000 bytes)"),
+        ("ERR_NOT_JUDGED", "memoryBudget", "at rest", "the BEEF at rest is declined at offset 169: input 0 of {t} is not judged (Stack memory usage has exceeded 8000000 bytes); not judged invalid"),
+        ("ERR_NOT_JUDGED", "needsTip", "inline", "internalize: the local script check refuses the subject: {t} cannot be judged without the mining tip (Finality); not judged"),
+        ("ERR_NOT_JUDGED", "needsTip", "at rest", "the BEEF at rest is declined at offset 157: {t} cannot be judged without the mining tip (Finality); not judged invalid"),
+        ("ERR_NOT_JUDGED", "needsTip", "inline", "internalize: the local script check refuses the subject: input 0 of {t} cannot be judged without the mining tip (CoinbaseMaturity); not judged"),
+        ("ERR_NOT_JUDGED", "needsTip", "at rest", "the BEEF at rest is declined at offset 166: input 0 of {t} cannot be judged without the mining tip (CoinbaseMaturity); not judged invalid"),
+        ("ERR_NOT_JUDGED", "beforeGenesis", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and its height can lie before Genesis: present the creator's proof)"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: not judged (the walk of the payment's transactions did not place the subject the verifier took); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: input 1 of {t} is not judged (the walk of the payment's transactions could not place this transaction: the creator this input names has no output left); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: input 1 of {t} is not judged (the coin's output is not in the payment); not judged invalid"),
+        ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
+        ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
+        ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
+        ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
+    ];
+    let met: Vec<(String, String, &str, String)> = met
+        .iter()
+        .map(|(door, e)| {
+            let (code, cause, message) = read(e);
+            (code, cause, *door, message)
+        })
+        .collect();
+    for (code, cause, door, message) in &met {
+        println!("ROW ({code:?}, {cause:?}, {door:?}, {message:?}),");
+    }
+    assert_eq!(met.len(), table.len());
+    for (m, row) in met.iter().zip(table) {
+        assert_eq!((m.0.as_str(), m.1.as_str(), m.2, m.3.as_str()), *row);
+    }
+}

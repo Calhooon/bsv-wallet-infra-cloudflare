@@ -5,10 +5,11 @@
 //! The members every caller reads today (`code`, `message`, `data`) are
 //! pinned byte for byte, each as it serializes on the wire.
 
-use rust_wallet_infra::door::errors::rpc_error;
+use rust_wallet_infra::door::errors::{public_parts, rpc_error};
 use rust_wallet_infra::door::policy::check_request;
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::json_rpc::JsonRpcError;
+use rust_wallet_infra::storage::internalize_action::tx_refused_error;
 use serde_json::{json, Value};
 
 /// The members of `answer.error`, each as its wire bytes.
@@ -89,19 +90,10 @@ fn input_unavailable_keeps_its_members_for_each_reason() {
 
 #[test]
 fn tx_refused_keeps_its_members_for_each_refusal() {
-    for (refusal, message) in [
-        ("doubleSpend", "rejected by network (double-spend)"),
-        ("invalidTx", "rejected by network (invalid tx)"),
-        ("aborted", "the transaction was aborted"),
-        ("unrecorded", "Broadcast failed"),
-    ] {
-        let answer = rpc_error(
-            json!("r-7"),
-            &Error::Refused {
-                message: message.to_string(),
-                data: json!({"code": "ERR_TX_REFUSED", "txid": TXID, "refusal": refusal}),
-            },
-        );
+    for refusal in ["doubleSpend", "invalidTx", "aborted", "unrecorded"] {
+        let refused = tx_refused_error(TXID, refusal);
+        let (_, message) = public_parts(&refused);
+        let answer = rpc_error(json!("r-7"), &refused);
         pinned(
             &answer,
             "-32602",

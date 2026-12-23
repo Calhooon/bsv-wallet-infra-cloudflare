@@ -37,6 +37,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 
+use bsv_sdk::script::NotJudgedCause;
 use bsv_sdk::transaction::beef_stream::SpendRefusal;
 use bsv_sdk::transaction::beef_stream::{
     display_hex, AsyncVerifyError, ChainTip, Hash32, Step, TxBody,
@@ -328,6 +329,19 @@ pub const IMMATURE_COINBASE_CODE: &str = "ERR_IMMATURE_COINBASE";
 /// a spend before Genesis, a budget passed, a check only a mining tip
 /// answers); `data.cause` says which.
 pub const NOT_JUDGED_CODE: &str = "ERR_NOT_JUDGED";
+
+/// What a refusal says (`cause` `other`) where the walk of the payment did
+/// not place the subject.
+pub const SUBJECT_NOT_PLACED_TEXT: &str =
+    "the walk of the payment's transactions did not place the subject the verifier took";
+/// What a refusal says (`cause` `other`) where the walk could not place a
+/// transaction it came to.
+pub const NOT_PLACED_TEXT: &str =
+    "the walk of the payment's transactions could not place this transaction: the creator this \
+     input names has no output left";
+/// What a refusal says (`cause` `other`) of an input whose coin the walk does
+/// not hold.
+pub const COIN_NOT_CARRIED_TEXT: &str = "the coin's output is not in the payment";
 
 impl AtRestError {
     /// The refusal's reason with its data, when it is a refusal of the bytes.
@@ -1166,6 +1180,25 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         }
     }
 
+    /// A finding that a coin's era is not settled, at the place this walk
+    /// gives the transaction it names: the offset the walk's own finding of
+    /// it carries. Any other verdict as it is.
+    fn placed_as_walked(&self, mut e: AtRestError) -> AtRestError {
+        let named = place_of(&e).map(|(txid, _, _)| txid);
+        if let AtRestError::NotJudged { offset, word, .. } = &mut e {
+            if *word == coin_era::COIN_ERA_UNSETTLED {
+                let mut walked = self.ready.iter().chain(&self.walked);
+                if let Some(u) = walked
+                    .find(|w| Some(w.txid) == named)
+                    .and_then(|w| w.inputs.first())
+                {
+                    *offset = u.offset;
+                }
+            }
+        }
+        e
+    }
+
     /// The stream's verdict with each coin's era settled. A payment the
     /// verifier refused for anything but a failing script at an unsettled
     /// input keeps that refusal: its structure, an output's shape, finality,
@@ -1182,6 +1215,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         judged: Result<Vec<(u64, Hash32)>, AtRestError>,
     ) -> Result<Vec<(u64, Hash32)>, AtRestError> {
         let (_, _, spend_era) = self.spend();
+        let judged = judged.map_err(|e| self.placed_as_walked(e));
         let (u, others, stream_pass) = match &judged {
             // A door takes a payment only where its own walk reached the
             // subject, as the verifier did: otherwise the payment is not
@@ -1197,9 +1231,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                         .map(|t| display_hex(&t))
                         .unwrap_or_default(),
                     input: None,
-                    cause: "the walk of the payment's transactions did not place the subject \
-                            the verifier took"
-                        .to_string(),
+                    cause: SUBJECT_NOT_PLACED_TEXT.to_string(),
                     word: node_word::OTHER,
                 });
             }
@@ -1211,9 +1243,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     offset,
                     txid: display_hex(&txid),
                     input: Some(vin),
-                    cause: "the walk of the payment's transactions could not place this \
-                            transaction: the creator this input names has no output left"
-                        .to_string(),
+                    cause: NOT_PLACED_TEXT.to_string(),
                     word: node_word::OTHER,
                 });
             }
@@ -1280,10 +1310,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                 let cause = match (&others, word) {
                     (Others::Declined(n), _) => n.detail.clone(),
                     (_, coin_era::COIN_ERA_UNSETTLED) => {
-                        "the coin's creator is not proven and the eras its height can lie in \
-                         read the coin differently: present the creator's proof, or present \
-                         the payment again once the creator is mined"
-                            .to_string()
+                        coin_era::COIN_ERA_UNSETTLED_TEXT.to_string()
                     }
                     _ => "the coin's creator is not proven and its height can lie before \
                           Genesis: present the creator's proof"
@@ -1404,7 +1431,7 @@ fn other_readings(
         } else if u.coin.is_none() {
             Err(Others::Declined(node_word::NotJudged {
                 cause: node_word::OTHER,
-                detail: "the coin's output is not in the payment".to_string(),
+                detail: COIN_NOT_CARRIED_TEXT.to_string(),
             }))
         } else {
             Ok((0, 0))
@@ -1600,7 +1627,13 @@ async fn judge_with<S: AsyncByteSource>(
                 SpendRefusal::NotJudged { cause, .. } => node_word::NotJudged::of(cause).cause,
                 _ => node_word::OTHER,
             },
-            cause: why.to_string(),
+            cause: match &why {
+                SpendRefusal::NotJudged {
+                    cause: cause @ NotJudgedCause::CoinEraUnsettled { .. },
+                    ..
+                } => node_word::NotJudged::of(cause).detail,
+                _ => why.to_string(),
+            },
         }),
         // Not final, or a coinbase not matured, under the tip: each its own
         // word, never "the script failed".
@@ -1647,7 +1680,7 @@ async fn judge_with<S: AsyncByteSource>(
             txid: display_hex(&txid),
             input: Some(input),
             word: node_word::NotJudged::of(&cause).cause,
-            cause: cause.to_string(),
+            cause: node_word::NotJudged::of(&cause).detail,
         }),
         // A verdict a later release adds is not an acceptance.
         other => Err(AtRestError::NotJudged {

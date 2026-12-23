@@ -40,6 +40,13 @@ use bsv_sdk::block::ChainParams;
 /// the payment again once the creator is mined.
 pub const COIN_ERA_UNSETTLED: &str = "coinEraUnsettled";
 
+/// What the refusal's message says of [`COIN_ERA_UNSETTLED`], whichever
+/// reading finds it: this server's sentence, never the library's.
+pub const COIN_ERA_UNSETTLED_TEXT: &str =
+    "the coin's creator is not proven and the eras its height can lie in read the coin \
+     differently: present the creator's proof, or present the payment again once the creator is \
+     mined";
+
 /// The era of a coin: before Genesis, after Genesis (before Chronicle), or
 /// after Chronicle; ordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

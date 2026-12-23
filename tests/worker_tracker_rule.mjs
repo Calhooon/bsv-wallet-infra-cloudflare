@@ -91,6 +91,10 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   return { mf, base, db, rpc, session, exec, seed, row, locked }
 }
 let failed = 0, ran = 0
+// ERR_TX_REFUSED's message (word for word in tests/refusal_messages.rs), and the words of an
+// invalid refusal held on the request.
+const REFUSED = /^The network's nodes refused transaction [0-9a-f]{64} at this time\. /
+const heldWords = t => `Transaction ${t} rejected by network (invalid tx): Arcade submit HTTP 400: local fixture structural refusal`
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 const { mf, base, db, rpc, session, exec, seed, row, locked } = await boot({ BROADCASTER: 'arc' }, async request => {
   const url = new URL(request.url)
@@ -769,7 +773,7 @@ try {
       markArcade = arcadeAnswer; markWoc = 'unknown'
       const c = await coin(arcadeAnswer === 'invalid' ? 211 : 221); const subject = spendOf(c, arcadeAnswer === 'invalid' ? 212 : 222)
       const r = await unchanged(`mk2 ${label}`, () => take(withParent(c, subject), arcadeAnswer === 'invalid' ? 211 : 221))
-      assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, /rejected by network/)
+      assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, REFUSED)
       assert.equal((await callerTx(txid(subject))).status, 'failed')
     })
   }
@@ -805,7 +809,7 @@ try {
       const r = await unchanged(`mk5 ${label}`, () => take(withParent(c, t), n))
       if (woc === 'error') {
         // A refusal the second source could not answer: answered the refusal, the caller's row held, its output not credited.
-        assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602); assert.match(r.error.message, /rejected by network \(invalid tx\)/)
+        assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602); assert.match(r.error.message, REFUSED)
         assert.equal((await callerTx(txid(t))).status, 'unproven')
         const held = await marks.db.prepare('SELECT o.spendable FROM outputs o JOIN users u ON u.user_id = o.user_id WHERE o.txid = ? AND u.identity_key = ?').bind(txid(t), callerKey.toPublicKey().toString()).first()
         assert.equal(held.spendable, 0)
@@ -870,18 +874,17 @@ try {
     req: (await marks.db.prepare('SELECT status FROM proven_tx_reqs WHERE txid = ?').bind(t).first())?.status,
     hold: JSON.parse((await marks.db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(t).first())?.history ?? '{}').refusalHeld?.answer ?? null,
   })
-  const refusal = r => { assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, /^Transaction [0-9a-f]{64} rejected by network \(invalid tx\): /); return r }
+  const refusal = r => { assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, REFUSED); return r }
   let held
-  await check('mk9 the broadcaster refuses and the second source errs: answered the refusal (-32602, "rejected by network"); the row held (`unproven`), its output not offered (`spendable 0`), its request `unmined`; the owner\'s rows and balance as they were', async () => {
+  await check('mk9 the broadcaster refuses and the second source errs: answered the refusal (-32602, ERR_TX_REFUSED); the row held (`unproven`), its output not offered (`spendable 0`), its request `unmined`; the owner\'s rows and balance as they were', async () => {
     markArcade = 'invalid'; markWoc = 'error'
     const c = await coin(311); const subject = spendOf(c, 312)
     const balance = await callerBalance()
     const r = refusal(await unchanged('mk9', () => take(withParent(c, subject), 311)))
-    // The refusal's code and text, byte for byte, and its member beside them.
+    // The refusal's code and its member; the broadcaster's words stay on the request.
     assert.equal(r.error.code, -32602)
-    assert.equal(r.error.message, `Transaction ${txid(subject)} rejected by network (invalid tx): Arcade submit HTTP 400: local fixture structural refusal`)
     assert.deepEqual(r.error.data, { code: 'ERR_TX_REFUSED', txid: txid(subject), refusal: 'invalidTx' })
-    assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
+    assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: heldWords(txid(subject)) })
     assert.equal(await callerBalance(), balance)
     held = { c, subject, first: JSON.stringify(r.error), balance }
   })
@@ -895,7 +898,7 @@ try {
     const theirs = await unchanged('mk10 another user', () => other('internalizeAction', [{ identityKey: '' }, { tx: withParent(held.c, held.subject).toString('hex'), outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from('m311b').toString('base64'), senderIdentityKey: sender } }], description: 'marks', labels: [], seekPermission: false }]))
     assert.equal(JSON.stringify(theirs.error), held.first, JSON.stringify(theirs))
     assert.equal(markPosts, posts, 'a held presentation was announced')
-    assert.deepEqual(await heldRows(t), { tx: 'unproven', spendable: 0, req: 'unmined', hold: JSON.parse(held.first).message })
+    assert.deepEqual(await heldRows(t), { tx: 'unproven', spendable: 0, req: 'unmined', hold: heldWords(t) })
     assert.deepEqual({ ...(await heldRows(t, otherUser)), hold: null }, { tx: 'unproven', spendable: 0, req: 'unmined', hold: null })
     assert.equal((await marks.db.prepare('SELECT COUNT(*) AS c FROM transactions WHERE txid = ? AND user_id = ?').bind(t, callerId).first()).c, 1)
     assert.equal(await callerBalance(), held.balance)
@@ -962,7 +965,7 @@ try {
     const c = await coin(331); const subject = spendOf(c, 332)
     const balance = await callerBalance()
     const r = refusal(await unchanged('mk14', () => take(withParent(c, subject), 331)))
-    assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
+    assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: heldWords(txid(subject)) })
     assert.equal(await callerBalance(), balance)
     markWoc = 'unknown'
   })
@@ -972,7 +975,7 @@ try {
     const balance = await callerBalance()
     let r
     try { r = refusal(await unchanged('mk15', () => take(withParent(c, subject), 341))) } finally { markWoc = 'unknown' }
-    assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: r.error.message })
+    assert.deepEqual(await heldRows(txid(subject)), { tx: 'unproven', spendable: 0, req: 'unmined', hold: heldWords(txid(subject)) })
     assert.equal(await callerBalance(), balance)
   })
   await check('mk16 the broadcaster takes the caller\'s send and every update of its request after the take errs: the call answers the take; the caller\'s coin stays spent by it, its output offered', async () => {
@@ -1062,7 +1065,7 @@ try {
     assert.equal(posts, expectPosts, 'submissions in B\'s call')
   }
   const refusedB = (r, posts, expectPosts) => {
-    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, /rejected by network/)
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.match(r.error.message, REFUSED)
     assert.equal(posts, expectPosts, 'submissions in B\'s call')
   }
   for (const [label, n, txStatus, reqStatus] of [

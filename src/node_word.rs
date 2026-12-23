@@ -457,7 +457,9 @@ pub const NEEDS_TIP: &str = "needsTip";
 pub const OTHER: &str = "other";
 
 impl NotJudged {
-    /// The library's cause, with its word.
+    /// The library's cause, with its word. An unsettled era's text is this
+    /// server's sentence, which says what the caller does; any other cause's
+    /// is the library's, pinned by `tests/refusal_messages.rs`.
     #[must_use]
     pub fn of(cause: &NotJudgedCause) -> Self {
         let word = match cause {
@@ -474,7 +476,11 @@ impl NotJudged {
         };
         Self {
             cause: word,
-            detail: cause.to_string(),
+            detail: if word == crate::coin_era::COIN_ERA_UNSETTLED {
+                crate::coin_era::COIN_ERA_UNSETTLED_TEXT.to_string()
+            } else {
+                cause.to_string()
+            },
         }
     }
 

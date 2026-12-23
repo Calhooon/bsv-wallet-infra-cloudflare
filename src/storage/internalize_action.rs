@@ -130,8 +130,8 @@ const COMPENSATE_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
      ) SELECT ?, 'invalid', 0, '{}', '{}', 0, ?, NULL, ?, ? \
        WHERE NOT EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid = ?)";
 
-/// A refusal held on the request for its txid: the answer the call gave,
-/// kept under the history's own `refusalHeld` key (the notes, which keep the
+/// A refusal held on the request for its txid: the refusal's words, kept
+/// under the history's own `refusalHeld` key (the notes, which keep the
 /// newest 32, are not where it lives). Never on a `completed` request.
 /// Binds: when, answer, txid.
 const RECORD_REFUSAL_HELD_SQL: &str = "UPDATE proven_tx_reqs SET history = json_set(\
@@ -179,7 +179,7 @@ const STANDING_QUEUED_REQ_SQL: &str =
     "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
      WHERE txid = ? AND status = 'nosend'";
 
-/// The answer a held refusal gave, while the request for the txid is not
+/// The words of a held refusal, while the request for the txid is not
 /// `completed` and the caller's row (bound second) is neither `completed`
 /// nor proven. `REFUSAL_HELD_ON_MERGE_SQL` holds while none of that row's
 /// outputs is credited; `REFUSAL_HELD_ON_NEW_ROW_SQL`, for a row just
@@ -412,14 +412,14 @@ enum PostOutcome {
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source could not be asked (an error): the rows are held, as a
     /// transient fault's are, but never credited, whatever
-    /// INTERNALIZE_ZERO_CONF says, and the call is answered with this
-    /// message, the refusal's own.
+    /// INTERNALIZE_ZERO_CONF says, and the call is refused. The refusal's
+    /// words, kept on the request.
     RefusalHeld(String),
     /// The broadcaster refused it (double-spend or invalid) and the second
-    /// source answered that it does not know it: the call is refused with
-    /// this message; the refusal of this call's own send, when it was one,
-    /// is recorded on the request the compensation writes.
-    Rejected(String, Option<OwnRefusal>),
+    /// source answered that it does not know it: the call is refused; the
+    /// refusal of this call's own send, when it was one, is recorded on the
+    /// request the compensation writes.
+    Rejected(Option<OwnRefusal>),
 }
 
 /// The broadcaster's refusal of a call's own send: `invalidTx` or
@@ -862,12 +862,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
         if let Some(ref etx) = existing_tx {
             match validate_merge_status(&etx.status) {
-                // The caller's own row failed: the refusal's member beside
-                // the text.
-                Err(Error::ValidationError(message))
-                    if matches!(etx.status, TransactionStatus::Failed) =>
-                {
-                    return Err(self.tx_refused(&txid, message).await);
+                // The caller's own row failed: its transaction was refused.
+                Err(_) if matches!(etx.status, TransactionStatus::Failed) => {
+                    return Err(self.tx_refused(&txid).await);
                 }
                 other => other?,
             }
@@ -878,7 +875,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .refusal_held_answer(REFUSAL_HELD_ON_MERGE_SQL, &txid, etx.transaction_id)
                 .await?
             {
-                return Err(held_refused(&txid, answer));
+                return Err(held_refused(&txid, &answer));
             }
         }
         // What this call writes is offered (spendable 1) unless it merges,
@@ -1486,7 +1483,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         .await;
                     written_after_take(&txid, "the outputs' offer", freed);
                 }
-                if let PostOutcome::Rejected(reason, own) = &post {
+                if let PostOutcome::Rejected(own) = &post {
                     // The call already wrote its transaction row and its
                     // spendable=1 outputs, and D1 has no rollback: the
                     // compensation takes this call's credit back explicitly
@@ -1501,7 +1498,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     )
                     .await;
                     restore?;
-                    return Err(self.tx_refused(&txid, reason.clone()).await);
+                    return Err(self.tx_refused(&txid).await);
                 }
                 // A policy refusal (B5, #50) demotes whatever INTERNALIZE_ZERO_CONF
                 // says: Arcade files a script failure under 461 and an input sum
@@ -1587,7 +1584,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 if let PostOutcome::RefusalHeld(reason) = post {
                     // The rows stay held without credit; the caller is
                     // answered the refusal.
-                    return Err(held_refused(&txid, reason));
+                    return Err(held_refused(&txid, &reason));
                 }
             }
         }
@@ -1904,18 +1901,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid,
                         standing.status
                     );
-                    return Ok(PostOutcome::Rejected(
-                        format!(
-                            "Transaction {} rejected by network ({})",
-                            txid,
-                            if standing.status == "doubleSpend" {
-                                "double-spend"
-                            } else {
-                                "invalid tx"
-                            }
-                        ),
-                        None,
-                    ));
+                    return Ok(PostOutcome::Rejected(None));
                 }
                 _ => {}
             }
@@ -2023,16 +2009,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid, msg
                     )),
                     NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(
-                            format!(
-                                "Transaction {} rejected by network (double-spend): {}",
-                                txid, msg
-                            ),
-                            Some(OwnRefusal {
-                                outcome: "doubleSpend",
-                                detail: msg,
-                            }),
-                        ))
+                        return Ok(PostOutcome::Rejected(Some(OwnRefusal {
+                            outcome: "doubleSpend",
+                            detail: msg,
+                        })))
                     }
                 }
             }
@@ -2053,16 +2033,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid, msg
                     )),
                     NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(
-                            format!(
-                                "Transaction {} rejected by network (invalid tx): {}",
-                                txid, msg
-                            ),
-                            Some(OwnRefusal {
-                                outcome: "invalidTx",
-                                detail: msg,
-                            }),
-                        ))
+                        return Ok(PostOutcome::Rejected(Some(OwnRefusal {
+                            outcome: "invalidTx",
+                            detail: msg,
+                        })))
                     }
                 }
             }
@@ -2245,10 +2219,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     ///
     /// No row of another user is touched. Best-effort (errors logged, not
     /// propagated — the caller is already returning the reject).
-    /// The refusal of an internalizeAction whose transaction was refused:
-    /// `message`, and in its data the member read from the request for
-    /// `txid` (`refusal_member`).
-    async fn tx_refused(&self, txid: &str, message: String) -> Error {
+    /// The refusal of an internalizeAction whose transaction was refused
+    /// (`tx_refused_error`), its member read from the request for `txid`
+    /// (`refusal_member`).
+    async fn tx_refused(&self, txid: &str) -> Error {
         #[derive(Deserialize)]
         struct Row {
             status: Option<String>,
@@ -2269,7 +2243,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             row.as_ref().and_then(|r| r.status.as_deref()),
             row.as_ref().and_then(|r| r.outcome.as_deref()),
         );
-        tx_refused_error(txid, message, member)
+        tx_refused_error(txid, member)
     }
 
     async fn compensate_rejected_internalize(
@@ -2410,17 +2384,24 @@ fn held_refusal_member(answer: &str) -> &'static str {
     }
 }
 
-fn tx_refused_error(txid: &str, message: String, member: &str) -> Error {
+/// The answer of an internalizeAction whose transaction was refused, after
+/// the payment is stored: one message whatever `data.refusal` (`member`)
+/// says, since a caller does the same in each case. The words a broadcaster
+/// gave stay on the request.
+pub fn tx_refused_error(txid: &str, member: &str) -> Error {
     Error::Refused {
-        message,
+        message: format!(
+            "The network's nodes refused transaction {txid} at this time. The payment is on \
+             record and may still be credited: present the same payment again, and do not pay a \
+             second time."
+        ),
         data: serde_json::json!({ "code": TX_REFUSED_CODE, "txid": txid, "refusal": member }),
     }
 }
 
-/// A refusal held on the request, answered with its member.
-fn held_refused(txid: &str, answer: String) -> Error {
-    let member = held_refusal_member(&answer);
-    tx_refused_error(txid, answer, member)
+/// A refusal held on the request (`words`), answered with its member.
+fn held_refused(txid: &str, words: &str) -> Error {
+    tx_refused_error(txid, held_refusal_member(words))
 }
 
 fn validate_merge_status(status: &TransactionStatus) -> Result<()> {
@@ -4701,10 +4682,7 @@ mod tests {
             held_refusal_member("Transaction t rejected by network (invalid tx): x"),
             "invalidTx"
         );
-        let e = held_refused(
-            "t",
-            "Transaction t rejected by network (invalid tx): x".into(),
-        );
+        let e = held_refused("t", "Transaction t rejected by network (invalid tx): x");
         let answer = crate::door::errors::rpc_error(serde_json::json!(1), &e);
         assert_eq!(answer["error"]["code"], -32602);
         assert_eq!(
