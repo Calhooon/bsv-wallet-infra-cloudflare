@@ -51,9 +51,8 @@ bsv-worker-build-info = { version = "=0.4.0", features = ["build"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
-# G5 tests: real-SQLite harness for the monitor's external-spend scan — runs
-# the ACTUAL migrations + the ACTUAL candidate/guard SQL consts against an
-# in-memory DB (D1 is SQLite, so semantics match). "bundled" compiles its own
+# Real-SQLite harness: the tests run the ACTUAL migrations + the ACTUAL SQL
+# consts against an in-memory DB (D1 is SQLite, so semantics match). "bundled" compiles its own
 # libsqlite3 (no system dependency). Dev-only: does not touch the wasm build.
 rusqlite = { version = "0.32", features = ["bundled", "limits"] }
 

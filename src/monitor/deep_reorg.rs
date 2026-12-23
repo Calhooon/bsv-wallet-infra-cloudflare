@@ -45,8 +45,8 @@ pub(crate) const DEEP_SWEEP_RANGE_MAX_HEIGHTS: u32 = 500;
 /// (the cursor stops before the unfinished pair).
 const DEEP_SWEEP_MAX_REPAIR_ROWS: usize = 60;
 
-/// Cursor persistence — same latest-row-wins, UPDATE-in-place mechanism as
-/// `'external_spend_cursor'` (no migration needed for the row itself).
+/// Cursor persistence: one `monitor_events` row, the latest wins, updated in
+/// place (no migration needed for the row itself).
 const DEEP_CURSOR_READ_SQL: &str = "SELECT details FROM monitor_events \
      WHERE event = 'deep_reorg_cursor' \
      ORDER BY created_at DESC, event_id DESC LIMIT 1";

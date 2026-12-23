@@ -1,6 +1,6 @@
 //! Cron-triggered monitor for wallet-infra.
 //!
-//! Runs every 5 minutes via `#[event(scheduled)]`. Ten tasks:
+//! Runs every 5 minutes via `#[event(scheduled)]`. Its tasks:
 //! 1. `send_waiting` — broadcast txs with status 'unsent'/'sending'
 //! 2. `check_for_proofs` — collect merkle proofs for broadcast transactions
 //! 3. `fail_abandoned` — fail stuck unsigned/unprocessed transactions, release UTXOs
@@ -10,9 +10,6 @@
 //! 7. `check_no_sends` — (daily) detect nosend txs mined externally
 //! 8. `purge_data` — (hourly) nullify old completed blobs, delete old failed reqs
 //! 9. `check_chain_reorg` — detect chain reorgs via height tracking, reverify affected proofs
-//! 10. `scan_external_spends` — (G5) detect tracked outputs spent on-chain OUTSIDE
-//!     wallet-infra (e.g. a blackjack stake consumed by an escrow covenant) and
-//!     mark them `spendable = 0`
 //! 11. `deep_reorg_sweep` — verify EVERY stored proof's merkle root against the
 //!     ChainTracker, 40 heights per run on a wrapping cursor; re-prove orphans
 //!     (see `deep_reorg.rs`)
@@ -61,108 +58,9 @@ const UNKNOWN_ESCALATION_ATTEMPTS: i64 = 3;
 
 /// Max chain-truth escalations per monitor run. Each escalation costs one
 /// batch status re-poll plus one spent-status call per tx input, so this
-/// caps the per-run API budget the same way EXT_SPEND_BATCH does for G5.
+/// caps the per-run API budget.
 #[allow(dead_code)]
 const ESCALATION_BUDGET_PER_RUN: usize = 5;
-
-// =============================================================================
-// Task 10 (G5) — scan_external_spends policy knobs
-// =============================================================================
-
-/// Max candidate outputs checked per monitor run (sweep page). Each candidate
-/// costs one WoC call, so this also caps the task's per-run API budget.
-/// 50/run at the */5 cron = a hard ceiling of 14,400 calls/day, hit only
-/// while a backlog exists; steady state is bounded by
-/// `EXT_SPEND_SWEEP_COOLDOWN_MINUTES`. Raised 20→50 after the 2026-07-08
-/// bsv-blackjack incident: at 823 candidates, 20/run gave a full-sweep time
-/// of ~3.5 h — a freshly-spent hot output could sit spendable for hours.
-const EXT_SPEND_BATCH: usize = 50;
-
-/// HOT page: candidates re-checked newest-first EVERY run, cursor-independent
-/// and immune to the sweep cooldown. The incident class this kills: external
-/// spenders (bsv-blackjack pool stakes) always spend RECENT outputs, and the
-/// ascending sweep reached the newest rows LAST — detection latency was the
-/// full sweep period (~4.5 h) exactly where it needed to be minutes. 30 newest
-/// per run bounds detection for the hot set at one cron tick (~5 min) for
-/// +8,640 WoC calls/day worst case (keyed cap 100k/day — comfortable).
-const EXT_SPEND_HOT_BATCH: usize = 30;
-
-/// Bail out of the run after this many spent-status service errors. A
-/// transient WoC outage must not burn the cron (or the retry budget) on a
-/// batch that is going to keep failing; unprocessed candidates are retried
-/// next run because the cursor only advances past processed rows.
-const EXT_SPEND_MAX_SERVICE_ERRORS: u32 = 3;
-
-/// Once a full sweep of the candidate set completes, wait this long before
-/// starting the next sweep. Keeps steady-state WoC load bounded instead of
-/// continuously re-scanning (the same throttling concern as
-/// `shallow_reorg_sweep`'s hourly gate). Cut 60→10 after the 2026-07-08
-/// incident: the hour-long park was a full hour of guaranteed blindness
-/// appended to every sweep. (The HOT page above ignores the park entirely.)
-const EXT_SPEND_SWEEP_COOLDOWN_MINUTES: i64 = 10;
-
-/// Candidate query for the external-spend scan (G5).
-///
-/// A candidate is an output wallet-infra still believes it can spend AND that
-/// actually exists on-chain:
-/// - `spendable = 1` — still in balance / selectable;
-/// - `spent_by IS NULL` — NOT tx-locked by a live createAction (never race a
-///   pending action; if that action fails, `fail_abandoned` releases the row
-///   and the next sweep re-checks it);
-/// - `txid` present — the outpoint is addressable;
-/// - parent tx `unproven`/`completed` — broadcast/settled, so the output
-///   genuinely exists on-chain ('unsigned'/'unprocessed'/'nosend'/'sending'/
-///   'failed' parents are excluded: their outputs are not (yet) chain-real —
-///   `check_no_sends` owns the nosend-mined-externally case).
-///
-/// Deliberately NO `reserved_until` predicate: reservations (G1) are an
-/// orthogonal soft-lock layer — a reserved-but-chain-spent output is GONE and
-/// must still be marked. The scan never WRITES `reserved_until` either.
-///
-/// Paged by `output_id > ?` cursor, `LIMIT ?` (= EXT_SPEND_BATCH).
-pub(crate) const EXT_SPEND_CANDIDATES_SQL: &str = "SELECT o.output_id, o.txid, o.vout \
-     FROM outputs o \
-     JOIN transactions t ON o.transaction_id = t.transaction_id \
-     WHERE o.output_id > ? \
-       AND o.spendable = 1 \
-       AND o.spent_by IS NULL \
-       AND o.txid IS NOT NULL AND o.txid != '' \
-       AND t.status IN ('unproven', 'completed') \
-     ORDER BY o.output_id ASC \
-     LIMIT ?";
-
-/// HOT-page candidate query: identical predicates, NEWEST first, no cursor.
-/// Runs every monitor tick (even while the sweep is parked) so recently
-/// created outputs — the ones external spenders actually consume — have a
-/// detection latency of one cron interval instead of one sweep period.
-pub(crate) const EXT_SPEND_HOT_CANDIDATES_SQL: &str = "SELECT o.output_id, o.txid, o.vout \
-     FROM outputs o \
-     JOIN transactions t ON o.transaction_id = t.transaction_id \
-     WHERE o.spendable = 1 \
-       AND o.spent_by IS NULL \
-       AND o.txid IS NOT NULL AND o.txid != '' \
-       AND t.status IN ('unproven', 'completed') \
-     ORDER BY o.output_id DESC \
-     LIMIT ?";
-
-/// Mark-spent guard for a confirmed external spend (G5).
-///
-/// The WHERE re-checks BOTH liveness predicates at write time so the scan can
-/// never clobber a row that changed between the candidate SELECT and this
-/// UPDATE:
-/// - `spent_by IS NULL` — a live createAction locked it meanwhile: hands off
-///   (the owner rule still holds — the on-chain spend will surface as that
-///   action's doubleSpend failure, which releases the row for the next sweep);
-/// - `spendable = 1` — already relinquished/marked meanwhile: no-op (keeps
-///   the UPDATE idempotent and `changes` an accurate found-counter).
-///
-/// Sets `spent_by = NULL` explicitly (terminal external state — no local
-/// transaction owns the spend) and touches NOTHING else: not `basket_id`
-/// (relinquish semantics belong to the client), not `reserved_until` (G4:
-/// expiry/unreserve are the only reservation release paths).
-pub(crate) const EXT_SPEND_MARK_SQL: &str =
-    "UPDATE outputs SET spendable = 0, spent_by = NULL, updated_at = ? \
-     WHERE output_id = ? AND spendable = 1 AND spent_by IS NULL";
 
 /// The mark of a coin at the store of its spender's checked proof: every
 /// user's row at an outpoint the proven transaction's own bytes spend. Run in
@@ -208,24 +106,6 @@ pub(crate) fn outpoints_spent_by(raw_tx_hex: &Option<String>, txid: &str) -> Vec
         .map(|b| parse_input_outpoints(&b))
         .unwrap_or_default()
 }
-
-/// Cursor persistence (G5) — same `monitor_events` latest-row-wins mechanism
-/// as `'chain_height'`, but UPDATEd in place (single row in steady state;
-/// INSERT only fires the first time). `event_id DESC` tiebreak because
-/// `created_at` has second granularity.
-pub(crate) const EXT_SPEND_CURSOR_READ_SQL: &str = "SELECT details FROM monitor_events \
-     WHERE event = 'external_spend_cursor' \
-     ORDER BY created_at DESC, event_id DESC LIMIT 1";
-
-pub(crate) const EXT_SPEND_CURSOR_UPDATE_SQL: &str =
-    "UPDATE monitor_events SET details = ?, updated_at = CURRENT_TIMESTAMP \
-     WHERE event_id = (SELECT event_id FROM monitor_events \
-                       WHERE event = 'external_spend_cursor' \
-                       ORDER BY created_at DESC, event_id DESC LIMIT 1)";
-
-pub(crate) const EXT_SPEND_CURSOR_INSERT_SQL: &str =
-    "INSERT INTO monitor_events (event, details, created_at, updated_at) \
-     VALUES ('external_spend_cursor', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)";
 
 // =============================================================================
 // Proof-lifecycle decision core (pure functions, unit-tested)
@@ -420,7 +300,7 @@ struct CountRow {
 
 /// Read the chain height at which the block-clocked attempt counter last
 /// advanced (monitor_events 'proof_attempt_height', UPDATE-in-place row like
-/// the G5 cursor). None = never counted (or unparseable → restart clock).
+/// the deep sweep's cursor). None = never counted (or unparseable → restart clock).
 async fn read_proof_attempt_height(db: &D1Database) -> Option<u32> {
     let row: Option<ChainHeightRow> = Query::new(
         "SELECT details FROM monitor_events \
@@ -560,94 +440,6 @@ struct UnsentTxRow {
     input_beef: Option<String>, // hex from hex(input_beef)
 }
 
-/// Row type for scan_external_spends candidates (G5).
-#[derive(Debug, Deserialize)]
-struct ExtSpendCandidateRow {
-    output_id: Option<f64>,
-    txid: Option<String>,
-    vout: Option<f64>,
-}
-
-/// Per-row outcome of an external-spend check (shared by the HOT page and
-/// the cursor sweep in `scan_external_spends`).
-enum ExtSpendRowOutcome {
-    /// Provider answered; `found` = the guarded mark-spent UPDATE landed.
-    Checked { found: bool },
-    /// Provider has no outpoint index — abort the run, cursor untouched.
-    Unsupported,
-    /// Transient service error (message pre-formatted for the run report).
-    ServiceErr(String),
-    /// Defensive skip (empty txid — the SQL already excludes these).
-    Skipped,
-}
-
-// =============================================================================
-// Task 10 (G5) — persistent scan cursor
-// =============================================================================
-
-/// Persistent cursor for the external-spend scan.
-///
-/// Stored in `monitor_events` under `event = 'external_spend_cursor'` — the
-/// same latest-row-wins mechanism `check_chain_reorg` uses for
-/// `'chain_height'` (no migration needed). Unlike chain_height (which keeps
-/// history for reorg forensics) the cursor row is UPDATEd in place, with an
-/// INSERT only on first use — a single row in steady state.
-#[derive(Debug, Default, PartialEq)]
-struct ExtSpendCursor {
-    /// Scan resumes at `output_id > last_output_id`. 0 = start of a sweep.
-    last_output_id: i64,
-    /// RFC3339 timestamp of the last COMPLETED full sweep. Only consulted
-    /// while parked at `last_output_id == 0` (sweep-cooldown gate).
-    sweep_completed_at: Option<String>,
-}
-
-/// Parse a stored cursor `details` JSON. Malformed/missing fields degrade to
-/// the default (restart the sweep from 0 immediately) — never an error, the
-/// scan must self-heal from a corrupt cursor.
-fn parse_ext_spend_cursor(details: &str) -> ExtSpendCursor {
-    let v: serde_json::Value = match serde_json::from_str(details) {
-        Ok(v) => v,
-        Err(_) => return ExtSpendCursor::default(),
-    };
-    ExtSpendCursor {
-        last_output_id: v
-            .get("last_output_id")
-            .and_then(|x| x.as_i64())
-            .unwrap_or(0),
-        sweep_completed_at: v
-            .get("sweep_completed_at")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string()),
-    }
-}
-
-/// Serialize a cursor to the `details` JSON stored in monitor_events.
-fn ext_spend_cursor_json(cursor: &ExtSpendCursor) -> String {
-    serde_json::json!({
-        "last_output_id": cursor.last_output_id,
-        "sweep_completed_at": cursor.sweep_completed_at,
-    })
-    .to_string()
-}
-
-/// True while a completed sweep is inside its cooldown window (parked).
-fn ext_spend_sweep_parked(cursor: &ExtSpendCursor, now: chrono::DateTime<chrono::Utc>) -> bool {
-    if cursor.last_output_id != 0 {
-        return false; // mid-sweep — keep going
-    }
-    match cursor
-        .sweep_completed_at
-        .as_deref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-    {
-        Some(done) => {
-            now.signed_duration_since(done.with_timezone(&chrono::Utc))
-                < chrono::Duration::minutes(EXT_SPEND_SWEEP_COOLDOWN_MINUTES)
-        }
-        None => false, // never completed (or unparseable) — sweep now
-    }
-}
-
 // =============================================================================
 // Monitor result
 // =============================================================================
@@ -666,9 +458,10 @@ pub struct MonitorResult {
     pub reorg_detected: bool,
     pub reorg_depth: u32,
     pub proofs_reverified: u32,
-    /// Task 10 (G5): candidate outputs whose spent-status was checked this run.
+    /// Retired, always 0: the monitor asks no explorer whether a coin was
+    /// spent elsewhere. `POST /monitor/run` answers it by name.
     pub ext_spends_scanned: u32,
-    /// Task 10 (G5): outputs found externally spent and marked spendable=0.
+    /// Retired, always 0, as `ext_spends_scanned`.
     pub ext_spends_found: u32,
     /// Task 11: proof groups (height, block_hash, merkle_root) verified this run.
     pub deep_sweep_checked: u32,
@@ -806,16 +599,6 @@ pub async fn run_monitor<
             result.proofs_reverified = reverified;
         }
         Err(e) => result.errors.push(format!("check_chain_reorg: {}", e)),
-    }
-
-    // Task 10 (G5): Scan tracked outpoints for spends made OUTSIDE wallet-infra
-    match scan_external_spends(db, proof_service).await {
-        Ok((scanned, found, scan_errors)) => {
-            result.ext_spends_scanned = scanned;
-            result.ext_spends_found = found;
-            result.errors.extend(scan_errors);
-        }
-        Err(e) => result.errors.push(format!("scan_external_spends: {}", e)),
     }
 
     // Task 11: Deep reorg sweep — every cycle; bounded to DEEP_SWEEP_MAX_HEIGHTS
@@ -1931,6 +1714,46 @@ async fn fail_abandoned(db: &D1Database) -> Result<u32> {
 // Task 4: Review status mismatches
 // =============================================================================
 
+/// The review's condition for failing a transaction, over `t`: still waiting
+/// on the network, its request still refused. Each of the review's three
+/// writes carries it, and the transaction's own row is written last, so the
+/// three are written together or not at all.
+macro_rules! review_still_refused {
+    () => {
+        "t.status IN ('sending', 'unproven') AND EXISTS (SELECT 1 FROM proven_tx_reqs r \
+           WHERE r.txid = t.txid AND r.status IN ('invalid', 'doubleSpend'))"
+    };
+}
+
+/// The inputs a refused transaction holds, freed; the guards of every other
+/// fail path beside the review's: a relinquished row (no basket) stays gone,
+/// and an output whose creating transaction is itself failed stays unoffered
+/// (ts-stack 2.4.0 reviewStatus parity).
+/// Binds: updated_at, transaction_id.
+const REVIEW_FREE_INPUTS_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? \
+     WHERE spent_by = ? AND basket_id IS NOT NULL \
+       AND transaction_id NOT IN (SELECT transaction_id FROM transactions WHERE status = 'failed') \
+       AND EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.spent_by AND ",
+    review_still_refused!(),
+    ")"
+);
+
+/// The outputs a refused transaction made, no longer offered.
+/// Binds: updated_at, transaction_id.
+const REVIEW_ZERO_OUTPUTS_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? \
+       AND EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND ",
+    review_still_refused!(),
+    ")"
+);
+
+/// The refused transaction's own row. Binds: updated_at, transaction_id.
+const REVIEW_FAIL_TX_SQL: &str = concat!(
+    "UPDATE transactions AS t SET status = 'failed', updated_at = ? WHERE t.transaction_id = ? AND ",
+    review_still_refused!()
+);
+
 pub async fn review_status(db: &D1Database) -> Result<u32> {
     let now = Utc::now().to_rfc3339();
     let mut count = 0u32;
@@ -2040,43 +1863,26 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
         }
 
         let mut batch = BatchCollector::new(db);
-
-        batch
-            .add(
-                "UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ?",
-                vec![QVal::Text(now.clone()), QVal::Int(tx_id)],
-            )
-            .map_err(|e| Error::from(e.to_string()))?;
-
-        // Release locked inputs — with the same guards as every other fail
-        // path (review L3: this arm predated the M1 books fix): G5
-        // basket_id guard against resurrecting relinquished rows, plus
-        // de-recognition of the failed tx's own created outputs.
-        batch
-            .add(
-                // Parent-failed guard (ts-stack 2.4.0 reviewStatus parity):
-                // never resurrect an output whose CREATING tx is itself
-                // failed — a chained failure (failed B spent failed A's
-                // output) otherwise leaves A's phantom spendable=1 forever,
-                // and the G5 sweep can't catch it (never on-chain, no
-                // external spender).
-                "UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? \
-                 WHERE spent_by = ? AND basket_id IS NOT NULL \
-                   AND transaction_id NOT IN (SELECT transaction_id FROM transactions WHERE status = 'failed')",
-                vec![QVal::Text(now.clone()), QVal::Int(tx_id)],
-            )
-            .map_err(|e| Error::from(e.to_string()))?;
-        batch
-            .add(
-                "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ?",
-                vec![QVal::Text(now.clone()), QVal::Int(tx_id)],
-            )
-            .map_err(|e| Error::from(e.to_string()))?;
-
-        batch
+        for sql in [
+            REVIEW_FREE_INPUTS_SQL,
+            REVIEW_ZERO_OUTPUTS_SQL,
+            REVIEW_FAIL_TX_SQL,
+        ] {
+            batch
+                .add(sql, vec![QVal::Text(now.clone()), QVal::Int(tx_id)])
+                .map_err(|e| Error::from(e.to_string()))?;
+        }
+        let written = batch
             .execute()
             .await
             .map_err(|e| Error::from(e.to_string()))?;
+        let failed = match written.last() {
+            Some(r) => r.meta()?.and_then(|m| m.changes).unwrap_or(0) > 0,
+            None => false,
+        };
+        if !failed {
+            continue;
+        }
 
         count += 1;
         let txid_str = row.txid.as_deref().unwrap_or("?");
@@ -2781,9 +2587,7 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
 
     // isUtxo re-check (TS TaskUnFail.ts:131-145 parity): outputs of a tx
     // that sat 'failed' may have been spent EXTERNALLY in the interim —
-    // verify actual chain state before leaving them spendable (the G5 sweep
-    // would catch it eventually; this closes the phantom-balance window on
-    // this rare path immediately).
+    // verify actual chain state before leaving them spendable.
     #[derive(Deserialize)]
     struct VoutRow {
         vout: Option<f64>,
@@ -3665,291 +3469,6 @@ struct StatusRow {
 struct LastProofRow {
     last_proof_at: Option<String>,
     last_found: Option<f64>,
-}
-
-// =============================================================================
-// Task 10 (G5): Scan tracked outpoints for external (out-of-wallet) spends
-// =============================================================================
-
-/// Detect tracked outputs spent ON-CHAIN outside wallet-infra and mark them
-/// `spendable = 0` (G5 completion — the service-side safety net behind
-/// client-driven `relinquishOutput`, see the design note in
-/// `storage/relinquish_output.rs`).
-///
-/// Owner rule (non-negotiable): on BSV a tx SEEN_ON_NETWORK is FINAL
-/// (first-seen, no RBF). The scan marks an output as soon as a spending tx is
-/// SEEN — it never waits for mining. `unproven` means "awaiting merkle
-/// proof", never "reversible".
-///
-/// Mechanics per run:
-/// - Load the persistent cursor (`monitor_events` / 'external_spend_cursor').
-/// - If the previous sweep completed inside the cooldown window, park (0 API
-///   calls).
-/// - Page ≤ EXT_SPEND_BATCH candidates (`EXT_SPEND_CANDIDATES_SQL`), ask the
-///   ProofService for each outpoint's spent-status, and on `Spent` apply the
-///   double-guarded `EXT_SPEND_MARK_SQL` (never clobbers a row a live
-///   createAction locked meanwhile; never touches reserved_until/basket_id).
-/// - Service errors skip-and-advance (a poison outpoint can't stall the
-///   sweep; it is re-checked next sweep) and the run bails after
-///   EXT_SPEND_MAX_SERVICE_ERRORS so a WoC outage can't burn the cron.
-/// - Persist the cursor: advanced past all PROCESSED rows only, reset to 0
-///   with a completion timestamp when a short page ends the sweep.
-///
-/// Returns (scanned, spent_found, error_messages).
-async fn scan_external_spends<P: ProofService>(
-    db: &D1Database,
-    proof_service: &P,
-) -> Result<(u32, u32, Vec<String>)> {
-    let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let mut scanned = 0u32;
-    let mut found = 0u32;
-    let mut errors = 0u32;
-    let mut error_msgs: Vec<String> = Vec::new();
-    let mut unsupported = false;
-
-    // HOT page (2026-07-08 incident fix): the newest candidates, re-checked
-    // EVERY run, cursor-independent and park-immune. External spenders
-    // consume RECENT outputs, and the ascending sweep reached those last —
-    // this page bounds their detection latency at one cron tick.
-    let hot_rows: Vec<ExtSpendCandidateRow> = Query::new(EXT_SPEND_HOT_CANDIDATES_SQL)
-        .bind(EXT_SPEND_HOT_BATCH as i64)
-        .fetch_all(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
-    let mut hot_seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    for row in &hot_rows {
-        let output_id = row.output_id.unwrap_or(0.0) as i64;
-        if output_id == 0 {
-            continue;
-        }
-        hot_seen.insert(output_id);
-        match check_external_spend_row(db, proof_service, row, &now_str).await? {
-            ExtSpendRowOutcome::Checked { found: f } => {
-                scanned += 1;
-                if f {
-                    found += 1;
-                }
-            }
-            ExtSpendRowOutcome::Unsupported => {
-                unsupported = true;
-                break;
-            }
-            ExtSpendRowOutcome::ServiceErr(m) => {
-                errors += 1;
-                if error_msgs.len() < 5 {
-                    error_msgs.push(m);
-                }
-                if errors >= EXT_SPEND_MAX_SERVICE_ERRORS {
-                    break;
-                }
-            }
-            ExtSpendRowOutcome::Skipped => {}
-        }
-    }
-    if unsupported {
-        console_log!(
-            "scan_external_spends: scanned={} spent_found={} errors={} (provider lacks spent-status support — cursor untouched)",
-            scanned, found, errors
-        );
-        return Ok((scanned, found, error_msgs));
-    }
-    if errors >= EXT_SPEND_MAX_SERVICE_ERRORS {
-        console_error!(
-            "scan_external_spends: {} service errors on the hot page — bailing out of this run",
-            errors
-        );
-        return Ok((scanned, found, error_msgs));
-    }
-
-    // SWEEP page — the full candidate set, cursor-paged as before. Load the
-    // persistent cursor (row reuse: same {details} shape as chain_height).
-    let cursor_row: Option<ChainHeightRow> = Query::new(EXT_SPEND_CURSOR_READ_SQL)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
-    let cursor = cursor_row
-        .and_then(|r| r.details)
-        .map(|d| parse_ext_spend_cursor(&d))
-        .unwrap_or_default();
-
-    if ext_spend_sweep_parked(&cursor, now) {
-        console_log!(
-            "scan_external_spends: scanned={} spent_found={} errors={} (sweep parked — hot page only)",
-            scanned, found, errors
-        );
-        return Ok((scanned, found, error_msgs));
-    }
-
-    let rows: Vec<ExtSpendCandidateRow> = Query::new(EXT_SPEND_CANDIDATES_SQL)
-        .bind(cursor.last_output_id)
-        .bind(EXT_SPEND_BATCH as i64)
-        .fetch_all(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
-
-    let fetched = rows.len();
-    let mut last_processed = cursor.last_output_id;
-
-    for row in &rows {
-        let output_id = row.output_id.unwrap_or(0.0) as i64;
-        if output_id == 0 {
-            continue;
-        }
-        if hot_seen.contains(&output_id) {
-            // already checked (and possibly marked) by the hot page this run
-            last_processed = output_id;
-            continue;
-        }
-        match check_external_spend_row(db, proof_service, row, &now_str).await? {
-            ExtSpendRowOutcome::Checked { found: f } => {
-                scanned += 1;
-                last_processed = output_id;
-                if f {
-                    found += 1;
-                }
-            }
-            ExtSpendRowOutcome::Unsupported => {
-                // Provider has no outpoint index: leave the cursor untouched so
-                // nothing is skipped once a capable provider is wired back in.
-                unsupported = true;
-                break;
-            }
-            ExtSpendRowOutcome::ServiceErr(m) => {
-                errors += 1;
-                // Skip-and-advance: re-checked on the next full sweep.
-                last_processed = output_id;
-                if error_msgs.len() < 5 {
-                    error_msgs.push(m);
-                }
-                if errors >= EXT_SPEND_MAX_SERVICE_ERRORS {
-                    console_error!(
-                        "scan_external_spends: {} service errors — bailing out of this run",
-                        errors
-                    );
-                    break;
-                }
-            }
-            ExtSpendRowOutcome::Skipped => {
-                // Defensive — the SQL already excludes these.
-                last_processed = output_id;
-            }
-        }
-    }
-
-    if unsupported {
-        console_log!(
-            "scan_external_spends: scanned={} spent_found={} errors={} (provider lacks spent-status support — cursor untouched)",
-            scanned, found, errors
-        );
-        return Ok((scanned, found, error_msgs));
-    }
-
-    let bailed = errors >= EXT_SPEND_MAX_SERVICE_ERRORS;
-    let new_cursor = if !bailed && fetched < EXT_SPEND_BATCH {
-        // Short page = end of the candidate set: sweep complete, park.
-        ExtSpendCursor {
-            last_output_id: 0,
-            sweep_completed_at: Some(now_str.clone()),
-        }
-    } else {
-        ExtSpendCursor {
-            last_output_id: last_processed,
-            sweep_completed_at: cursor.sweep_completed_at.clone(),
-        }
-    };
-    persist_ext_spend_cursor(db, &new_cursor).await?;
-
-    console_log!(
-        "scan_external_spends: scanned={} spent_found={} errors={} cursor {}→{}{}",
-        scanned,
-        found,
-        errors,
-        cursor.last_output_id,
-        new_cursor.last_output_id,
-        if new_cursor.last_output_id == 0 {
-            " (sweep complete)"
-        } else {
-            ""
-        }
-    );
-
-    Ok((scanned, found, error_msgs))
-}
-
-/// Check one candidate against the spent-status service and, when the chain
-/// says it is spent, mark it via the guarded `EXT_SPEND_MARK_SQL` UPDATE
-/// (liveness predicates re-checked at write time — never clobbers a row a
-/// live createAction locked meanwhile). Pure per-row logic; cursor movement,
-/// counters, and error budgets stay with the callers.
-async fn check_external_spend_row<P: ProofService>(
-    db: &D1Database,
-    proof_service: &P,
-    row: &ExtSpendCandidateRow,
-    now_str: &str,
-) -> Result<ExtSpendRowOutcome> {
-    let output_id = row.output_id.unwrap_or(0.0) as i64;
-    let txid = match &row.txid {
-        Some(t) if !t.is_empty() => t.clone(),
-        _ => return Ok(ExtSpendRowOutcome::Skipped),
-    };
-    let vout = row.vout.unwrap_or(0.0) as u32;
-
-    match proof_service.get_spent_status(&txid, vout).await {
-        Ok(SpentStatus::Spent { spending_txid }) => {
-            let meta = Query::new(EXT_SPEND_MARK_SQL)
-                .bind(now_str)
-                .bind(output_id)
-                .execute(db)
-                .await
-                .map_err(|e| Error::from(e.to_string()))?;
-            if meta.changes > 0 {
-                console_log!(
-                    "scan_external_spends: output {} ({}.{}) spent externally by {} — marked spendable=0",
-                    output_id,
-                    &txid[..txid.len().min(16)],
-                    vout,
-                    &spending_txid[..spending_txid.len().min(16)]
-                );
-                Ok(ExtSpendRowOutcome::Checked { found: true })
-            } else {
-                // Row changed between SELECT and UPDATE (createAction lock or
-                // relinquish) — guard held, hands off, next sweep re-checks.
-                console_log!(
-                    "scan_external_spends: output {} changed under us — guard held, left alone",
-                    output_id
-                );
-                Ok(ExtSpendRowOutcome::Checked { found: false })
-            }
-        }
-        Ok(SpentStatus::Unspent) => Ok(ExtSpendRowOutcome::Checked { found: false }),
-        Ok(SpentStatus::Unsupported) => Ok(ExtSpendRowOutcome::Unsupported),
-        Err(e) => Ok(ExtSpendRowOutcome::ServiceErr(format!(
-            "ext_spend({}.{}): {}",
-            &txid[..txid.len().min(8)],
-            vout,
-            e
-        ))),
-    }
-}
-
-/// Persist the scan cursor: UPDATE the existing 'external_spend_cursor' row,
-/// INSERT only if none exists yet (single row in steady state).
-async fn persist_ext_spend_cursor(db: &D1Database, cursor: &ExtSpendCursor) -> Result<()> {
-    let details = ext_spend_cursor_json(cursor);
-    let meta = Query::new(EXT_SPEND_CURSOR_UPDATE_SQL)
-        .bind(details.as_str())
-        .execute(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
-    if meta.changes == 0 {
-        Query::new(EXT_SPEND_CURSOR_INSERT_SQL)
-            .bind(details.as_str())
-            .execute(db)
-            .await
-            .map_err(|e| Error::from(e.to_string()))?;
-    }
-    Ok(())
 }
 
 pub async fn get_status(db: &D1Database) -> serde_json::Value {
@@ -6115,156 +5634,13 @@ mod tests {
     }
 
     // =========================================================================
-    // Task 10 (G5) scan_external_spends — cursor state machine
-    // =========================================================================
-
-    #[test]
-    fn test_ext_spend_cursor_round_trip() {
-        let c = ExtSpendCursor {
-            last_output_id: 42,
-            sweep_completed_at: Some("2026-07-05T12:00:00+00:00".to_string()),
-        };
-        let json = ext_spend_cursor_json(&c);
-        assert_eq!(parse_ext_spend_cursor(&json), c);
-    }
-
-    #[test]
-    fn test_ext_spend_cursor_defaults_on_garbage() {
-        // A corrupt cursor must degrade to "restart sweep now", never error.
-        assert_eq!(
-            parse_ext_spend_cursor("not json"),
-            ExtSpendCursor::default()
-        );
-        assert_eq!(parse_ext_spend_cursor("{}"), ExtSpendCursor::default());
-        assert_eq!(parse_ext_spend_cursor(""), ExtSpendCursor::default());
-        assert_eq!(
-            parse_ext_spend_cursor(r#"{"last_output_id":"nope"}"#),
-            ExtSpendCursor::default()
-        );
-    }
-
-    #[test]
-    fn test_ext_spend_cursor_null_completed_at() {
-        let json = r#"{"last_output_id":7,"sweep_completed_at":null}"#;
-        let c = parse_ext_spend_cursor(json);
-        assert_eq!(c.last_output_id, 7);
-        assert!(c.sweep_completed_at.is_none());
-    }
-
-    #[test]
-    fn test_ext_spend_parked_within_cooldown() {
-        let now = chrono::Utc::now();
-        let done =
-            (now - chrono::Duration::minutes(EXT_SPEND_SWEEP_COOLDOWN_MINUTES - 5)).to_rfc3339();
-        let c = ExtSpendCursor {
-            last_output_id: 0,
-            sweep_completed_at: Some(done),
-        };
-        assert!(ext_spend_sweep_parked(&c, now));
-    }
-
-    #[test]
-    fn test_ext_spend_not_parked_after_cooldown() {
-        let now = chrono::Utc::now();
-        let done =
-            (now - chrono::Duration::minutes(EXT_SPEND_SWEEP_COOLDOWN_MINUTES + 5)).to_rfc3339();
-        let c = ExtSpendCursor {
-            last_output_id: 0,
-            sweep_completed_at: Some(done),
-        };
-        assert!(!ext_spend_sweep_parked(&c, now));
-    }
-
-    #[test]
-    fn test_ext_spend_never_parked_mid_sweep() {
-        // A fresh completion timestamp must NOT park a cursor that is mid-sweep.
-        let now = chrono::Utc::now();
-        let c = ExtSpendCursor {
-            last_output_id: 99,
-            sweep_completed_at: Some(now.to_rfc3339()),
-        };
-        assert!(!ext_spend_sweep_parked(&c, now));
-    }
-
-    #[test]
-    fn test_ext_spend_not_parked_first_run() {
-        // No cursor row yet → default → sweep immediately.
-        assert!(!ext_spend_sweep_parked(
-            &ExtSpendCursor::default(),
-            chrono::Utc::now()
-        ));
-    }
-
-    #[test]
-    fn test_ext_spend_candidate_row_from_d1_json() {
-        // D1 delivers numbers as floats.
-        let val = serde_json::json!({"output_id": 12.0, "txid": "ab", "vout": 3.0});
-        let row: ExtSpendCandidateRow = serde_json::from_value(val).unwrap();
-        assert_eq!(row.output_id.map(|v| v as i64), Some(12));
-        assert_eq!(row.txid.as_deref(), Some("ab"));
-        assert_eq!(row.vout.map(|v| v as u32), Some(3));
-    }
-
-    // =========================================================================
-    // Task 10 (G5) — SQL invariants (the strings the runtime actually executes)
-    // =========================================================================
-
-    #[test]
-    fn test_ext_spend_candidate_sql_predicates() {
-        let sql = EXT_SPEND_CANDIDATES_SQL;
-        assert!(sql.contains("o.spendable = 1"));
-        assert!(sql.contains("o.spent_by IS NULL"));
-        assert!(sql.contains("o.txid IS NOT NULL"));
-        assert!(sql.contains("t.status IN ('unproven', 'completed')"));
-        assert!(sql.contains("o.output_id > ?"));
-        assert!(sql.contains("ORDER BY o.output_id ASC"));
-        assert!(sql.contains("LIMIT ?"));
-        // Reservations are an orthogonal layer (G1/G4) — the scan must not
-        // filter on them, and must not read them at all.
-        assert!(!sql.contains("reserved_until"));
-    }
-
-    #[test]
-    fn test_ext_spend_mark_sql_guard() {
-        let sql = EXT_SPEND_MARK_SQL;
-        assert!(sql.contains("spendable = 0"));
-        assert!(sql.contains("spent_by = NULL"));
-        // Write-time guard: never clobber a row a live createAction locked.
-        assert!(sql.contains("WHERE output_id = ? AND spendable = 1 AND spent_by IS NULL"));
-        // G4/G1 invariants: mark-spent must not touch reservations or baskets.
-        assert!(!sql.contains("reserved_until"));
-        assert!(!sql.contains("basket_id"));
-    }
-
-    #[test]
-    fn test_ext_spend_cursor_sql_event_scoped() {
-        assert!(EXT_SPEND_CURSOR_READ_SQL.contains("event = 'external_spend_cursor'"));
-        assert!(EXT_SPEND_CURSOR_UPDATE_SQL.contains("event = 'external_spend_cursor'"));
-        assert!(EXT_SPEND_CURSOR_INSERT_SQL.contains("'external_spend_cursor'"));
-        // Never mix with the reorg tracker's rows.
-        assert!(!EXT_SPEND_CURSOR_READ_SQL.contains("chain_height"));
-    }
-
-    // =========================================================================
-    // Task 10 (G5) — real-SQLite harness: the ACTUAL migrations + the ACTUAL
+    // Real-SQLite harness: the ACTUAL migrations + the ACTUAL
     // SQL consts against an in-memory DB (D1 is SQLite; semantics match).
     // =========================================================================
 
-    /// Build an in-memory DB with the real migrations applied and a fixture
-    /// matrix of outputs covering every candidate predicate.
-    ///
-    /// Fixture map (output_id → why it is / isn't a candidate):
-    ///   1  parent 'completed', spendable=1, free        → CANDIDATE
-    ///   2  parent 'unproven',  spendable=1, free,
-    ///      reserved_until in the future                 → CANDIDATE (reservations orthogonal)
-    ///   3  parent 'unsigned'                            → no (not chain-real yet)
-    ///   4  parent 'completed', spendable=0              → no (already relinquished/marked)
-    ///   5  parent 'completed', spent_by = 1             → no (tx-locked by live createAction)
-    ///   6  parent 'completed', txid NULL                → no (not addressable)
-    ///   7  parent 'failed'                              → no
-    ///   8  parent 'nosend'                              → no (check_no_sends owns that path)
-    ///   9  parent 'completed', spendable=1, free        → CANDIDATE (paging fodder)
-    fn g5_test_db() -> rusqlite::Connection {
+    /// An in-memory DB with the real migrations applied, and one user's
+    /// transactions and outputs in each state.
+    fn monitor_test_db() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
             .unwrap();
@@ -6306,198 +5682,9 @@ mod tests {
         conn
     }
 
-    /// Run the real candidate query against the harness DB.
-    fn g5_candidates(conn: &rusqlite::Connection, cursor: i64, limit: i64) -> Vec<i64> {
-        let mut stmt = conn.prepare(EXT_SPEND_CANDIDATES_SQL).unwrap();
-        stmt.query_map(rusqlite::params![cursor, limit], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .collect::<std::result::Result<Vec<i64>, _>>()
-            .unwrap()
-    }
-
-    #[test]
-    fn test_g5_sqlite_candidate_selection() {
-        let conn = g5_test_db();
-        // Full sweep from cursor 0: exactly the free, chain-real outputs —
-        // including the reserved one (reservations are orthogonal), excluding
-        // relinquished / tx-locked / txid-less / unsigned / failed / nosend.
-        assert_eq!(
-            g5_candidates(&conn, 0, EXT_SPEND_BATCH as i64),
-            vec![1, 2, 9]
-        );
-    }
-
-    #[test]
-    fn test_g5_sqlite_candidate_paging() {
-        let conn = g5_test_db();
-        // LIMIT pages, output_id cursor resumes exactly after the last row.
-        assert_eq!(g5_candidates(&conn, 0, 2), vec![1, 2]);
-        assert_eq!(g5_candidates(&conn, 2, 2), vec![9]);
-        // Past the end: empty page (sweep complete → cursor parks at 0).
-        assert_eq!(g5_candidates(&conn, 9, 2), Vec::<i64>::new());
-    }
-
-    #[test]
-    fn test_g5_sqlite_mark_spent_happy_path() {
-        let conn = g5_test_db();
-        let changes = conn
-            .execute(
-                EXT_SPEND_MARK_SQL,
-                rusqlite::params!["2026-07-05T00:00:00Z", 1i64],
-            )
-            .unwrap();
-        assert_eq!(changes, 1);
-
-        let (spendable, spent_by, basket_id): (i64, Option<i64>, Option<i64>) = conn
-            .query_row(
-                "SELECT spendable, spent_by, basket_id FROM outputs WHERE output_id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(spendable, 0);
-        assert_eq!(spent_by, None); // terminal external state — no local tx owns it
-        assert_eq!(basket_id, Some(10)); // basket untouched (relinquish is the client's call)
-
-        // The marked row disappears from the next candidate page.
-        assert_eq!(g5_candidates(&conn, 0, 20), vec![2, 9]);
-    }
-
-    #[test]
-    fn test_g5_sqlite_mark_spent_idempotent() {
-        let conn = g5_test_db();
-        assert_eq!(
-            conn.execute(EXT_SPEND_MARK_SQL, rusqlite::params!["t0", 1i64])
-                .unwrap(),
-            1
-        );
-        // Second application: guard sees spendable=0 → no-op, `changes` stays
-        // an accurate found-counter.
-        assert_eq!(
-            conn.execute(EXT_SPEND_MARK_SQL, rusqlite::params!["t1", 1i64])
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn test_g5_sqlite_mark_spent_never_clobbers_tx_lock() {
-        let conn = g5_test_db();
-        // Simulate the race: after the candidate SELECT returned output 2, a
-        // live createAction locks it (spendable=0, spent_by set).
-        conn.execute(
-            "UPDATE outputs SET spendable = 0, spent_by = 1 WHERE output_id = 2",
-            [],
-        )
-        .unwrap();
-        // The write-time guard must refuse.
-        assert_eq!(
-            conn.execute(EXT_SPEND_MARK_SQL, rusqlite::params!["t0", 2i64])
-                .unwrap(),
-            0
-        );
-        let spent_by: Option<i64> = conn
-            .query_row(
-                "SELECT spent_by FROM outputs WHERE output_id = 2",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(spent_by, Some(1)); // the action's lock survives untouched
-    }
-
-    #[test]
-    fn test_g5_sqlite_mark_spent_preserves_reservation() {
-        let conn = g5_test_db();
-        let before: Option<String> = conn
-            .query_row(
-                "SELECT reserved_until FROM outputs WHERE output_id = 2",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(before.is_some()); // fixture: live reservation
-
-        assert_eq!(
-            conn.execute(EXT_SPEND_MARK_SQL, rusqlite::params!["t0", 2i64])
-                .unwrap(),
-            1
-        );
-        let after: Option<String> = conn
-            .query_row(
-                "SELECT reserved_until FROM outputs WHERE output_id = 2",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        // G4: expiry/unreserve are the ONLY reservation release paths — the
-        // spent-scan marks the row but leaves the reservation bytes alone.
-        assert_eq!(after, before);
-    }
-
-    #[test]
-    fn test_g5_sqlite_cursor_upsert_single_row() {
-        let conn = g5_test_db();
-        let c1 = ext_spend_cursor_json(&ExtSpendCursor {
-            last_output_id: 2,
-            sweep_completed_at: None,
-        });
-
-        // First persist: UPDATE misses (no row yet) → INSERT.
-        assert_eq!(
-            conn.execute(EXT_SPEND_CURSOR_UPDATE_SQL, rusqlite::params![c1])
-                .unwrap(),
-            0
-        );
-        conn.execute(EXT_SPEND_CURSOR_INSERT_SQL, rusqlite::params![c1])
-            .unwrap();
-
-        // Second persist: UPDATE hits in place — still exactly one row.
-        let c2 = ext_spend_cursor_json(&ExtSpendCursor {
-            last_output_id: 0,
-            sweep_completed_at: Some("2026-07-05T00:00:00+00:00".to_string()),
-        });
-        assert_eq!(
-            conn.execute(EXT_SPEND_CURSOR_UPDATE_SQL, rusqlite::params![c2])
-                .unwrap(),
-            1
-        );
-        let (count, details): (i64, String) = conn
-            .query_row(
-                "SELECT COUNT(*), MAX(details) FROM monitor_events WHERE event = 'external_spend_cursor'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-        let parsed = parse_ext_spend_cursor(&details);
-        assert_eq!(parsed.last_output_id, 0);
-        assert!(parsed.sweep_completed_at.is_some());
-
-        // And the read query round-trips the latest row.
-        let read: String = conn
-            .query_row(EXT_SPEND_CURSOR_READ_SQL, [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(parse_ext_spend_cursor(&read), parsed);
-    }
-
-    #[test]
-    fn test_g5_sqlite_cursor_does_not_collide_with_chain_height() {
-        let conn = g5_test_db();
-        // A chain_height row (task 9's tracker) must be invisible to the scan cursor.
-        conn.execute(
-            "INSERT INTO monitor_events (event, details) VALUES ('chain_height', '{\"height\": 900000}')",
-            [],
-        )
-        .unwrap();
-        let row: std::result::Result<String, _> =
-            conn.query_row(EXT_SPEND_CURSOR_READ_SQL, [], |r| r.get(0));
-        assert!(row.is_err()); // no cursor row → scan starts a fresh sweep
-    }
-
     #[test]
     fn test_proof_hold_sqlite_one_row_names_txid_and_reason() {
-        let conn = g5_test_db();
+        let conn = monitor_test_db();
         let txid = "ab".repeat(32);
         let details =
             proof_hold_details("store_proof", &txid, 900_001, "ChainTracks API error 503");

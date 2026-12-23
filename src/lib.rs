@@ -743,7 +743,7 @@ pub async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) 
     let result = monitor::run_monitor(&db, &blobs, &provider, &provider, &headers).await;
 
     console_log!(
-        "Monitor: {} sent, {} send errors, {} proofs found, {} checked, {} abandoned failed, {} status synced, {} beef compacted, {} unfail recovered, {} purged, {} nosend found, reorg={} depth={} reverified={}, ext_spends {}/{} scanned/found, deep_sweep {}/{}/{} checked/mismatched/repaired, {} errors",
+        "Monitor: {} sent, {} send errors, {} proofs found, {} checked, {} abandoned failed, {} status synced, {} beef compacted, {} unfail recovered, {} purged, {} nosend found, reorg={} depth={} reverified={}, deep_sweep {}/{}/{} checked/mismatched/repaired, {} errors",
         result.sent,
         result.send_errors,
         result.proofs_found,
@@ -757,8 +757,6 @@ pub async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) 
         result.reorg_detected,
         result.reorg_depth,
         result.proofs_reverified,
-        result.ext_spends_scanned,
-        result.ext_spends_found,
         result.deep_sweep_checked,
         result.deep_sweep_mismatched,
         result.deep_sweep_repaired,

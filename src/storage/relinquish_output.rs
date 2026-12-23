@@ -12,14 +12,8 @@
 //! relinquishes precisely BECAUSE the output has left the wallet, so
 //! spendable=0 is the correct terminal state for all of them.
 //!
-//! G5 monitor spent-scan — IMPLEMENTED (2026-07-05): `monitor.rs` task 10,
-//! `scan_external_spends`. Relinquish stays the client-driven fast path; the
-//! monitor cron is the service-side safety net for clients that skip it. It
-//! pages candidates (`spendable = 1`, unlocked, chain-real parent) against
-//! WoC's outpoint-spent endpoint (`GET /tx/{txid}/{vout}/spent` — the Bitails
-//! equivalent guessed below turned out not to exist; probed 500 on
-//! 2026-07-05) and sets `spendable = 0` under a spent_by-guard. SEEN = final
-//! (owner rule): a mempool-only spending tx counts, no waiting for mining.
+//! The monitor asks no explorer whether a coin was spent elsewhere: a wallet
+//! that knows its coin has left it says so here.
 
 use crate::d1::Query;
 use crate::error::{Error, Result};

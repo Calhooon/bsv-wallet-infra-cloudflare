@@ -281,14 +281,13 @@ impl ProofService for MultiProvider {
         self.woc.get_status_for_txids(txids).await
     }
 
-    /// Delegate outpoint spent-status to WoC (G5 external-spend scan).
+    /// Delegate outpoint spent-status to WoC (the monitor's escalation and recovery).
     ///
     /// WoC is the only provider in this codebase with a working outpoint-spent
     /// index (`GET /tx/{txid}/{vout}/spent`). ARC has no outpoint query API,
     /// and Bitails' guessed equivalents all returned HTTP 500 when probed on
     /// 2026-07-05 — so no fallback chain here: a WoC failure surfaces as an
-    /// error and the monitor's error budget bails the run (transient outages
-    /// must not burn the cron or mis-mark outputs).
+    /// error, which neither caller reads as spent or unspent.
     async fn get_spent_status(
         &self,
         txid: &str,
