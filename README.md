@@ -137,6 +137,27 @@ or, for an answer not read past the bound,
 The BRC-31 handshake is answered by the middleware; an authenticated request to any other path is a 404. The
 cron trigger in [wrangler.toml](wrangler.toml) (`*/5 * * * *`) runs the monitor.
 
+## What a refusal of a payment means
+
+`internalizeAction` refuses a payment, inline or at rest, with `-32602` and a
+`data.code`. **Only a credit ends a payment's record**: until the payment is
+credited, the caller keeps it.
+
+| `data.code` | Stored when it is answered | What the caller does |
+|---|---|---|
+| `ERR_SPEND_REFUSED` | nothing | The transaction was judged under the network's relay rules, which refuse it as presented: ask for a new payment, and keep the refused one's record. |
+| `ERR_NOT_FINAL` | nothing | Present the same payment again, never a new one. |
+| `ERR_IMMATURE_COINBASE` | nothing | Present the same payment again, never a new one. |
+| `ERR_NOT_JUDGED` | nothing | Present the same payment again, never a new one; `data.cause` says why it was not judged. |
+| `ERR_TX_REFUSED` | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
+| none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
+
+The message of a typed refusal is part of the wire: it changes only with the
+test's table ([tests/refusal_messages.rs](tests/refusal_messages.rs)) and a
+changelog line. The middle column is held by
+[tests/worker_coin_era.mjs](tests/worker_coin_era.mjs) (section 14) and
+[tests/worker_answers.mjs](tests/worker_answers.mjs) (`v1`).
+
 ## Bindings and settings
 
 [wrangler.toml](wrangler.toml) binds D1 `DB`, R2 `BLOBS` and `BEEF_AT_REST`,

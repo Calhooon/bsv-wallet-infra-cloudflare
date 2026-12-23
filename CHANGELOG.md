@@ -12,26 +12,58 @@ are named by their program and their date, and the manifest then read 0.1.0.
   else in the lock moves but two packages it no longer needs. Both payment
   doors and `processAction` name bsv-rs's own finding that the eras an
   unproven coin's height can lie in read it differently: `ERR_NOT_JUDGED`,
-  `cause: "coinEraUnsettled"`, the word a caller already reads. An input
-  whose coin's height can lie in two eras is charged to the work budget the
-  sum of its runs in both.
+  `cause: "coinEraUnsettled"`, the word a caller already reads.
+- **An input whose coin's height can lie in two eras is charged to the work
+  budget the sum of its runs in both**: one whose two runs together pass
+  2^31 units is answered `ERR_NOT_JUDGED`, `cause: "workBudget"`, at both
+  payment doors.
+- **The message of a typed refusal is part of the wire**: it changes only
+  with the table of `tests/refusal_messages.rs` and a line here. The message
+  of `ERR_NOT_JUDGED`, `cause: "coinEraUnsettled"`, is this server's own
+  sentence, as in 0.8.4, and says what the caller does: present the
+  creator's proof, or the payment again once the creator is mined.
+- **`ERR_TX_REFUSED` has one message**, whatever `data.refusal` says: the
+  network's nodes refused the transaction at this time; the payment is on
+  record and may still be credited; present the same payment again, and do
+  not pay a second time. `data` is unchanged. The broadcaster's words stay on
+  the request and are not in the message.
+- **What each refusal of a payment means is stated once**, in the README:
+  whether anything is stored when it is answered, and what the caller does.
+- **The monitor asks no explorer whether a coin was spent elsewhere.** A coin
+  spent outside this server stays offered, also after a spend of it is
+  refused, until its wallet relinquishes it (`relinquishOutput`) or the
+  checked proof of the transaction that spent it is stored here. The pass's
+  record and the answer of `POST /monitor/run` keep `ext_spends_scanned` and
+  `ext_spends_found`, retired, always 0.
+- **The monitor's review fails a transaction, frees its inputs and withdraws
+  its outputs together, and only while its request reads refused** where they
+  are written.
 - **`updateTransactionStatusAfterBroadcast` takes both forms**: `[txid,
   success]` and `[auth, txid, success]`, each with its optional last member
   `{notes: [...]}`, beside the named object. The user is the authenticated
   connection's in every form; the `auth` member is not read.
 - **`findProvenTxReqs` answers each holder of a transaction its own
-  transaction ids in `notify`.**
+  transaction ids in `notify`**, and a `history` without its `refusalHeld`
+  record.
 - **`getBeefForTxid` answers a transaction with no proof only to a user who
   holds it**, `null` to any other; a proven one to every user.
-- **`reviewStatus` answers `{"status_synced": 0}` and writes nothing**; the
-  store's review is the operator's, run by the monitor on its schedule and
-  at `/monitor/run`.
+- **`reviewStatus` answers `{"status_synced": 0}` to every caller and writes
+  nothing**; the store's review is the operator's, run by the monitor on its
+  schedule and at `/monitor/run`.
 - **`processAction` judges a spend at one height with the payment doors**:
   above the tip and above every proof the stored input BEEF carries, whether
   or not an entry names it.
 
 ### Tests
 
+- `tests/refusal_messages.rs`: the message of every typed refusal of a
+  payment, word for word, in one table.
+- `tests/worker_coin_era.mjs`, section 14: each refusal given before anything
+  is stored, at both doors, every row of every table as it was;
+  `tests/worker_answers.mjs`, `v1`: the rows `ERR_TX_REFUSED` leaves.
+- `tests/worker_reorg_gate.mjs`: a monitor pass asks the explorer's
+  spent-status route nothing. `tests/worker_answers.mjs`, `r10`: the review's
+  three writes over a request that moves.
 - `src/dispatch.rs`, `tests/worker_tracker_rule.mjs`,
   `tests/worker_reference_client.mjs`: each form of
   `updateTransactionStatusAfterBroadcast`, its rows the connection's user's
@@ -48,7 +80,7 @@ are named by their program and their date, and the manifest then read 0.1.0.
   payment door takes it, and nothing is written; an own action is ended only
   where a reading refuses it, so one over such a parent is sent.
 
-## 0.8.4, unreleased: every payment door judges a payment under the node's word at the mining tip
+## 0.8.4, 2026-12-17: every payment door judges a payment under the node's word at the mining tip
 
 ### Changed
 
