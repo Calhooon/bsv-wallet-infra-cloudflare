@@ -466,15 +466,10 @@ impl NotJudged {
             }
             NotJudgedCause::WorkBudgetExceeded { .. }
             | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => WORK_BUDGET,
-            // bsv-rs 0.9.15 judges an unproven coin under every era its
-            // height can lie in and gives `CoinEraUnsettled` where they
-            // disagree: the same finding as this server's own
-            // (`crate::coin_era`), so the same word. 0.9.10, which the lock
-            // names, has no such arm, so it is read by the arm's name in its
-            // derived `Debug`; name the arm once the requirement is 0.9.15.
-            other if format!("{other:?}").starts_with("CoinEraUnsettled ") => {
-                crate::coin_era::COIN_ERA_UNSETTLED
-            }
+            // The library's finding that the eras an unproven coin's height
+            // can lie in read it differently: the same finding as this
+            // server's own (`crate::coin_era`), so the same word.
+            NotJudgedCause::CoinEraUnsettled { .. } => crate::coin_era::COIN_ERA_UNSETTLED,
             _ => OTHER,
         };
         Self {

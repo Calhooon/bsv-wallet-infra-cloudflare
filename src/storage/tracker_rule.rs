@@ -145,12 +145,12 @@ pub enum SendJudgment {
 /// transaction and its ancestors (an AtomicBEEF, the form a payment door
 /// reads), judged by the payment doors' own judgment
 /// ([`crate::beef_at_rest::read_at_rest`]) under the node's word at the tip
-/// of `word`, never below the highest height the bundle proves, as the
-/// doors take theirs. Each coin's era is settled as at the doors: a coin the
-/// bundle proves at the height of its proof, one it does not under every era
-/// its creator's interval of heights touches. The bundle's proofs are the
-/// signer's own, each root taken as carried. The answers map by the
-/// signer's rule ([`SendJudgment`]): a spend every reading refuses, not
+/// of `word`, never below the highest height the bundle proves, whether or
+/// not an entry names that proof, as the doors take theirs. Each coin's era
+/// is settled as at the doors: a coin the bundle proves at the height of its
+/// proof, one it does not under every era its creator's interval of heights
+/// touches. The bundle's proofs are the signer's own, each root taken as
+/// carried. The answers map by the signer's rule ([`SendJudgment`]): a spend every reading refuses, not
 /// final, or spending a coinbase not matured is refused before anything is
 /// written; a spend whose readings differ, or that reaches before Genesis,
 /// or that the judgment does not judge for any other cause, is sent with no
@@ -162,10 +162,13 @@ pub async fn judgment_before_send(
     word: &NodeWord,
 ) -> Option<SendJudgment> {
     use crate::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
-    let bytes = bsv_sdk::transaction::Beef::from_binary(input_beef)
+    let (bytes, highest) = bsv_sdk::transaction::Beef::from_binary(input_beef)
         .and_then(|mut beef| {
+            // Every proof the bundle carries, read before the cut, which
+            // keeps only those an entry it keeps names.
+            let highest = beef.bumps().iter().map(|b| b.block_height).max();
             let txid = beef.merge_raw_tx(raw_tx.to_vec(), None)?.txid();
-            beef.to_binary_atomic(txid)
+            Ok((beef.to_binary_atomic(txid)?, highest))
         })
         .ok()?;
     let mut source = SliceSource(&bytes);
@@ -174,7 +177,7 @@ pub async fn judgment_before_send(
         Some(&OwnProofs),
         bytes.len() as u64,
         Roots::Checked,
-        TipFrom::Held(word.tip()),
+        TipFrom::Held(crate::node_word::no_older_than(word.tip(), highest)),
     )
     .await;
     Some(match judged {

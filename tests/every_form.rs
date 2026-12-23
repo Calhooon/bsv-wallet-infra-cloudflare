@@ -21,14 +21,18 @@
 //!   library refuses as a form is refused so at both doors; a transaction's
 //!   other readings run at most once; nothing is taken that the usual form
 //!   does not take; both doors agree; no answer is the walk's own
-//!   `other`. `EVERY_FORM_COUNT` sets how many forms are drawn (20,000 by
+//!   `other`; the signer, over the form as its stored input BEEF, answers
+//!   as a payment door does on that bundle cut to the subject's ancestry at
+//!   a tip never below any proof the bundle carries. The tip is drawn on
+//!   both sides of each activation, and below the newest proof carried by
+//!   one block and by two. `EVERY_FORM_COUNT` sets how many forms are drawn (20,000 by
 //!   default), `EVERY_FORM_SEED` the seed.
 //! - `the_spend_height_is_one_value_for_a_payment`: proofs on both sides of
 //!   Chronicle in each order, with no tip and a tip below them: one answer;
 //! - `two_spenders_of_one_coin`: the library's answer, at both doors in
 //!   each order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bsv_sdk::transaction::beef_stream::{ChainTip, Verdict};
 use bsv_sdk::transaction::{ChainTracker, ChainTrackerError};
@@ -39,6 +43,7 @@ use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::{NodeWord, SCRIPT_WORK_FIGURE};
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
+use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
 
 #[path = "support/beef_shapes.rs"]
 mod beef_shapes;
@@ -61,6 +66,9 @@ const NO_ERA: &[u8] = &[0x00];
 const OLDER_ONLY: &[u8] = &[0x00, 0x63, 0x65, 0x68, 0x51];
 /// `OP_2 OP_2MUL OP_4 OP_EQUAL`: passes for a coin after Chronicle only.
 const NEWER_ONLY: &[u8] = &[0x52, 0x8d, 0x54, 0x87];
+/// `OP_NOP1 OP_1`: an upgradable NOP, which the standard word refuses or
+/// takes by the spend's era and the spending transaction's version.
+const UPGRADABLE_NOP: &[u8] = &[0xb0, 0x51];
 /// `OP_1 OP_NOP OP_NOP OP_NOP`: passes in every era, four bytes.
 const ANY_ERA_4: &[u8] = &[0x51, 0x61, 0x61, 0x61];
 /// `OP_0 OP_NOP OP_NOP OP_NOP`: fails in every era, four bytes.
@@ -140,13 +148,13 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-fn tip_at(tip: u32) -> Option<ChainTip> {
-    Some(ChainTip::new(tip, MTP))
+fn tip_at(tip: impl Into<Option<u32>>) -> Option<ChainTip> {
+    tip.into().map(|h| ChainTip::new(h, MTP))
 }
 
 /// The inline door, how many transactions' other readings it ran, and
 /// their work.
-fn inline(bytes: &[u8], tip: u32) -> (A, u64, ReadingsSpent) {
+fn inline(bytes: &[u8], tip: impl Into<Option<u32>>) -> (A, u64, ReadingsSpent) {
     let before = other_readings_run();
     take_readings_spent();
     let a = match block_on(inline_script_check(
@@ -163,7 +171,7 @@ fn inline(bytes: &[u8], tip: u32) -> (A, u64, ReadingsSpent) {
 }
 
 /// The at-rest door, its source read `size` bytes at a time.
-fn at_rest(bytes: &[u8], tip: u32, size: usize) -> (A, u64, ReadingsSpent) {
+fn at_rest(bytes: &[u8], tip: impl Into<Option<u32>>, size: usize) -> (A, u64, ReadingsSpent) {
     let before = other_readings_run();
     take_readings_spent();
     let a = match block_on(read_at_rest(
@@ -197,7 +205,8 @@ impl ChainTracker for Tracker {
 }
 
 /// The library's own verifier on the bytes, alone (no walk): its verdict.
-fn library_verdict(bytes: &[u8], tip: u32) -> Verdict {
+fn library_verdict(bytes: &[u8], tip: impl Into<Option<u32>>) -> Verdict {
+    let tip = tip.into();
     block_on(NodeWord::at(tip_at(tip)).verifier().run(
         &mut Chunked {
             inner: bytes,
@@ -227,6 +236,8 @@ fn library_refuses_form(verdict: &Verdict) -> Option<String> {
 /// the payment carries that proof.
 #[derive(Clone, Debug)]
 struct T {
+    /// The transaction's version: 1, or 2 (Chronicle's rules differ).
+    version: u32,
     spends: Vec<(usize, u32)>,
     locks: Vec<Vec<u8>>,
     mined: Option<u32>,
@@ -268,12 +279,22 @@ struct Written {
     txids: Vec<String>,
     /// The place among the BUMPs of each transaction's carried proof.
     bump_of: Vec<Option<u64>>,
+    /// The greatest height of the proofs carried, named by an entry or not.
+    highest: Option<u32>,
 }
 
-/// Version 1, every sequence final, lock time 0; the first output `SATS`,
-/// any other none.
-fn raw_tx(inputs: &[([u8; 32], u32)], locks: &[Vec<u8>]) -> Vec<u8> {
-    let mut o = 1u32.to_le_bytes().to_vec();
+impl Written {
+    /// `tip`, never below a proof the payment carries: the tip the spend's
+    /// height is read from.
+    fn lifted(&self, tip: Option<u32>) -> Option<u32> {
+        tip.map(|t| t.max(self.highest.unwrap_or(0)))
+    }
+}
+
+/// Every sequence final, lock time 0; the first output `SATS`, any other
+/// none.
+fn raw_tx(version: u32, inputs: &[([u8; 32], u32)], locks: &[Vec<u8>]) -> Vec<u8> {
+    let mut o = version.to_le_bytes().to_vec();
     varint(inputs.len() as u64, &mut o);
     for (txid, vout) in inputs {
         o.extend_from_slice(txid);
@@ -308,7 +329,7 @@ fn raws(set: &[T], salt: u32) -> Vec<Vec<u8>> {
             }
             inputs
         };
-        let raw = raw_tx(&inputs, &t.locks);
+        let raw = raw_tx(t.version, &inputs, &t.locks);
         ids.push(id(&raw));
         raws.push(raw);
     }
@@ -322,7 +343,10 @@ fn display(txid: &[u8; 32]) -> String {
 }
 
 impl Form<'_> {
-    fn write(&self) -> Written {
+    /// The raw transactions, the BUMPs carried, the place of each
+    /// transaction's among them, and each copy as an entry.
+    #[allow(clippy::type_complexity)]
+    fn parts(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Option<u64>>, Vec<Entry>) {
         let raws = raws(self.set, self.salt);
         let mut bumps = Vec::new();
         let mut bump_of_tx = Vec::new();
@@ -345,12 +369,38 @@ impl Form<'_> {
                 _ => Entry::Raw(raws[*k].clone()),
             })
             .collect();
+        (raws, bumps, bump_of_tx, entries)
+    }
+
+    fn write(&self) -> Written {
+        let (raws, bumps, bump_of_tx, entries) = self.parts();
         let subject = id(raws.last().unwrap());
         Written {
             bytes: atomic(subject, &beef(self.version, &bumps, &entries)),
             txids: raws.iter().map(|r| display(&id(r))).collect(),
             bump_of: bump_of_tx,
+            highest: self
+                .set
+                .iter()
+                .filter(|t| t.carried)
+                .filter_map(|t| t.mined)
+                .max(),
         }
+    }
+
+    /// The form as a signer's stored input BEEF, every copy but the subject's
+    /// and every proof carried, and the signed subject beside it.
+    fn stored(&self) -> (Vec<u8>, Vec<u8>) {
+        let (raws, bumps, _, entries) = self.parts();
+        let last = self.set.len() - 1;
+        let kept: Vec<Entry> = self
+            .copies
+            .iter()
+            .zip(entries)
+            .filter(|((k, _), _)| *k != last)
+            .map(|(_, entry)| entry)
+            .collect();
+        (beef(self.version, &bumps, &kept), raws[last].clone())
     }
 
     /// What the library's verifier takes this form to be, written plainly:
@@ -474,9 +524,112 @@ struct Judged {
     form: (A, A),
     usual: Option<(A, A)>,
     wrong: Vec<String>,
+    /// The library's verifier alone, at the tip the spend's height is read
+    /// from, and at the tip as given.
+    verdict: Verdict,
+    verdict_as_given: Verdict,
+    signer: &'static str,
 }
 
-fn judge(form: &Form, tip: u32, size: usize) -> Judged {
+/// The signer's judgment of a transaction it is about to send, over its
+/// stored input BEEF.
+fn signer(stored: &[u8], subject: &[u8], tip: Option<u32>) -> Option<SendJudgment> {
+    block_on(judgment_before_send(
+        stored,
+        subject,
+        &NodeWord::at(tip_at(tip)),
+    ))
+}
+
+/// The signer's answer in a word.
+fn signer_kind(j: &Option<SendJudgment>) -> &'static str {
+    match j {
+        Some(SendJudgment::Taken) => "taken",
+        Some(SendJudgment::Refused(_)) => "refused",
+        Some(SendJudgment::NotJudged(_)) => "not judged",
+        None => "no BEEF",
+    }
+}
+
+/// The signer under the property: its answer on the form as its stored input
+/// BEEF is a payment door's on that bundle cut to the subject and its
+/// ancestors, at a tip never below any proof the bundle carries, kept by the
+/// cut or not; it takes only what the library's verifier alone takes there;
+/// and it refuses nothing both payment doors take, but where the entry the
+/// cut keeps of a proven transaction does not name its proof: that
+/// transaction's own spends are judged, and the answer is "refused, a proof
+/// not named".
+fn judge_signer(
+    form: &Form,
+    tip: Option<u32>,
+    lifted: Option<u32>,
+    doors: (&A, &A),
+    wrong: &mut Vec<String>,
+) -> &'static str {
+    let (stored, subject) = form.stored();
+    let judged = signer(&stored, &subject, tip);
+    let cut = bsv_sdk::transaction::Beef::from_binary(&stored).and_then(|mut b| {
+        let txid = b.merge_raw_tx(subject.clone(), None)?.txid();
+        b.to_binary_atomic(txid)
+    });
+    let door = cut.as_ref().ok().map(|c| at_rest(c, lifted, 1 << 16).0);
+    let same = match (&judged, &door) {
+        (None, None) | (Some(SendJudgment::Taken), Some(A::Taken)) => true,
+        (Some(SendJudgment::Refused(e)), Some(a)) => A::of(e) == *a,
+        (Some(SendJudgment::NotJudged(_)), Some(A::Form(_))) => true,
+        (Some(SendJudgment::NotJudged(_)), Some(A::Typed { code, .. })) => code == "ERR_NOT_JUDGED",
+        _ => false,
+    };
+    if !same {
+        wrong.push(format!("the signer {judged:?}; a door on its cut {door:?}"));
+    }
+    if let (Some(SendJudgment::Taken), Ok(cut)) = (&judged, &cut) {
+        let alone = library_verdict(cut, lifted);
+        if !matches!(alone, Verdict::Valid { .. }) {
+            wrong.push(format!("the signer takes; the library alone: {alone:?}"));
+        }
+    }
+    if matches!(judged, Some(SendJudgment::Refused(_))) && doors == (&A::Taken, &A::Taken) {
+        let cut = bsv_sdk::transaction::Beef::from_binary(&cut.expect("judged")).unwrap();
+        let raws = raws(form.set, form.salt);
+        let not_named = form.set.iter().zip(&raws).any(|(t, raw)| {
+            t.carried
+                && t.mined.is_some()
+                && cut
+                    .find_txid(
+                        bsv_sdk::transaction::Transaction::from_binary(raw)
+                            .unwrap()
+                            .txid(),
+                    )
+                    .is_some_and(|e| !e.is_txid_only() && !e.proof_vouches())
+        });
+        if not_named {
+            return "refused, a proof not named";
+        }
+        wrong.push(format!("the doors take; the signer {judged:?}"));
+    }
+    signer_kind(&judged)
+}
+
+/// A verdict in a word or two.
+fn verdict_kind(v: &Verdict) -> String {
+    match v {
+        Verdict::Valid { .. } => "valid".into(),
+        Verdict::Invalid { kind, .. } => format!("invalid {kind:?}"),
+        Verdict::SpendRefused { why, .. } => {
+            let w = format!("{why:?}");
+            format!(
+                "spend refused {}",
+                w.split([' ', '(', '{']).next().unwrap_or("")
+            )
+        }
+        Verdict::NotJudged { .. } => "not judged".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
+    let tip = tip.into();
     let w = form.write();
     let (fi, ri, si) = inline(&w.bytes, tip);
     let (fa, ra, sa) = at_rest(&w.bytes, tip, size);
@@ -493,8 +646,9 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
         }
     }
     // (vii) A door takes only what the library's verifier, alone on the
-    // bytes, takes.
-    let verdict = library_verdict(&w.bytes, tip);
+    // bytes, takes: its tip never below a proof the payment carries.
+    let verdict = library_verdict(&w.bytes, w.lifted(tip));
+    let verdict_as_given = library_verdict(&w.bytes, tip);
     if (fi == A::Taken || fa == A::Taken) && !matches!(verdict, Verdict::Valid { .. }) {
         wrong.push(format!(
             "inline {}, at rest {}; the library alone: {verdict:?}",
@@ -554,8 +708,10 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
                         version: form.version,
                     }
                     .write();
-                    let (ti, _, _) = inline(&trimmed.bytes, tip);
-                    let (ta, _, _) = at_rest(&trimmed.bytes, tip, size);
+                    // At the whole payment's spend height: a proof taken
+                    // out with what lies above lowers no tip.
+                    let (ti, _, _) = inline(&trimmed.bytes, w.lifted(tip));
+                    let (ta, _, _) = at_rest(&trimmed.bytes, w.lifted(tip), size);
                     if (fi == A::Taken && ti != A::Taken) || (fa == A::Taken && ta != A::Taken) {
                         wrong.push(format!(
                             "taken, and without what lies above its proven transactions: \
@@ -591,10 +747,15 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
             Some((ui, ua))
         }
     };
+    // (ix) The signer, over the form as its stored input BEEF.
+    let signer = judge_signer(form, tip, w.lifted(tip), (&fi, &fa), &mut wrong);
     Judged {
         form: (fi, fa),
         usual,
         wrong,
+        signer,
+        verdict,
+        verdict_as_given,
     }
 }
 
@@ -604,6 +765,7 @@ fn judge(form: &Form, tip: u32, size: usize) -> Judged {
 
 fn t(spends: &[(usize, u32)], locks: &[&[u8]], mined: Option<u32>) -> T {
     T {
+        version: 1,
         spends: spends.to_vec(),
         locks: locks.iter().map(|l| l.to_vec()).collect(),
         mined,
@@ -745,14 +907,44 @@ fn the_named_forms_answer_as_their_usual_form() {
 /// The property's seed, named so a run can be repeated.
 const FORM_SEED: u64 = 0x0084_4C0F_0E5E_ED01;
 
-const HEIGHTS: [u32; 6] = [
+const HEIGHTS: [u32; 9] = [
     600_000,
+    GENESIS - 1,
+    GENESIS,
     GENESIS + 1,
     800_000,
     CHRONICLE - 1,
     CHRONICLE,
+    CHRONICLE + 1,
     955_000,
 ];
+
+/// The tips a form is judged at beside now and those just behind its newest
+/// proof: on both sides of each activation, and none named.
+const TIPS: [Option<u32>; 6] = [
+    None,
+    Some(GENESIS - 2),
+    Some(GENESIS - 1),
+    Some(CHRONICLE - 2),
+    Some(CHRONICLE - 1),
+    Some(CHRONICLE),
+];
+
+/// The tip of a form: now one time in three; one in three, one or two
+/// blocks behind the newest proof the payment carries; else one of
+/// [`TIPS`].
+fn draw_tip(set: &[T], r: &mut Rng) -> Option<u32> {
+    let newest = set
+        .iter()
+        .filter(|t| t.carried)
+        .filter_map(|t| t.mined)
+        .max();
+    match (r.below(6), newest) {
+        (0 | 1, _) => Some(NOW),
+        (2 | 3, Some(h)) => Some(h - 1 - r.below(2) as u32),
+        _ => TIPS[r.below(TIPS.len() as u64) as usize],
+    }
+}
 
 /// A small random set: one to three proven roots at heights on each side
 /// of both activations; one to four transactions over them in chains and
@@ -762,14 +954,26 @@ const HEIGHTS: [u32; 6] = [
 /// Locks: one that passes in every era, one that fails in every era, one
 /// for the older era only, one for the newer only, and one for the newer
 /// only whose other reading is charged in units; a transaction of one
-/// input and one output now and then 64 bytes long.
+/// input and one output now and then 64 bytes long; version 1 or 2.
+/// One set in two is gentle: three locks in four pass in every era and the
+/// rest after Chronicle alone, so the spend's era decides it.
 fn draw_set(r: &mut Rng) -> Vec<T> {
+    let gentle = r.below(2) == 0;
+    let version = |r: &mut Rng| 1 + u32::from(r.below(3) == 0);
     let lock = |r: &mut Rng| -> Vec<u8> {
-        match r.below(12) {
+        if gentle {
+            return if r.below(4) == 0 {
+                NEWER_ONLY.to_vec()
+            } else {
+                ANY_ERA.to_vec()
+            };
+        }
+        match r.below(13) {
             0..=4 => ANY_ERA.to_vec(),
             5 => NO_ERA.to_vec(),
             6 | 7 => OLDER_ONLY.to_vec(),
             8 | 9 => NEWER_ONLY.to_vec(),
+            10 => UPGRADABLE_NOP.to_vec(),
             _ => newer_only_of(1 + r.below(3) as usize),
         }
     };
@@ -792,6 +996,7 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         };
         unspent.extend((0..locks.len() as u32).map(|v| (k, v)));
         set.push(T {
+            version: 1,
             spends: Vec::new(),
             locks,
             mined: Some(height(r)),
@@ -817,6 +1022,7 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         let mined = (r.below(3) == 0).then(|| height(r));
         unspent.extend((0..locks.len() as u32).map(|v| (k, v)));
         set.push(T {
+            version: version(r),
             spends,
             locks,
             mined,
@@ -840,6 +1046,7 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         vec![ANY_ERA.to_vec()]
     };
     set.push(T {
+        version: version(r),
         spends,
         locks,
         mined,
@@ -852,8 +1059,10 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
 /// A form drawn freely: BEEF V2 or, one in four, V1; each transaction
 /// written one to three times, each copy naming its carried proof or not,
 /// now and then naming a BUMP that does not carry it, and in V2 now and
-/// then a carried transaction's txid alone as well; the copies in any
-/// order.
+/// then a transaction's txid alone as well (any transaction, a carried one
+/// more often) or in place of every full copy of it; the copies in any
+/// order, and now and then a carried transaction's txid alone after every
+/// other entry.
 fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
     let version = if r.below(4) == 0 { V1 } else { V2 };
     let n_bumps = set
@@ -868,6 +1077,15 @@ fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
             _ => 3,
         };
         let carried = t.mined.is_some() && t.carried;
+        // Its txid in place of its bytes.
+        let alone = version == V2 && k + 1 < set.len() && {
+            let one_in = if carried { 14 } else { 90 };
+            r.below(one_in) == 0
+        };
+        if alone {
+            copies.push((k, Name::TxidOnly));
+            continue;
+        }
         for _ in 0..n {
             let name = if r.below(60) == 0 {
                 Name::Wrong(r.below(n_bumps + 1))
@@ -878,12 +1096,19 @@ fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
             };
             copies.push((k, name));
         }
-        if version == V2 && carried && r.below(10) == 0 {
+        if version == V2 && r.below(if carried { 6 } else { 90 }) == 0 {
             copies.push((k, Name::TxidOnly));
         }
     }
     for i in (1..copies.len()).rev() {
         copies.swap(i, r.below(i as u64 + 1) as usize);
+    }
+    let proven: Vec<usize> = (0..set.len())
+        .filter(|k| set[*k].mined.is_some() && set[*k].carried)
+        .collect();
+    if version == V2 && !proven.is_empty() && r.below(12) == 0 {
+        let k = proven[r.below(proven.len() as u64) as usize];
+        copies.push((k, Name::TxidOnly));
     }
     // A wrong place that is the carrying BUMP's own is a true claim.
     let written = Form {
@@ -909,11 +1134,74 @@ fn draw_form<'a>(set: &'a [T], r: &mut Rng, salt: u32) -> Form<'a> {
 }
 
 /// Which of the property's dimensions a form draws.
-fn dimensions(set: &[T], form: &Form) -> [(&'static str, bool); 8] {
+fn dimensions(set: &[T], form: &Form, tip: Option<u32>) -> Vec<(&'static str, bool)> {
     let raws = raws(set, form.salt);
     let inner = &set[..set.len() - 1];
     let usual_above = form.usual().without_above_proven().is_some();
-    [
+    let highest = form.write().highest;
+    let behind = |by: u32| matches!((tip, highest), (Some(t), Some(h)) if t + by == h);
+    let below = matches!((tip, highest), (Some(t), Some(h)) if t < h);
+    let across =
+        |at: u32| matches!((tip, highest), (Some(t), Some(h)) if t + 1 < at && h + 1 >= at);
+    let first_name = |k: usize| {
+        form.copies
+            .iter()
+            .find(|(j, n)| *j == k && *n != Name::TxidOnly)
+            .map(|(_, n)| *n)
+    };
+    let late_name =
+        |k: usize| first_name(k) == Some(Name::Unnamed) && form.copies.contains(&(k, Name::Named));
+    let full = |k: usize| first_name(k).is_some();
+    vec![
+        ("tip: none", tip.is_none()),
+        ("tip: below the newest carried proof", below),
+        ("tip: one block below it", behind(1)),
+        ("tip: two blocks below it", behind(2)),
+        ("tip: below it across Genesis", across(GENESIS)),
+        ("tip: below it across Chronicle", across(CHRONICLE)),
+        (
+            "a proof named by a later copy only",
+            (0..set.len()).any(late_name),
+        ),
+        (
+            "the newest proof named by a later copy only, the tip below it",
+            below
+                && (0..set.len())
+                    .any(|k| set[k].carried && set[k].mined == highest && late_name(k)),
+        ),
+        (
+            "the newest proof named by no copy, the tip below it",
+            below
+                && (0..set.len()).any(|k| {
+                    set[k].carried
+                        && set[k].mined == highest
+                        && !form.copies.contains(&(k, Name::Named))
+                }),
+        ),
+        (
+            "a wrong bump index",
+            form.copies.iter().any(|(_, n)| matches!(n, Name::Wrong(_))),
+        ),
+        (
+            "a txid alone, first",
+            form.copies
+                .first()
+                .is_some_and(|(_, n)| *n == Name::TxidOnly),
+        ),
+        (
+            "a txid alone, last",
+            form.copies
+                .last()
+                .is_some_and(|(_, n)| *n == Name::TxidOnly),
+        ),
+        (
+            "a txid alone in place of a parent's bytes",
+            (0..set.len()).any(|k| !full(k)),
+        ),
+        (
+            "a transaction of version 2",
+            set.iter().any(|t| t.version == 2),
+        ),
         ("BEEF V1", form.version == V1),
         (
             "a txid alone",
@@ -973,12 +1261,16 @@ fn every_form_answers_as_its_usual_form() {
     let mut differ: Vec<(usize, String)> = Vec::new();
     let mut tally: HashMap<String, u64> = HashMap::new();
     let mut dims: HashMap<&str, u64> = HashMap::new();
+    let mut library: BTreeMap<String, u64> = BTreeMap::new();
+    let mut strict: BTreeMap<String, u64> = BTreeMap::new();
+    let mut signer: BTreeMap<&str, u64> = BTreeMap::new();
+    let (mut taken_where_refused, mut taken_as_given, mut strict_inline) = ([0u64; 2], 0u64, 0u64);
     for n in 0..count {
         let set = draw_set(&mut r);
         let form = draw_form(&set, &mut r, n as u32);
-        let tip = if r.below(4) == 0 { CHRONICLE - 1 } else { NOW };
+        let tip = draw_tip(&set, &mut r);
         let size = if r.below(4) == 0 { 13 } else { 1 << 16 };
-        for (dim, drawn) in dimensions(&set, &form) {
+        for (dim, drawn) in dimensions(&set, &form, tip) {
             if drawn {
                 *dims.entry(dim).or_default() += 1;
             }
@@ -992,12 +1284,27 @@ fn every_form_answers_as_its_usual_form() {
                 A::Form(_) => "a refusal of the form at the finish".to_string(),
             },
         };
-        *tally.entry(key).or_default() += 1;
+        *tally.entry(key.clone()).or_default() += 1;
+        *library.entry(verdict_kind(&j.verdict)).or_default() += 1;
+        let (taken_inline, taken_at_rest) = (j.form.0 == A::Taken, j.form.1 == A::Taken);
+        let valid = matches!(j.verdict, Verdict::Valid { .. });
+        taken_where_refused[0] += u64::from(taken_inline && !valid);
+        taken_where_refused[1] += u64::from(taken_at_rest && !valid);
+        if (taken_inline || taken_at_rest) && !matches!(j.verdict_as_given, Verdict::Valid { .. }) {
+            taken_as_given += 1;
+        }
+        if valid && !taken_at_rest {
+            *strict.entry(key).or_default() += 1;
+        }
+        if valid && !taken_inline {
+            strict_inline += 1;
+        }
+        *signer.entry(j.signer).or_default() += 1;
         if !j.wrong.is_empty() {
             differ.push((
                 form.copies.len(),
                 format!(
-                    "form {n} (tip {tip}, reads of {size}): set {:?}; copies {:?}: {}",
+                    "form {n} (tip {tip:?}, reads of {size}): set {:?}; copies {:?}: {}",
                     set.iter()
                         .map(|t| (t.spends.clone(), t.mined, t.carried, t.locks.clone()))
                         .collect::<Vec<_>>(),
@@ -1017,6 +1324,17 @@ fn every_form_answers_as_its_usual_form() {
     let mut dims: Vec<_> = dims.into_iter().collect();
     dims.sort();
     println!("forms drawing each dimension: {dims:?}");
+    println!("the library's verifier alone: {library:?}");
+    println!("the signer: {signer:?}");
+    println!(
+        "taken where the verifier alone refuses: inline {}, at rest {} of {count} forms \
+         (with the verifier at the tip as given, below a carried proof: {taken_as_given})",
+        taken_where_refused[0], taken_where_refused[1]
+    );
+    println!(
+        "the strict side (the verifier alone takes, the door does not): at rest {} by cause {strict:?}; inline {strict_inline}",
+        strict.values().sum::<u64>()
+    );
     println!("{} of {count} forms differ", differ.len());
     if let Some((_, smallest)) = differ.first() {
         println!("the smallest: {smallest}");
@@ -1175,23 +1493,11 @@ fn two_spenders_of_one_coin() {
 /// taken: G proven at 700,000; U unproven over it, its two outputs passing
 /// for a coin after Chronicle only; the subject spending both. At both
 /// doors (the at-rest door read in chunks of 64 KiB and of 13 bytes): not
-/// judged (`coinEraUnsettled`) at the subject's input 0, one input's other
-/// reading run (none from bsv-rs 0.9.15, whose verifier stops there itself),
-/// nothing charged past the transaction's total.
+/// judged (`coinEraUnsettled`) at the subject's input 0, where the library's
+/// verifier stops: none of this server's other readings is run or charged.
 #[test]
 fn a_transactions_other_readings_stop_at_its_first_input_not_taken() {
     use Name::{Named as N, Unnamed as U};
-    // This server's own other readings of the subject's input 0: one up to
-    // bsv-rs 0.9.14, whose stream verifier judges the spend's era alone; none
-    // from 0.9.15 (Calhooon/bsv-rs#1793), whose verifier judges every era the
-    // coin's height can lie in and stops at that input with
-    // `CoinEraUnsettled`. The earlier line's figure goes when this
-    // repository's bsv-rs requirement moves to 0.9.15 or later.
-    let readings = if support::library_line::judges_every_era() {
-        0
-    } else {
-        1
-    };
     let lock = newer_only_of(3);
     let set = vec![
         t(&[], &[ANY_ERA], Some(700_000)),
@@ -1227,7 +1533,7 @@ fn a_transactions_other_readings_stop_at_its_first_input_not_taken() {
         if !right {
             wrong.push(format!("{door}: {}", a.short()));
         }
-        if spent.inputs != readings || spent.most_uncharged > readings {
+        if spent != ReadingsSpent::default() {
             wrong.push(format!("{door}: {spent:?}"));
         }
     }
@@ -1303,4 +1609,380 @@ fn a_payment_carrying_an_unproven_transaction_above_a_proven_one_is_not_judged()
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// =============================================================================
+// A proof the payment carries and a later copy names, the tip below it
+// =============================================================================
+
+/// The smallest form of its kind: P proven at Genesis; X proven at Chronicle
+/// over P and written first without naming its proof, then naming it; M over
+/// X; the subject over M. The header source's tip is a block below P.
+const NAMED_BY_A_LATER_COPY: &str = concat!(
+    "010101017e8ab71d72fa1deafdf525db0202917834d727c70b06bc9451d113727d36a9470100",
+    "beef02fefa77090001010002c2eb45ea17aed665b014cb0592d5cf461c82aef98a39f543d645",
+    "8cbb8f336bbcfec8660e000101000259bedc33e690b80e2b8530cb6072562e2041cf04a10fd9",
+    "f28a1aba27b5952ee7050100000001fb39040000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+    "a0a0a0a0a0a0a0a0a00000000000ffffffff0288130000000000000500636568518813000000",
+    "0000000500636568510000000001000100000002c2eb45ea17aed665b014cb0592d5cf461c82",
+    "aef98a39f543d6458cbb8f336bbc0000000000ffffffffc2eb45ea17aed665b014cb0592d5cf",
+    "461c82aef98a39f543d6458cbb8f336bbc0100000000ffffffff01102700000000000004528d",
+    "548700000000000100000002c2eb45ea17aed665b014cb0592d5cf461c82aef98a39f543d645",
+    "8cbb8f336bbc0000000000ffffffffc2eb45ea17aed665b014cb0592d5cf461c82aef98a39f5",
+    "43d6458cbb8f336bbc0100000000ffffffff01102700000000000004528d5487000000000101",
+    "020000000159bedc33e690b80e2b8530cb6072562e2041cf04a10fd9f28a1aba27b5952ee700",
+    "00000000ffffffff03050d000000000000050063656851050d00000000000004528d5487050d",
+    "000000000000015100000000000200000001c0638ef8f3ee0cc90b1fb0034f101beaea30e309",
+    "769ec4461b6c88456b7a98090000000000ffffffff01050d0000000000001976a914adf6b682",
+    "d4883fbbcd3e9c28afe87a048cc03e2688ac0000000000",
+);
+
+/// A header service that confirms `0`'s roots and no other.
+struct TheseRoots(Vec<(u32, String)>);
+
+impl HeaderService for TheseRoots {
+    async fn is_valid_root_for_height(&self, root: &str, height: u32) -> Result<bool, String> {
+        Ok(self
+            .0
+            .iter()
+            .any(|(h, r)| *h == height && r.eq_ignore_ascii_case(root)))
+    }
+}
+
+/// Each door's answer on `bytes` with `headers` confirming the roots.
+fn doors_of<H: HeaderService>(bytes: &[u8], headers: &H, tip: Option<u32>) -> [(String, A); 3] {
+    let at_rest = |size: usize| match block_on(read_at_rest(
+        &mut Chunked { inner: bytes, size },
+        Some(headers),
+        bytes.len() as u64,
+        Roots::Checked,
+        TipFrom::Held(tip_at(tip)),
+    )) {
+        Ok(_) => A::Taken,
+        Err(e) => A::of(&e.into()),
+    };
+    let inline = match block_on(inline_script_check(
+        bytes,
+        "the subject",
+        Some(headers),
+        Roots::Checked,
+        TipFrom::Held(tip_at(tip)),
+    )) {
+        Ok(()) => A::Taken,
+        Err(e) => A::of(&e),
+    };
+    [
+        ("inline".to_string(), inline),
+        ("at rest 64 KiB".to_string(), at_rest(1 << 16)),
+        ("at rest 13 B".to_string(), at_rest(13)),
+    ]
+}
+
+/// The spend's height is above every proof the payment carries, whichever
+/// copy names it: neither door nor the signer takes the form, at any tip.
+#[test]
+fn a_proof_a_later_copy_names_raises_the_spends_height() {
+    let bytes = hex::decode(NAMED_BY_A_LATER_COPY).unwrap();
+    let beef = bsv_sdk::transaction::Beef::from_binary(&bytes).unwrap();
+    let roots: Vec<(u32, String)> = beef
+        .bumps()
+        .iter()
+        .map(|b| (b.block_height, b.compute_root(None).unwrap().to_string()))
+        .collect();
+    let highest = roots.iter().map(|(h, _)| *h).max();
+    let subject = beef.atomic_txid.unwrap();
+    let raw = beef.find_txid(subject).unwrap().tx().unwrap().to_binary();
+    println!(
+        "the form's proofs: {:?}",
+        roots.iter().map(|r| r.0).collect::<Vec<_>>()
+    );
+    let headers = TheseRoots(roots);
+    let mut wrong = Vec::new();
+    for tip in [
+        Some(GENESIS - 2),
+        Some(GENESIS - 1),
+        Some(CHRONICLE - 2),
+        Some(CHRONICLE - 1),
+        Some(CHRONICLE),
+        Some(NOW),
+        None,
+    ] {
+        let lifted = tip.map(|t| t.max(highest.unwrap()));
+        let alone = verdict_kind(&library_verdict(&bytes, lifted));
+        let given = verdict_kind(&library_verdict(&bytes, tip));
+        let own = signer(&bytes, &raw, tip);
+        if !matches!(own, Some(SendJudgment::Refused(_))) {
+            wrong.push(format!("tip {tip:?}, the signer: {own:?}"));
+        }
+        for (door, a) in doors_of(&bytes, &headers, tip) {
+            println!(
+                "tip {tip:?}: {door}: {}; the verifier alone: {alone} (at the tip as given: {given})",
+                a.short()
+            );
+            // The verifier's own refusal, at the height the payment proves.
+            let refused = matches!(&a, A::Typed { code, input, .. }
+                if code == "ERR_SPEND_REFUSED" && *input == Some(0));
+            if !refused || alone != "spend refused Script" {
+                wrong.push(format!("tip {tip:?}, {door}: {}; alone {alone}", a.short()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// =============================================================================
+// A parent given by its txid alone
+// =============================================================================
+
+/// One transaction: inputs (txid, vout, unlock), one output of `sats`.
+fn paying(inputs: &[([u8; 32], u32, &[u8])], sats: u64, lock: &[u8]) -> Vec<u8> {
+    let mut o = 1u32.to_le_bytes().to_vec();
+    varint(inputs.len() as u64, &mut o);
+    for (txid, vout, unlock) in inputs {
+        o.extend_from_slice(txid);
+        o.extend_from_slice(&vout.to_le_bytes());
+        varint(unlock.len() as u64, &mut o);
+        o.extend_from_slice(unlock);
+        o.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    varint(1, &mut o);
+    o.extend_from_slice(&sats.to_le_bytes());
+    varint(lock.len() as u64, &mut o);
+    o.extend_from_slice(lock);
+    o.extend_from_slice(&0u32.to_le_bytes());
+    o
+}
+
+/// The subject spends a parent the payment gives by its txid alone. Neither
+/// door takes it, whatever its unlocking script and whether or not a proof
+/// is carried: `ERR_SPEND_REFUSED` at the input where a proof of the txid is
+/// carried, a refusal of the form where none is. The signer does not judge
+/// it. With the parent's bytes beside the txid, in either order, the doors
+/// judge the spend; the signer judges it where the entry it keeps is the
+/// bytes naming their proof. (The parent's lock is `OP_2 OP_EQUAL`; `OP_2`
+/// unlocks it, `OP_3` does not.)
+#[test]
+fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_parent_by_id_alone() {
+    let lock: &[u8] = &[0x52, 0x87];
+    let (good, bad): (&[u8], &[u8]) = (&[0x52], &[0x53]);
+    let parent = paying(&[([0xA7; 32], 0, &[])], SATS, lock);
+    let (known, unknown) = (id(&parent), [0xEE; 32]);
+    let alone = || Entry::TxidOnly(known);
+    let named = || Entry::Proven(0, parent.clone());
+    let bare = || Entry::Raw(parent.clone());
+    let other = || Entry::TxidOnly(unknown);
+    // The coin's creator, the unlocking script, whether its proof is carried,
+    // the entries before the subject; the doors' answer and the signer's.
+    type Row<'a> = (
+        &'a str,
+        [u8; 32],
+        &'a [u8],
+        bool,
+        Vec<Entry>,
+        &'a str,
+        &'a str,
+    );
+    #[rustfmt::skip]
+    let rows: Vec<Row> = vec![
+        ("the id alone, proven, a valid unlock", known, good, true, vec![alone()], "refused", "not judged"),
+        ("the id alone, proven, an invalid unlock", known, bad, true, vec![alone()], "refused", "not judged"),
+        ("another id alone, proven", unknown, good, true, vec![other()], "refused", "not judged"),
+        ("the id alone, no proof, a valid unlock", known, good, false, vec![alone()], "form", "not judged"),
+        ("the id alone, no proof, an invalid unlock", known, bad, false, vec![alone()], "form", "not judged"),
+        ("another id alone, no proof", unknown, good, false, vec![other()], "form", "not judged"),
+        ("no entry, its proof carried", known, bad, true, vec![], "form", "not judged"),
+        ("the bytes, valid", known, good, true, vec![named()], "taken", "taken"),
+        ("the bytes, invalid", known, bad, true, vec![named()], "refused", "refused"),
+        ("the id then the bytes, valid", known, good, true, vec![alone(), named()], "taken", "taken"),
+        ("the id then the bytes, invalid", known, bad, true, vec![alone(), named()], "refused", "refused"),
+        ("the bytes then the id, invalid", known, bad, true, vec![named(), alone()], "refused", "not judged"),
+        ("the id then the bytes unnamed, invalid", known, bad, true, vec![alone(), bare()], "refused", "not judged"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, prev, unlock, proven, entries, door_want, signer_want) in rows {
+        let subject = paying(&[(prev, 0, unlock)], SATS - 1, ANY_ERA);
+        let bumps = if proven {
+            vec![bump_of(950_000, prev)]
+        } else {
+            vec![]
+        };
+        let stored = beef(V2, &bumps, &entries);
+        let mut all = entries;
+        all.push(Entry::Raw(subject.clone()));
+        let bytes = atomic(id(&subject), &beef(V2, &bumps, &all));
+        for (door, a) in doors_of(&bytes, &EveryRoot, Some(NOW)) {
+            println!("{name}: {door}: {}", a.short());
+            let got = match &a {
+                A::Taken => "taken",
+                A::Typed { code, input, .. }
+                    if code == "ERR_SPEND_REFUSED" && *input == Some(0) =>
+                {
+                    "refused"
+                }
+                A::Typed { .. } => "another answer",
+                A::Form(_) => "form",
+            };
+            if got != door_want {
+                wrong.push(format!("{name}: {door}: {}, not {door_want}", a.short()));
+            }
+        }
+        let own = signer(&stored, &subject, Some(NOW));
+        println!("{name}: the signer: {own:?}");
+        if signer_kind(&own) != signer_want {
+            wrong.push(format!("{name}: the signer: {own:?}, not {signer_want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The signer's spend height is above every proof its stored bundle carries,
+/// one no entry names among them, as a payment door's is: G proven before
+/// Chronicle; C unproven over G, its output passing for a coin before
+/// Chronicle only; the subject spending C; and a proof at Chronicle or above
+/// that no entry names, of a transaction X the bundle carries or of one it
+/// does not. With a tip below that proof the spend is after Chronicle, so C
+/// can be either era's coin: not judged. Without the proof, taken; and a
+/// lock for the newer era alone, refused without it, is not judged with it.
+#[test]
+fn a_proof_no_entry_names_raises_the_signers_spend_height() {
+    let g = paying(&[([0xA7; 32], 0, &[])], SATS, ANY_ERA);
+    let x = paying(&[([0xA8; 32], 0, &[])], SATS, ANY_ERA);
+    let mut wrong = Vec::new();
+    for (lock, without) in [(OLDER_ONLY, "taken"), (NEWER_ONLY, "refused")] {
+        let c = paying(&[(id(&g), 0, &[])], SATS - 1, lock);
+        let subject = paying(&[(id(&c), 0, &[])], SATS - 2, ANY_ERA);
+        for tip in [CHRONICLE - 3, CHRONICLE - 2] {
+            for height in [CHRONICLE, CHRONICLE + 1, 955_000] {
+                let own = bump_of(900_000, id(&g));
+                let chain = || vec![Entry::Proven(0, g.clone()), Entry::Raw(c.clone())];
+                let mut with_x = chain();
+                with_x.insert(0, Entry::Raw(x.clone()));
+                let unnamed = [own.clone(), bump_of(u64::from(height), id(&x))];
+                for (name, bumps, entries, want) in [
+                    ("no other proof", &unnamed[..1], chain(), without),
+                    (
+                        "X carried, its proof unnamed",
+                        &unnamed[..],
+                        with_x,
+                        "not judged",
+                    ),
+                    (
+                        "a proof of a transaction not carried",
+                        &unnamed[..],
+                        chain(),
+                        "not judged",
+                    ),
+                ] {
+                    let judged = signer(&beef(V2, bumps, &entries), &subject, Some(tip));
+                    let got = signer_kind(&judged);
+                    let mut all = entries;
+                    all.push(Entry::Raw(subject.clone()));
+                    let bytes = atomic(id(&subject), &beef(V2, bumps, &all));
+                    let door = at_rest(&bytes, tip, 1 << 16).0;
+                    let line = format!(
+                        "tip {tip}, a proof at {height}, {name}: the signer {got}; a door {}",
+                        door.short()
+                    );
+                    println!("{line}");
+                    if got != want {
+                        wrong.push(format!("{line}; not {want}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A transaction's txid alone in every place of a payment, beside its bytes
+/// and in place of them, for every transaction of it, at a tip on each side
+/// of every proof: each form judged as the property judges one.
+#[test]
+fn a_txid_alone_in_every_place() {
+    use Name::{Named as N, TxidOnly as I, Unnamed as U};
+    let sets = [
+        vec![
+            t(&[], &[ANY_ERA], Some(GENESIS)),
+            t(&[(0, 0)], &[NEWER_ONLY], None),
+            t(&[(1, 0)], &[ANY_ERA], Some(CHRONICLE)),
+            t(&[(2, 0)], &[ANY_ERA], None),
+        ],
+        vec![
+            t(&[], &[OLDER_ONLY], Some(800_000)),
+            t(&[(0, 0)], &[ANY_ERA], Some(CHRONICLE + 1)),
+            t(&[(1, 0)], &[ANY_ERA], None),
+            t(&[(2, 0)], &[ANY_ERA], None),
+        ],
+    ];
+    let mut wrong = Vec::new();
+    let (mut n, mut taken) = (0u64, 0u64);
+    for set in &sets {
+        let named = |k: usize| if set[k].mined.is_some() { N } else { U };
+        let mut bases: Vec<Vec<(usize, Name)>> =
+            vec![(0..set.len()).map(|k| (k, named(k))).collect()];
+        // The first copy of each proven transaction unnamed, a later named.
+        for k in (0..set.len()).filter(|k| set[*k].mined.is_some()) {
+            for at in k + 1..=set.len() {
+                let mut c = bases[0].clone();
+                c[k].1 = U;
+                c.insert(at, (k, N));
+                bases.push(c);
+            }
+        }
+        for base in bases {
+            let mut forms = Vec::new();
+            for k in 0..set.len() {
+                for at in 0..=base.len() {
+                    let mut c = base.clone();
+                    c.insert(at, (k, I));
+                    forms.push(c);
+                }
+                let mut c: Vec<_> = base.iter().copied().filter(|(j, _)| *j != k).collect();
+                for at in 0..=c.len() {
+                    c.insert(at, (k, I));
+                    forms.push(c.clone());
+                    c.remove(at);
+                }
+            }
+            for copies in forms {
+                for tip in [
+                    Some(NOW),
+                    Some(GENESIS - 1),
+                    Some(CHRONICLE - 2),
+                    Some(CHRONICLE - 1),
+                    None,
+                ] {
+                    let form = Form {
+                        set,
+                        salt: 0x0085_0001,
+                        copies: copies.clone(),
+                        version: V2,
+                    };
+                    let j = judge(&form, tip, 1 << 16);
+                    n += 1;
+                    taken += u64::from(j.form.1 == A::Taken);
+                    wrong.extend(
+                        j.wrong
+                            .iter()
+                            .map(|w| format!("{copies:?} at {tip:?}: {w}")),
+                    );
+                }
+            }
+        }
+    }
+    println!(
+        "{n} forms with a txid alone in every place: {taken} taken, {} wrong",
+        wrong.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {}",
+        wrong.len(),
+        wrong
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
