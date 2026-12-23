@@ -4,6 +4,50 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.5, unreleased
+
+### Changed
+
+- **bsv-rs 0.9.15** (from 0.9.10; the requirement and the lock). Nothing
+  else in the lock moves but two packages it no longer needs. Both payment
+  doors and `processAction` name bsv-rs's own finding that the eras an
+  unproven coin's height can lie in read it differently: `ERR_NOT_JUDGED`,
+  `cause: "coinEraUnsettled"`, the word a caller already reads. An input
+  whose coin's height can lie in two eras is charged to the work budget the
+  sum of its runs in both.
+- **`updateTransactionStatusAfterBroadcast` takes both forms**: `[txid,
+  success]` and `[auth, txid, success]`, each with its optional last member
+  `{notes: [...]}`, beside the named object. The user is the authenticated
+  connection's in every form; the `auth` member is not read.
+- **`findProvenTxReqs` answers each holder of a transaction its own
+  transaction ids in `notify`.**
+- **`getBeefForTxid` answers a transaction with no proof only to a user who
+  holds it**, `null` to any other; a proven one to every user.
+- **`reviewStatus` answers `{"status_synced": 0}` and writes nothing**; the
+  store's review is the operator's, run by the monitor on its schedule and
+  at `/monitor/run`.
+- **`processAction` judges a spend at one height with the payment doors**:
+  above the tip and above every proof the stored input BEEF carries, whether
+  or not an entry names it.
+
+### Tests
+
+- `src/dispatch.rs`, `tests/worker_tracker_rule.mjs`,
+  `tests/worker_reference_client.mjs`: each form of
+  `updateTransactionStatusAfterBroadcast`, its rows the connection's user's
+  whomever the `auth` member names.
+- `tests/worker_answers.mjs`: `findProvenTxReqs`, `getBeefForTxid` and
+  `reviewStatus` over two users of one store.
+- `tests/every_form.rs`: the property's tips lie on both sides of each
+  activation, and one and two blocks below the newest proof carried; a
+  transaction's first copy unnamed and a later one named, a wrong BUMP
+  index, a txid alone in every position; transactions of version 1 and 2;
+  and `processAction`'s judgment under the same property.
+- `tests/every_form.rs`, `tests/worker_coin_era.mjs`,
+  `tests/worker_tracker_rule.mjs`: a parent given by its txid alone. Neither
+  payment door takes it, and nothing is written; an own action is ended only
+  where a reading refuses it, so one over such a parent is sent.
+
 ## 0.8.4, unreleased: every payment door judges a payment under the node's word at the mining tip
 
 ### Changed

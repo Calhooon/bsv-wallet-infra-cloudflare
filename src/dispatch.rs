@@ -4,7 +4,7 @@
 //! Phase 1: makeAvailable, migrate, findOrInsertUser, internalizeAction.
 //! Phase 2: listOutputs, listActions.
 //! Phase 3: abortAction, createAction, processAction, updateTransactionStatusAfterBroadcast.
-//! Phase 4: reviewStatus (monitor sync).
+//! Phase 4: reviewStatus (answered; the review itself is the monitor's).
 //!
 //! Params format: The toolbox StorageClient sends positional params (JSON arrays)
 //! while the x402 skill sends named params (JSON objects). Handlers accept both.
@@ -121,7 +121,7 @@ pub async fn dispatch<B: crate::services::BroadcastService + crate::services::Pr
         "unreserveOutputs" => handle_unreserve_outputs(storage, params, id.clone(), auth).await,
 
         // Phase 4: Monitor
-        "reviewStatus" => handle_review_status(storage, id.clone(), auth).await,
+        "reviewStatus" => handle_review_status(id.clone(), auth),
 
         // Transaction token stubs (D1 doesn't use real transactions)
         "beginStorageTransaction" => answer(&id, &serde_json::json!({ "token": 0 })),
@@ -581,12 +581,12 @@ async fn handle_get_beef_for_txid<
     id: Value,
     auth: Option<&AuthId>,
 ) -> Result<String, Error> {
-    // Auth gates the RPC; the lookup itself is not user-scoped (proofs are
-    // public chain data — same posture as the monitor's proof plane).
+    // A proven transaction is public chain data, answered to every user; an
+    // unproven one only to a user who holds it.
     let auth = auth.ok_or_else(|| {
         Error::ValidationError("getBeefForTxid requires authentication".to_string())
     })?;
-    let _ = storage.resolve_auth(auth).await?;
+    let (user_id, _auth) = storage.resolve_auth(auth).await?;
 
     let args_val = extract_args(&params, true);
     let txid = args_val
@@ -601,7 +601,7 @@ async fn handle_get_beef_for_txid<
         ));
     }
 
-    let result = storage.get_beef_for_txid(&txid).await?;
+    let result = storage.get_beef_for_txid(user_id, &txid).await?;
     // Absence is an honest null, never an error — the caller decides what a
     // wallet-unknown txid means for it.
     answer(&id, &result)
@@ -746,65 +746,55 @@ async fn handle_update_tx_status<
 
     let (user_id, _auth) = storage.resolve_auth(auth).await?;
 
-    // This method doesn't wrap params in [auth, args] like other methods.
-    // Toolbox sends: params = [txid_string, success_bool] (bare array, no auth element)
-    // Named: {"txid": "...", "success": true/false}
-    let (txid, success) = if let Some(arr) = params.as_array() {
-        let txid = arr
-            .first()
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::ValidationError("missing txid".to_string()))?
-            .to_string();
-        let success = arr.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-        (txid, success)
-    } else {
-        let txid = params
-            .get("txid")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::ValidationError("missing txid".to_string()))?
-            .to_string();
-        let success = params
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        (txid, success)
-    };
-
-    // Additive write-path extension: [txid, bool, {notes: [...]}] or
-    // {txid, success, notes: [...]}. The pinned toolbox's bool still works.
-    let payload = params.as_array().and_then(|a| a.get(2)).unwrap_or(&params);
-    let notes: Vec<Value> = match payload.get("notes") {
-        Some(value) => serde_json::from_value(value.clone())?,
-        None => Vec::new(),
-    };
+    let (txid, success, notes) = after_broadcast_args(&params)?;
     storage
-        .update_transaction_status_after_broadcast(user_id, &txid, success, &notes)
+        .update_transaction_status_after_broadcast(user_id, txid, success, &notes)
         .await?;
     answer(&id, &())
+}
+
+/// `updateTransactionStatusAfterBroadcast`'s txid, success and notes, from
+/// each form it is sent in: `[txid, success]`, `[auth, txid, success]` (each
+/// with an optional last member `{notes: [...]}`), or `{txid, success,
+/// notes}`. The `auth` member is passed over unread: the user is the
+/// connection's.
+fn after_broadcast_args(params: &Value) -> Result<(&str, bool, Vec<Value>), Error> {
+    let (txid, success, notes) = match params.as_array().map(Vec::as_slice) {
+        Some([Value::Object(_), rest @ ..] | rest) => (
+            rest.first(),
+            rest.get(1),
+            rest.get(2).and_then(|last| last.get("notes")),
+        ),
+        None => (
+            params.get("txid"),
+            params.get("success"),
+            params.get("notes"),
+        ),
+    };
+    let txid = txid
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::ValidationError("missing txid".to_string()))?;
+    let success = success.and_then(Value::as_bool).unwrap_or(false);
+    let notes = match notes {
+        Some(notes) => serde_json::from_value(notes.clone())?,
+        None => Vec::new(),
+    };
+    Ok((txid, success, notes))
 }
 
 // =============================================================================
 // Phase 4: Monitor handlers
 // =============================================================================
 
-async fn handle_review_status<
-    B: crate::services::BroadcastService + crate::services::ProofService,
->(
-    storage: &StorageD1<'_, B>,
-    id: Value,
-    auth: Option<&AuthId>,
-) -> Result<String, Error> {
+fn handle_review_status(id: Value, auth: Option<&AuthId>) -> Result<String, Error> {
     let _auth = auth.ok_or_else(|| {
         Error::ValidationError("reviewStatus requires authentication".to_string())
     })?;
 
-    // reviewStatus runs the same logic as the cron monitor's review_status task
-    let count = crate::monitor::review_status(storage.db())
-        .await
-        .map_err(|e| Error::InternalError(e.to_string()))?;
-
-    let result = serde_json::json!({ "status_synced": count });
-    answer(&id, &result)
+    // The review reads and writes every user's rows, so it is the operator's:
+    // the monitor runs it on its schedule and at `/monitor/run`. A caller is
+    // answered that this call synced nothing.
+    answer(&id, &serde_json::json!({ "status_synced": 0 }))
 }
 
 // =============================================================================
@@ -1100,6 +1090,46 @@ mod tests {
 
     // Re-import the function under test. It's private, so we test via super.
     use super::extract_args;
+
+    // =========================================================================
+    // updateTransactionStatusAfterBroadcast's arguments, in each wire form
+    // =========================================================================
+
+    #[test]
+    fn after_broadcast_args_are_read_from_each_form() {
+        let note = json!({ "what": "a note" });
+        let auth = json!({ "identityKey": "02bb", "txid": "another", "success": true });
+        for (params, success, notes) in [
+            (json!([TXID, true]), true, 0),
+            (json!([TXID, false]), false, 0),
+            (json!([TXID]), false, 0),
+            (json!([TXID, true, { "notes": [note] }]), true, 1),
+            (json!([auth, TXID, true]), true, 0),
+            (json!([auth, TXID, false]), false, 0),
+            (json!([auth, TXID, true, { "notes": [note] }]), true, 1),
+            (json!({ "txid": TXID, "success": true }), true, 0),
+            (json!({ "txid": TXID, "notes": [note] }), false, 1),
+        ] {
+            let got = super::after_broadcast_args(&params).expect("read");
+            assert_eq!((got.0, got.1, got.2.len()), (TXID, success, notes));
+        }
+        for params in [
+            json!([]),
+            json!({}),
+            json!([true, TXID]),
+            json!([null, TXID, true]),
+            json!([auth]),
+            json!([auth, true]),
+            json!([auth, auth, TXID, true]),
+        ] {
+            let refused = super::after_broadcast_args(&params).expect_err("no txid");
+            assert_eq!(
+                refused.to_string(),
+                "Validation error: missing txid",
+                "{params}"
+            );
+        }
+    }
 
     // =========================================================================
     // createAction's typed arguments, in both wire forms

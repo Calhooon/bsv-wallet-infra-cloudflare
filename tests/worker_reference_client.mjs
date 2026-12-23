@@ -334,6 +334,19 @@ await check('getCapabilities: nothing the server does not do', async () => {
   assert.deepEqual(c, {})
 })
 
+await check('updateTransactionStatusAfterBroadcast over the reference client\'s own call: [auth, txid, success] answered as [txid, success]', async () => {
+  const before = await db.prepare('SELECT status FROM transactions WHERE txid = ?').bind(state.spent).first()
+  for (const params of [[state.spent, true], [state.auth, state.spent, true], [state.auth, state.spent, true, { notes: [{ what: 'referenceClientNote' }] }]]) {
+    assert.equal(await client.rpcCall('updateTransactionStatusAfterBroadcast', params), null)
+  }
+  const { history } = await db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(state.spent).first()
+  const notes = JSON.parse(history).notes
+  assert.equal(notes.filter(n => n.what === 'clientBroadcastHint' && n.words.success === true).length, 3)
+  assert.equal(notes.filter(n => n.what === 'referenceClientNote').length, 1)
+  assert.deepEqual(await db.prepare('SELECT status FROM transactions WHERE txid = ?').bind(state.spent).first(), before)
+  return 'null in both forms, three hints recorded'
+})
+
 await check('migrate: the chain as answered, no write', async () => {
   assert.equal(await client.migrate('wallet-infra', storageKey), 'main')
 })

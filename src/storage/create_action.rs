@@ -909,14 +909,33 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// as a read RPC. Returns the raw tx and its BRC-74 merkle path exactly
     /// as stored (3-tier: proven_txs → transactions → proven_tx_reqs, with
     /// R2 blob fallback), so a consumer can anchor a minimal Atomic BEEF
-    /// without rebuilding ancestry from an overlay. Proofs are public chain
-    /// data — the lookup is deliberately NOT user-scoped (auth still gates
-    /// the RPC itself). No network fallback: this reports what the wallet
-    /// KNOWS; absence is an honest answer, not a trigger for side effects.
-    pub(crate) async fn get_beef_for_txid(&self, txid: &str) -> Result<Option<BeefForTxid>> {
+    /// without rebuilding ancestry from an overlay. A transaction with its
+    /// proof is public chain data, answered to every user; one with no proof
+    /// is answered only to a user who holds it. No network fallback: this
+    /// reports what the wallet KNOWS; absence is an honest answer, not a
+    /// trigger for side effects.
+    pub(crate) async fn get_beef_for_txid(
+        &self,
+        user_id: i64,
+        txid: &str,
+    ) -> Result<Option<BeefForTxid>> {
         let Some(data) = self.get_tx_with_proof(txid).await? else {
             return Ok(None);
         };
+        if data.merkle_path.is_none() {
+            #[derive(Deserialize)]
+            struct Held {}
+            let held: Option<Held> = Query::new(
+                "SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ? LIMIT 1",
+            )
+            .bind(txid)
+            .bind(user_id)
+            .fetch_optional(self.db)
+            .await?;
+            if held.is_none() {
+                return Ok(None);
+            }
+        }
         Ok(Some(BeefForTxid {
             txid: txid.to_string(),
             raw_tx: hex::encode(&data.raw_tx),

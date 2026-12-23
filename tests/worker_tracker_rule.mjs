@@ -68,6 +68,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
   await exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", user)
   const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
+  // `beef`: the action's stored input BEEF, its parent proven (true), or the bytes it makes of the parent.
   // `provenAt`: the height of a stored proof of the parent (none: no proof held, so the server
   // does not judge its spend where it holds no input BEEF).
   const seed = async (n, invalid = false, status = 'unsigned', beef = null, lock = null, provenAt = null) => {
@@ -76,7 +77,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     if (provenAt !== null) await exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenAt, '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", user, `parent-${n}`, txid(parent), parent)
     const parentId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`parent-${n}`).first()).transaction_id
-    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, beef && provenBeef(parent, 800000 + n))
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, typeof beef === 'function' ? beef(parent) : beef && provenBeef(parent, 800000 + n))
     const childId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`child-${n}`).first()).transaction_id
     await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 0, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", user, parentId, basket, txid(parent), lock ?? Buffer.from([invalid ? 0x00 : 0x51]), childId)
     await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unprocessed')", txid(child), child)
@@ -91,7 +92,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
 }
 let failed = 0, ran = 0
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
-const { mf, base, db, rpc, exec, seed, row, locked } = await boot({ BROADCASTER: 'arc' }, async request => {
+const { mf, base, db, rpc, session, exec, seed, row, locked } = await boot({ BROADCASTER: 'arc' }, async request => {
   const url = new URL(request.url)
   if (request.method === 'POST' && url.pathname === '/v1/tx') {
     posts++
@@ -156,6 +157,87 @@ try {
     }
     assert.doesNotMatch((await row(server)).history, /forged/)
   })
+  // updateTransactionStatusAfterBroadcast in each of its forms: a bare array of the txid first, a
+  // bare array of the `auth` object first, and the named object. The user is the connection's.
+  const POST_FORMS = [
+    ['[txid, success]', (t, ok, extra) => [t, ok, ...extra]],
+    ['[auth, txid, success]', (t, ok, extra) => [{ identityKey: '', userId: 1 }, t, ok, ...extra]],
+    ['{ txid, success }', (t, ok, extra) => ({ txid: t, success: ok, ...extra[0] })],
+  ]
+  for (const [i, [form, params]] of POST_FORMS.entries()) {
+    await check(`f2 updateTransactionStatusAfterBroadcast takes ${form}: false schedules a re-ask, true does not, the notes are kept`, async () => {
+      const s = await seed(90 + i, false, 'sending')
+      const ok = await rpc('updateTransactionStatusAfterBroadcast', params(s.txid, true, []))
+      assert.deepEqual([ok.result, ok.error], [null, undefined], JSON.stringify(ok))
+      const hints = async () => JSON.parse((await row(s)).history).notes.filter(n => n.what === 'clientBroadcastHint').map(n => n.words.success)
+      assert.deepEqual(await hints(), [true]); assert.equal((await row(s)).req_status, 'unprocessed')
+      const no = await rpc('updateTransactionStatusAfterBroadcast', params(s.txid, false, [{ notes: [{ what: 'formNote', words: [form] }] }]))
+      assert.deepEqual([no.result, no.error], [null, undefined], JSON.stringify(no))
+      assert.deepEqual(await hints(), [true, false]); assert.equal((await row(s)).req_status, 'unsent'); await locked(s)
+      assert.deepEqual(JSON.parse((await row(s)).history).notes.filter(n => n.what === 'formNote').map(n => n.words), [[form]])
+    })
+  }
+  await check('f3 updateTransactionStatusAfterBroadcast with no txid where its form has it: missing txid', async () => {
+    for (const params of [[], [{ identityKey: '' }], [{ identityKey: '' }, true], [null, server.txid, true], {}]) {
+      const r = await rpc('updateTransactionStatusAfterBroadcast', params)
+      assert.equal(r.error?.code, -32602, JSON.stringify(r)); assert.equal(r.error.message, 'missing txid')
+    }
+  })
+  await check('f4 updateTransactionStatusAfterBroadcast touches only the connection\'s own rows, whomever the auth member names', async () => {
+    const keyB = PrivateKey.fromRandom(), named = keyB.toPublicKey().toString()
+    const userB = (await session(keyB)('findOrInsertUser', [named])).result.user.userId
+    const auth = { identityKey: named, userId: userB, isActive: true }
+    // A transaction B alone holds: not found for the connection's user, and nothing written.
+    const theirs = await seed(94, true, 'sending', null, null, PROVEN)
+    await exec('UPDATE transactions SET user_id = ? WHERE transaction_id = ?', userB, theirs.childId)
+    const before = await row(theirs)
+    const r = await rpc('updateTransactionStatusAfterBroadcast', [auth, theirs.txid, false, { notes: [{ what: 'fromAnother' }] }])
+    assert.equal(r.error?.message, 'transaction not found for caller', JSON.stringify(r))
+    assert.deepEqual(await row(theirs), before); await locked(theirs)
+    // One both hold, whose script fails: the connection's own row is ended, B's stays.
+    const shared = await seed(95, true, 'sending', null, null, PROVEN)
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, 'shared-95', 'sending', 0, 'fixture', ?, ?)", userB, shared.txid, shared.child)
+    const s = await rpc('updateTransactionStatusAfterBroadcast', [auth, shared.txid, false]); assert.equal(s.error, undefined, JSON.stringify(s))
+    assert.equal((await row(shared)).tx_status, 'failed')
+    assert.equal((await db.prepare("SELECT status FROM transactions WHERE reference = 'shared-95'").first()).status, 'sending')
+  })
+  // The rule of an action's own send: it is ended only where a reading refuses it. An input whose
+  // parent the stored input BEEF gives by its id alone is not judged, and the action is sent.
+  const idOnly = p => Buffer.concat([Buffer.from([2]), hash(p)]), named = p => Buffer.concat([Buffer.from([1, 0]), p]), bare = p => Buffer.concat([Buffer.from([0]), p])
+  const storedBeef = (n, proven, ...entries) => p => Buffer.concat([proven ? bumped(p, 800000 + n) : Buffer.concat([u32(0xefbe0002), Buffer.from([0])]), Buffer.from([entries.length]), ...entries.map(e => e(p))])
+  const OWN_SENDS = [
+    ['its parent an id alone, the proof carried, a script that passes', false, true, [idOnly], true],
+    ['its parent an id alone, the proof carried, a script that fails', true, true, [idOnly], true],
+    ['its parent an id alone, no proof, a script that passes', false, false, [idOnly], true],
+    ['its parent an id alone, no proof, a script that fails', true, false, [idOnly], true],
+    ['its parent an id alone no row of this server holds, the proof carried', false, true, [idOnly], true, true],
+    ['its parent an id alone no row of this server holds, no proof', false, false, [idOnly], true, true],
+    ['the parent\'s bytes naming their proof then its id, a script that fails', true, true, [named, idOnly], true],
+    ['its id then the parent\'s bytes naming no proof, a script that fails', true, true, [idOnly, bare], true],
+    ['the parent\'s bytes, a script that fails', true, true, [named], false],
+    ['its id then the parent\'s bytes naming their proof, a script that fails', true, true, [idOnly, named], false],
+  ]
+  for (const [i, [label, fails, proven, entries, sent, unheld]] of OWN_SENDS.entries()) {
+    await check(`c3 an own action is ended only where a reading refuses it: ${label}: ${sent ? 'sent, its inputs kept' : 'refused, nothing sent'}`, async () => {
+      const n = 100 + i
+      // The parent's proof is stored too.
+      const s = await seed(n, fails, 'unsigned', storedBeef(n, proven, ...entries), null, PROVEN)
+      if (unheld) {
+        await exec('UPDATE transactions SET raw_tx = NULL, txid = NULL WHERE reference = ?', `parent-${n}`)
+        await exec('DELETE FROM proven_txs WHERE txid = ?', txid(raw(Buffer.alloc(32, n), 0x51, n)))
+      }
+      const before = posts
+      const r = await rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }])
+      const r0 = await row(s)
+      if (sent) {
+        assert.ok('result' in r, JSON.stringify(r)); assert.ok(posts > before, 'not sent')
+        assert.equal(r0.tx_status, 'sending'); await locked(s); assert.doesNotMatch(r0.history, /localScriptVerdict/)
+      } else {
+        assert.equal(r.error?.data?.code, 'ERR_SPEND_REFUSED', JSON.stringify(r)); assert.equal(posts, before)
+        assert.equal(r0.tx_status, 'unsigned'); assert.equal(r0.req_status, 'unprocessed')
+      }
+    })
+  }
   await check('g monitor re-ask treats refusal as a hint and keeps locks', async () => {
     const pending = await seed(4, false, 'sending')
     await exec("UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?", pending.txid)
