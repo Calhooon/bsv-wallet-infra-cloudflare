@@ -34,7 +34,10 @@
 //     as its structure inline and not judged at rest.
 // 14. each refusal given before anything is stored (ERR_SPEND_REFUSED, ERR_NOT_FINAL,
 //     ERR_IMMATURE_COINBASE and ERR_NOT_JUDGED by each cause a payment meets), at both doors:
-//     every row of every table as it was.
+//     every row of every table as it was;
+// 15. an output not there to spend: refused where the payment rests on every spend that takes
+//     it; where a transaction it does not rest on takes it, never refused as a spend: a
+//     refusal of the structure inline, not judged at rest; nothing stored.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -744,6 +747,40 @@ try {
           const before = await door.stored()
           assert.ok(before.transactions !== '[]' && Object.keys(before).length > 5, 'no rows to compare')
           assert.equal(await door(form, payment()), want)
+          assert.deepEqual(await door.stored(), before)
+        })
+      }
+    }
+  }
+
+  // 15. G proven; X spends G's output and the payment does not rest on it; the subject spends
+  // G's output itself, or over A, which spends it. Then the payment's own two faults: the
+  // subject names an output G does not have, or spends G's output over A, which spends it.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    assert.equal(await door('inline', ordinary(960000)), 'taken')
+    const none = Buffer.alloc(0)
+    const over = (spends, value) => ({ raw: tx(spends.map(([e, vout]) => [hash(e.raw), vout, none]), [[value, OP_TRUE]]) })
+    const root = () => ({ raw: tx([[nowhere(), 0, none]], [[1000, OP_TRUE]]), height: 958000 - ++below })
+    const unjudged = 'ERR_NOT_JUDGED other'
+    const rows = [
+      ['a stranger ahead of the subject', unjudged, () => { const g = root(), x = over([[g, 0]], 800), s = over([[g, 0]], 700); return [[g, x, s], s] }],
+      ['a stranger after the subject', unjudged, () => { const g = root(), x = over([[g, 0]], 800), s = over([[g, 0]], 700); return [[g, s, x], s] }],
+      ['a stranger ahead of an ancestor', unjudged, () => { const g = root(), x = over([[g, 0]], 800), a = over([[g, 0]], 900), s = over([[a, 0]], 700); return [[g, x, a, s], s] }],
+      ['a stranger after an ancestor', unjudged, () => { const g = root(), x = over([[g, 0]], 800), a = over([[g, 0]], 900), s = over([[a, 0]], 700); return [[g, a, x, s], s] }],
+      ['an output the parent does not have', 'ERR_SPEND_REFUSED', () => { const g = root(), s = over([[g, 5]], 700); return [[g, s], s] }],
+      ['an ancestor spends the same output', 'ERR_SPEND_REFUSED', () => { const g = root(), a = over([[g, 0]], 900), s = over([[a, 0], [g, 0]], 700); return [[g, a, s], s] }],
+    ]
+    for (const [name, want, payment] of rows) {
+      for (const form of ['inline', 'at rest']) {
+        const [entries, subject] = payment()
+        const before = await door.stored()
+        const v = await door(form, entries, subject)
+        console.log(`  15 ${name}, ${form}: ${v}`)
+        await check(`15 ${name}, ${form}: ${want === unjudged ? 'not refused as a spend' : want}, nothing stored`, async () => {
+          if (want === unjudged && form === 'inline') assert.match(v, /^error .*-32602/)
+          else assert.equal(v, want)
           assert.deepEqual(await door.stored(), before)
         })
       }

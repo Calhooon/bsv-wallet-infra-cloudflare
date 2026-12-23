@@ -30,7 +30,11 @@
 //! - `the_spend_height_is_one_value_for_a_payment`: proofs on both sides of
 //!   Chronicle in each order, with no tip and a tip below them: one answer;
 //! - `two_spenders_of_one_coin`: the library's answer, at both doors in
-//!   each order.
+//!   each order;
+//! - `a_payment_is_refused_an_output_only_for_what_it_rests_on`: an output
+//!   not there to spend, in every order of each payment: refused where the
+//!   payment rests on every spend that takes it, not judged where one is a
+//!   transaction's it does not rest on, and never taken.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1493,6 +1497,184 @@ fn two_spenders_of_one_coin() {
     }
 }
 
+/// Every order of `0..n`.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for shorter in orders(n - 1) {
+        for at in 0..n {
+            let mut order = shorter.clone();
+            order.insert(at, n - 1);
+            all.push(order);
+        }
+    }
+    all
+}
+
+/// An output a transaction spends that is not there to spend, in every order
+/// the entries can be written in, at both doors (the at-rest door read in
+/// chunks of 64 KiB and of 13 bytes). The payment is refused where it can
+/// never be mined as it is: the subject or a transaction it rests on names
+/// an output its parent does not have, or two of them spend one output. It
+/// is not judged (`other`) where a transaction it does not rest on takes
+/// part: the subject alone may be good. Neither is ever taken, and the
+/// library's verifier alone takes none of them. The signer's bundle is cut
+/// to what its action rests on, so it takes the second kind.
+#[test]
+fn a_payment_is_refused_an_output_only_for_what_it_rests_on() {
+    let two: &[&[u8]] = &[ANY_ERA, ANY_ERA];
+    let root = |h: u32| t(&[], &[ANY_ERA], Some(h));
+    let (g, h) = (950_000, 950_001);
+    // The set (the subject last), the names of its transactions, and the
+    // doors' and the signer's answers.
+    type Row<'a> = (&'a str, &'a [&'a str], Vec<T>, &'a str, &'a str);
+    #[rustfmt::skip]
+    let rows: Vec<Row> = vec![
+        ("a stranger spends the coin the subject spends", &["G", "X", "S"],
+            vec![root(g), t(&[(0, 0)], two, None), t(&[(0, 0)], &[ANY_ERA], None)],
+            "not judged", "taken"),
+        ("a stranger spends the coin an ancestor spends", &["G", "A", "X", "S"],
+            vec![root(g), t(&[(0, 0)], &[ANY_ERA], None), t(&[(0, 0)], two, None), t(&[(1, 0)], &[ANY_ERA], None)],
+            "not judged", "taken"),
+        ("two strangers spend one coin", &["G", "H", "X", "Y", "S"],
+            vec![root(g), root(h), t(&[(1, 0)], &[ANY_ERA], None), t(&[(1, 0)], two, None), t(&[(0, 0)], &[ANY_ERA], None)],
+            "not judged", "taken"),
+        ("a stranger names an output its parent does not have", &["G", "X", "S"],
+            vec![root(g), t(&[(0, 5)], two, None), t(&[(0, 0)], &[ANY_ERA], None)],
+            "not judged", "taken"),
+        ("the subject names an output its parent does not have", &["G", "S"],
+            vec![root(g), t(&[(0, 5)], &[ANY_ERA], None)],
+            "refused", "refused"),
+        ("the same beside a stranger that takes nothing from it", &["G", "H", "X", "S"],
+            vec![root(g), root(h), t(&[(1, 0)], &[ANY_ERA], None), t(&[(0, 5)], &[ANY_ERA], None)],
+            "refused", "refused"),
+        ("an ancestor spends the coin the subject spends", &["G", "A", "S"],
+            vec![root(g), t(&[(0, 0)], &[ANY_ERA], None), t(&[(1, 0), (0, 0)], &[ANY_ERA], None)],
+            "refused", "refused"),
+        ("two ancestors spend one coin", &["G", "A", "B", "S"],
+            vec![root(g), t(&[(0, 0)], &[ANY_ERA], None), t(&[(0, 0)], two, None), t(&[(1, 0), (2, 0)], &[ANY_ERA], None)],
+            "refused", "refused"),
+        ("an ancestor and a stranger spend the coin the subject spends", &["G", "A", "X", "S"],
+            vec![root(g), t(&[(0, 0)], &[ANY_ERA], None), t(&[(0, 0)], two, None), t(&[(1, 0), (0, 0)], &[ANY_ERA], None)],
+            "refused", "refused"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, names, set, door_want, signer_want) in &rows {
+        for order in orders(set.len()) {
+            let written: Vec<&str> = order.iter().map(|k| names[*k]).collect();
+            let copies = order
+                .iter()
+                .map(|k| match set[*k].mined {
+                    Some(_) => (*k, Name::Named),
+                    None => (*k, Name::Unnamed),
+                })
+                .collect();
+            let form = Form {
+                set,
+                salt: 0x0085_0002,
+                copies,
+                version: V2,
+            };
+            let w = form.write();
+            let alone = library_verdict(&w.bytes, NOW);
+            let named = match &alone {
+                Verdict::SpendRefused { txid, input, .. } => {
+                    let at = w.txids.iter().position(|t| *t == display(txid));
+                    format!("{} input {input:?}", at.map_or("?", |k| names[k]))
+                }
+                _ => "none".to_string(),
+            };
+            if verdict_kind(&alone) != "spend refused OutputNotAvailable" {
+                wrong.push(format!("{name}, {written:?}: the library alone {alone:?}"));
+            }
+            for (door, a) in [
+                ("inline", inline(&w.bytes, NOW).0),
+                ("at rest 64 KiB", at_rest(&w.bytes, NOW, 1 << 16).0),
+                ("at rest 13 B", at_rest(&w.bytes, NOW, 13).0),
+            ] {
+                println!(
+                    "{name}, {written:?}: the library names {named}; {door}: {}",
+                    a.short()
+                );
+                let got = match &a {
+                    A::Taken => "taken",
+                    A::Typed { code, .. } if code == "ERR_SPEND_REFUSED" => "refused",
+                    A::Typed { code, cause, .. }
+                        if code == "ERR_NOT_JUDGED" && cause == "other" =>
+                    {
+                        "not judged"
+                    }
+                    _ => "another answer",
+                };
+                if got != *door_want {
+                    wrong.push(format!(
+                        "{name}, {written:?}, the library names {named}: {door}: {}, not {door_want}",
+                        a.short()
+                    ));
+                }
+            }
+            let (stored, subject) = form.stored();
+            let own = signer(&stored, &subject, Some(NOW));
+            if signer_kind(&own) != *signer_want {
+                wrong.push(format!(
+                    "{name}, {written:?}: the signer {own:?}, not {signer_want}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// What a payment rests on is read of a bundle up to a bound, above every
+/// bundle the default payment figure admits; past it an output not there to
+/// spend is not judged, never refused, and never taken. A chain over a
+/// proven root, and a subject that spends its last output and the root's,
+/// which the chain's first link spends.
+#[test]
+fn past_the_bound_of_what_is_read_a_double_spend_is_not_judged() {
+    let mut wrong = Vec::new();
+    for (links, want) in [
+        (100, "ERR_SPEND_REFUSED"),
+        (9_900, "ERR_SPEND_REFUSED"),
+        (17_000, "ERR_NOT_JUDGED"),
+    ] {
+        let root = paying(&[([0xA7; 32], 0, &[])], SATS, ANY_ERA);
+        let first = id(&root);
+        let mut last = first;
+        let mut entries = vec![Entry::Proven(0, root)];
+        for _ in 0..links {
+            let link = paying(&[(last, 0, &[])], SATS, ANY_ERA);
+            last = id(&link);
+            entries.push(Entry::Raw(link));
+        }
+        let subject = paying(&[(last, 0, &[]), (first, 0, &[])], SATS, ANY_ERA);
+        entries.push(Entry::Raw(subject.clone()));
+        let bumps = [bump_of(950_000, first)];
+        let bytes = atomic(id(&subject), &beef(V2, &bumps, &entries));
+        for (door, a) in [
+            ("inline", inline(&bytes, NOW).0),
+            ("at rest", at_rest(&bytes, NOW, 1 << 16).0),
+        ] {
+            println!(
+                "{links} links, {} bytes, {door}: {}",
+                bytes.len(),
+                a.short()
+            );
+            if !matches!(&a, A::Typed { code, input: Some(1), .. } if code == want) {
+                wrong.push(format!("{links} links, {door}: {}, not {want}", a.short()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A transaction's other readings stop at its first input that is not
 /// taken: G proven at 700,000; U unproven over it, its two outputs passing
 /// for a coin after Chronicle only; the subject spending both. At both
@@ -1841,6 +2023,91 @@ fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_pa
         println!("{name}: the signer: {own:?}");
         if signer_kind(&own) != signer_want {
             wrong.push(format!("{name}: the signer: {own:?}, not {signer_want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every form in which a parent is read by its txid alone, and what makes
+/// the same payment judged: the parent's bytes, naming their proof, ahead of
+/// the transaction that spends them, whether or not the txid stands there
+/// too. A parent of 64 bytes is proven by no path, so it is judged where its
+/// own parents are there as well. Bytes after the spender are read in time
+/// only where no txid of the parent stands ahead of them.
+#[test]
+fn a_parent_read_by_its_id_alone_and_what_makes_the_payment_judged() {
+    let over = paying(&[([0xA7; 32], 0, &[])], SATS, ANY_ERA);
+    let parent = paying(&[(id(&over), 0, &[])], SATS, ANY_ERA);
+    let short = paying(&[(id(&over), 0, &[])], SATS, ANY_ERA_4);
+    assert_eq!(short.len(), 64);
+    let mut wrong = Vec::new();
+    for (size, parent) in [("ordinary", &parent), ("64 bytes", &short)] {
+        let subject = paying(&[(id(parent), 0, &[])], SATS - 1, ANY_ERA);
+        let entry = |name: &str| match name {
+            "id" => Entry::TxidOnly(id(parent)),
+            "named" => Entry::Proven(0, parent.clone()),
+            "unnamed" => Entry::Raw(parent.clone()),
+            "over" => Entry::Proven(1, over.clone()),
+            _ => Entry::Raw(subject.clone()),
+        };
+        // The entries in order; the answer for an ordinary parent, and for
+        // one of 64 bytes.
+        #[rustfmt::skip]
+        let rows: [(&[&str], &str, &str); 16] = [
+            (&["id", "S"], "not judged", "not judged"),
+            (&["S", "id"], "not judged", "not judged"),
+            (&["id", "unnamed", "S"], "not judged", "not judged"),
+            (&["unnamed", "id", "S"], "not judged", "not judged"),
+            (&["id", "S", "named"], "not judged", "not judged"),
+            (&["S", "id", "named"], "not judged", "not judged"),
+            (&["id", "S", "over", "unnamed"], "not judged", "not judged"),
+            (&["id", "unnamed", "S", "over"], "not judged", "not judged"),
+            (&["id", "named", "S"], "taken", "not judged"),
+            (&["named", "id", "S"], "taken", "not judged"),
+            (&["named", "S"], "taken", "form"),
+            (&["S", "named"], "taken", "form"),
+            (&["over", "named", "S"], "taken", "taken"),
+            (&["id", "over", "named", "S"], "taken", "taken"),
+            (&["id", "over", "unnamed", "S"], "taken", "taken"),
+            (&["over", "unnamed", "S"], "taken", "taken"),
+        ];
+        for (names, ordinary, sixty_four) in rows {
+            let want = if parent.len() == 64 {
+                sixty_four
+            } else {
+                ordinary
+            };
+            let entries: Vec<Entry> = names.iter().map(|n| entry(n)).collect();
+            let mut bumps = vec![bump_of(950_001, id(parent))];
+            if names.contains(&"over") {
+                bumps.push(bump_of(950_000, id(&over)));
+            }
+            let bytes = atomic(id(&subject), &beef(V2, &bumps, &entries));
+            for (door, a) in doors_of(&bytes, &EveryRoot, Some(NOW)) {
+                println!("{size}, {names:?}: {door}: {}", a.short());
+                let got = match &a {
+                    A::Taken => "taken",
+                    A::Typed {
+                        code,
+                        cause,
+                        input: Some(0),
+                        txid,
+                    } if code == "ERR_NOT_JUDGED"
+                        && cause == "other"
+                        && *txid == display(&id(&subject)) =>
+                    {
+                        "not judged"
+                    }
+                    A::Typed { .. } => "another answer",
+                    A::Form(_) => "form",
+                };
+                if got != want {
+                    wrong.push(format!(
+                        "{size}, {names:?}: {door}: {}, not {want}",
+                        a.short()
+                    ));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

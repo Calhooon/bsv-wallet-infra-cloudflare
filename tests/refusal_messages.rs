@@ -161,6 +161,28 @@ fn two_coins(sats: u64, lock: &[u8]) -> Vec<u8> {
     atomic_of((bumps, entries, subject))
 }
 
+/// The ordinary payment, and a transaction it does not rest on that spends
+/// the coin it spends, written ahead of the subject.
+fn beside_a_stranger() -> Vec<u8> {
+    let (bumps, mut entries, subject) = parts_of(&ordinary());
+    let coin = txid_of(&entries[0]);
+    entries.push(Entry::Raw(raw_tx(
+        &[(coin, 0)],
+        FINAL,
+        &[(800, OP_TRUE)],
+        0,
+    )));
+    atomic_of((bumps, entries, subject))
+}
+
+/// The txid of an entry written with its bytes.
+fn txid_of(entry: &Entry) -> [u8; 32] {
+    match entry {
+        Entry::Proven(_, raw) | Entry::Raw(raw) => id(raw),
+        Entry::TxidOnly(txid) => *txid,
+    }
+}
+
 /// `processAction`'s refusal of `p` before it is sent, its stored input BEEF
 /// carrying what the payment carries.
 fn before_a_send(p: &Payment) -> (&'static str, Error) {
@@ -410,6 +432,24 @@ fn the_messages_in_this_table_are_pinned() {
     ] {
         met.push(before_a_send(&p));
     }
+    // One input past the transaction's bound: its coin is read in two eras.
+    met.extend(refusals(
+        &Payment {
+            proven: 700_000,
+            unproven: true,
+            coin: element(3_999_900, 300),
+            ..ordinary()
+        },
+        tip,
+    ));
+    met.extend(refusals_of(&beside_a_stranger(), tip));
+    // No root checked, and the eras read the coin differently.
+    met.push(unchecked(&Payment {
+        proven: 700_000,
+        unproven: true,
+        coin: NEWER_ONLY.to_vec(),
+        ..ordinary()
+    }));
     let table: &[(&str, &str, &str, &str)] = &[
         ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
         ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 162: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
@@ -445,10 +485,10 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_TX_REFUSED", "", "both", "Transaction {t} was refused at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
         ("ERR_TX_REFUSED", "", "both", "The sending of transaction {t} was ended here before the network was known to take it. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
         ("ERR_TX_REFUSED", "", "both", "Transaction {t} is not taken at this time, and this answer carries no reason. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
-        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the input's parent is read by its id alone, with no bytes that name its proof: present the same payment again with that transaction's bytes in the bundle, naming its proof, and do not pay a second time)"),
-        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 122: input 0 of {t} is not judged (the input's parent is read by its id alone, with no bytes that name its proof: present the same payment again with that transaction's bytes in the bundle, naming its proof, and do not pay a second time); not judged invalid"),
-        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 1 of {t} is not judged (the transaction's inputs together exceeded transaction work budget 2147483648 units after 2399941810 units of work)"),
-        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 2115: input 1 of {t} is not judged (the transaction's inputs together exceeded transaction work budget 2147483648 units after 2399941810 units of work); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the input's parent was read by its id alone and the payment was not judged: present the same payment again with that parent's bytes, naming its proof, ahead of the transaction that spends it (for a parent of 64 bytes, its own ancestry too), and do not pay a second time)"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 122: input 0 of {t} is not judged (the input's parent was read by its id alone and the payment was not judged: present the same payment again with that parent's bytes, naming its proof, ahead of the transaction that spends it (for a parent of 64 bytes, its own ancestry too), and do not pay a second time); not judged invalid"),
+        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 1 of {t} is not judged (judging the transaction exceeded its work budget of 2147483648 units after 2399941810 units)"),
+        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 2115: input 1 of {t} is not judged (judging the transaction exceeded its work budget of 2147483648 units after 2399941810 units); not judged invalid"),
         ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 1 of {t} does not spend (the input's value, or the inputs' total with it, is more than 21,000,000 coins)"),
         ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 297: input 1 of {t} does not spend (the input's value, or the inputs' total with it, is more than 21,000,000 coins)"),
         ("ERR_PAYMENT_SIZE", "", "both", "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."),
@@ -456,6 +496,11 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_SPEND_REFUSED", "", "processAction", "processAction: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
         ("ERR_NOT_FINAL", "", "processAction", "processAction: {t} is not final for the next block (lock time 967897)"),
         ("ERR_IMMATURE_COINBASE", "", "processAction", "processAction: input 0 of {t} spends a coinbase of height 967798 not matured for the next block"),
+        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (judging the transaction exceeded its work budget of 2147483648 units after 2399941810 units)"),
+        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1133: input 0 of {t} is not judged (judging the transaction exceeded its work budget of 2147483648 units after 2399941810 units); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time)"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 224: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time); not judged invalid"),
+        ("ERR_NOT_JUDGED", "coinEraUnsettled", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined)"),
     ];
     let met: Vec<(String, String, &str, String)> = met
         .iter()
@@ -476,4 +521,25 @@ fn the_messages_in_this_table_are_pinned() {
         .map(|(m, row)| format!("met {m:?}\nnot {row:?}"))
         .collect();
     assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// A refusal that names no transaction carries no `txid`, never an empty
+/// one, and its words speak of the payment.
+#[test]
+fn a_refusal_that_names_no_transaction_carries_no_txid() {
+    let refusal = AtRestError::NotJudged {
+        offset: 0,
+        txid: String::new(),
+        input: None,
+        cause: "a cause".to_string(),
+        word: rust_wallet_infra::node_word::OTHER,
+    };
+    let data = refusal.wire_data().expect("a typed refusal");
+    assert_eq!(data["code"], "ERR_NOT_JUDGED");
+    assert_eq!(data["cause"], "other");
+    assert!(data.get("txid").is_none(), "{data}");
+    assert_eq!(
+        refusal.verdict_words(),
+        "the payment is not judged (a cause)"
+    );
 }
