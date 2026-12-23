@@ -22,11 +22,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   of `ERR_NOT_JUDGED`, `cause: "coinEraUnsettled"`, is this server's own
   sentence, as in 0.8.4, and says what the caller does: present the
   creator's proof, or the payment again once the creator is mined.
-- **`ERR_TX_REFUSED` has one message**, whatever `data.refusal` says: the
-  network's nodes refused the transaction at this time; the payment is on
-  record and may still be credited; present the same payment again, and do
-  not pay a second time. `data` is unchanged. The broadcaster's words stay on
-  the request and are not in the message.
+- **`ERR_TX_REFUSED`'s message says what holds for its `data.refusal`**: the
+  transaction is refused or ended on this server's record; and, for every
+  value, the payment is on record and may still be credited; present the same
+  payment again, and do not pay a second time. `data` is unchanged. The
+  broadcaster's words stay on the request and are not in the message.
 - **What each refusal of a payment means is stated once**, in the README:
   whether anything is stored when it is answered, and what the caller does.
 - **The monitor asks no explorer whether a coin was spent elsewhere.** A coin

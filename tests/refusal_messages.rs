@@ -352,8 +352,8 @@ fn every_typed_refusals_message_is_this_table() {
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: input 1 of {t} is not judged (the coin's output is not in the payment); not judged invalid"),
         ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
         ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
-        ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
-        ("ERR_TX_REFUSED", "", "both", "The network's nodes refused transaction {t} at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
+        ("ERR_TX_REFUSED", "", "both", "The sending of transaction {t} was ended here before the network was known to take it. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
+        ("ERR_TX_REFUSED", "", "both", "Transaction {t} is not taken at this time, and no reason is on record. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
     ];
     let met: Vec<(String, String, &str, String)> = met
         .iter()

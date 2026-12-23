@@ -310,8 +310,10 @@ try {
     return { atomic, subject, t: txid(subject) }
   }
   const internalizeB = (n, atomic, index = 0) => rpcB('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'a payment', labels: [], seekPermission: false }])
-  // ERR_TX_REFUSED's message (word for word in tests/refusal_messages.rs).
+  // ERR_TX_REFUSED's messages (word for word in tests/refusal_messages.rs).
   const REFUSED = /^The network's nodes refused transaction [0-9a-f]{64} at this time\. /
+  const ABORTED = /^The sending of transaction [0-9a-f]{64} was ended here before the network was known to take it\. /
+  const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and no reason is on record\. /
   const refusalOf = async t => {
     const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
     const h = JSON.parse(r.history || '{}').refusal ?? null
@@ -475,19 +477,18 @@ try {
       } finally { arcade = 'accept' }
     })
   }
-  await check('v2 a payment whose maker aborted it: data.refusal aborted on both presentations', async () => {
+  await check('v2 a payment whose maker aborted it: data.refusal aborted and its message on both presentations', async () => {
     const n = 6503, { atomic, subject, t } = payment(n)
     await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
     await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", t, subject)
     const a = await w.rpc('abortAction', [{}, { reference: `held-${n}` }]); assert.ok(a.result, JSON.stringify(a))
-    for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), REFUSED)
+    for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), ABORTED)
   })
-  for (const [n, status, refusal] of [[6504, 'invalid', 'unrecorded'], [6505, 'doubleSpend', 'doubleSpend']]) {
-    await check(`v3 a request marked ${status} with no record of why: data.refusal ${refusal} on both presentations`, async () => {
+  for (const [n, status, refusal, message] of [[6504, 'invalid', 'unrecorded', UNRECORDED], [6505, 'doubleSpend', 'doubleSpend', REFUSED]]) {
+    await check(`v3 a request marked ${status} with no record of why: data.refusal ${refusal} and its message on both presentations`, async () => {
       const { atomic, subject, t } = payment(n)
       await w.exec('INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, ?)', t, subject, status)
-      refusedWith(await internalizeB(n, atomic), t, refusal)
-      refusedWith(await internalizeB(n, atomic), t, refusal)
+      for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, refusal), message)
     })
   }
   // Payments presented at rest (past the D1 line), the second source not knowing them: held.

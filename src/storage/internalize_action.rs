@@ -2385,15 +2385,25 @@ fn held_refusal_member(answer: &str) -> &'static str {
 }
 
 /// The answer of an internalizeAction whose transaction was refused, after
-/// the payment is stored: one message whatever `data.refusal` (`member`)
-/// says, since a caller does the same in each case. The words a broadcaster
-/// gave stay on the request.
+/// the payment is stored: the first sentence says what holds for its
+/// `data.refusal` (`member`); the second is the same for each, since a caller
+/// does the same in each case. The words a broadcaster gave stay on the
+/// request.
 pub fn tx_refused_error(txid: &str, member: &str) -> Error {
+    let what = match member {
+        "invalidTx" | "doubleSpend" => {
+            format!("The network's nodes refused transaction {txid} at this time.")
+        }
+        "aborted" => format!(
+            "The sending of transaction {txid} was ended here before the network was known to \
+             take it."
+        ),
+        _ => format!("Transaction {txid} is not taken at this time, and no reason is on record."),
+    };
     Error::Refused {
         message: format!(
-            "The network's nodes refused transaction {txid} at this time. The payment is on \
-             record and may still be credited: present the same payment again, and do not pay a \
-             second time."
+            "{what} The payment is on record and may still be credited: present the same \
+             payment again, and do not pay a second time."
         ),
         data: serde_json::json!({ "code": TX_REFUSED_CODE, "txid": txid, "refusal": member }),
     }

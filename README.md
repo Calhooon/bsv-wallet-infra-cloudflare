@@ -149,7 +149,7 @@ credited, the caller keeps it.
 | `ERR_NOT_FINAL` | nothing | Present the same payment again, never a new one. |
 | `ERR_IMMATURE_COINBASE` | nothing | Present the same payment again, never a new one. |
 | `ERR_NOT_JUDGED` | nothing | Present the same payment again, never a new one; `data.cause` says why it was not judged. |
-| `ERR_TX_REFUSED` | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
+| `ERR_TX_REFUSED` | the payment may be | The transaction is refused or ended on this server's record. Treat it as no answer: present the same payment again, and do not pay a second time. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
 
 The message of a typed refusal is part of the wire: it changes only with the
