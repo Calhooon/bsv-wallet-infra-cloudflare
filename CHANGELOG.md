@@ -20,21 +20,34 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - **bsv-rs's work charge also counts what a signature check reads**; a
   transaction past the work figure is `ERR_NOT_JUDGED`, `cause: "workBudget"`,
   as before.
-- **A payment this server did not judge is answered not judged.** An input
-  whose parent is read by its id alone, the parent's proof carried and no
-  bytes naming it, is `ERR_NOT_JUDGED`, `cause: "other"`, at both payment
-  doors, and the message says what the caller does: present the same payment
-  again with that transaction's bytes in the bundle, naming its proof, and do
-  not pay a second time.
-  `ERR_SPEND_REFUSED` is answered only where a script ran and failed or the
-  transaction breaks a rule of its own.
+- **A payment this server did not judge is answered not judged**,
+  `ERR_NOT_JUDGED`, `cause: "other"`, at both payment doors, nothing stored,
+  and the message says what the caller does:
+  - an input whose parent was read by its id alone, the parent's proof
+    carried: present the same payment again with that parent's bytes, naming
+    its proof, ahead of the transaction that spends it (for a parent of 64
+    bytes, its own ancestry too), and do not pay a second time;
+  - an output that is not there to spend, where a transaction the payment is
+    not seen to rest on takes it: present the same payment again without that
+    transaction, and do not pay a second time.
+- **An output that is not there refuses a payment only for what the payment
+  rests on**: `ERR_SPEND_REFUSED` where the subject or a transaction it rests
+  on names an output its parent does not have, or two of them spend one
+  output. What a payment rests on is read of a bundle of at most 32,768
+  transactions and inputs together, more than the default
+  `MAX_PAYMENT_BYTES` admits; past that, such a payment is not judged.
+  Otherwise `ERR_SPEND_REFUSED` is answered only where a script ran and
+  failed or a transaction breaks a rule of its own.
 - **The messages in the table of `tests/refusal_messages.rs` are pinned**:
   each is part of the wire, and changes only with that table and a line here.
-  `ERR_NOT_JUDGED` for a transaction's total work and `ERR_SPEND_REFUSED` for
-  an input value past the money range are this server's own sentences. So is
+  `ERR_NOT_JUDGED` for a transaction's total work, over one input or several,
+  and `ERR_SPEND_REFUSED` for an input value past the money range are this
+  server's own sentences. So is
   that of `ERR_NOT_JUDGED`, `cause: "coinEraUnsettled"`, as in 0.8.4, and it
   says what the caller does: present the creator's proof, or the payment
   again once the creator is mined.
+- **A refusal's `data.txid` names a transaction or is absent**, never an
+  empty string.
 - **`ERR_TX_REFUSED`'s message says what holds for its `data.refusal`**:
   "Transaction {txid} was refused at this time." (`invalidTx`,
   `doubleSpend`); "The sending of transaction {txid} was ended here before
@@ -73,7 +86,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   or not an entry names it.
 - **`CHAINTRACKS_URL` in `wrangler.toml` and `wrangler.arcade-stage.toml` is a
   placeholder**: an operator sets its header service's URL there before a
-  deploy.
+  deploy. With no header service of its own the server asks WhatsOnChain for
+  each proof's root and has no mining tip.
 
 ### Tests
 
@@ -99,7 +113,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - `tests/every_form.rs`, `tests/worker_coin_era.mjs`,
   `tests/worker_tracker_rule.mjs`: a parent given by its txid alone. Neither
   payment door judges it, and nothing is written; an own action is ended only
-  where a reading refuses it, so one over such a parent is sent.
+  where a reading refuses it, so one over such a parent is sent. Each form in
+  which a parent is read so, and what makes the same payment judged.
+- `tests/every_form.rs`, `tests/worker_coin_era.mjs` (section 15): an output
+  that is not there to spend, taken by what the payment rests on and by what
+  it does not, the first in every order of the entries.
 
 ## 0.8.4, 2026-12-17: every payment door judges a payment under the node's word at the mining tip
 
