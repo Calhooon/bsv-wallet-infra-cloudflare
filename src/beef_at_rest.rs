@@ -1334,10 +1334,12 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     /// to what the payment rests on ([`RestsOn`]): the refusal where the
     /// subject can never be mined as it is, else not judged. The verifier
     /// stops at the first spend it cannot make, so the rest of the bundle is
-    /// read here first, for what each transaction spends alone: the answer is
-    /// one whatever the order of the entries and the size of the chunks.
-    /// Where the rest cannot be read, or passes the bound, what was read
-    /// decides, and what it does not show is not judged.
+    /// read here first, for what each transaction spends alone. Each set of
+    /// `a_payment_is_refused_an_output_only_for_what_it_rests_on`
+    /// (`tests/every_form.rs`) has one answer in every order of its entries,
+    /// in chunks of 64 KiB and of 13 bytes. Where the rest cannot be read,
+    /// what was read decides, and what it does not show is not judged; past
+    /// the bound nothing is held, and the payment is not judged.
     async fn output_not_there(&mut self, refused: AtRestError) -> AtRestError
     where
         S: AsyncByteSource,
