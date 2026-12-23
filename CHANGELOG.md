@@ -21,10 +21,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   transaction past the work figure is `ERR_NOT_JUDGED`, `cause: "workBudget"`,
   as before.
 - **A payment this server did not judge is answered not judged.** An input
-  whose parent the payment gives by its id alone, the parent's proof carried,
-  is `ERR_NOT_JUDGED`, `cause: "other"`, at both payment doors, and the
-  message says what the caller does: present the same payment again with that
-  transaction's bytes in it, and do not pay a second time.
+  whose parent is read by its id alone, the parent's proof carried and no
+  bytes naming it, is `ERR_NOT_JUDGED`, `cause: "other"`, at both payment
+  doors, and the message says what the caller does: present the same payment
+  again with that transaction's bytes in the bundle, naming its proof, and do
+  not pay a second time.
   `ERR_SPEND_REFUSED` is answered only where a script ran and failed or the
   transaction breaks a rule of its own.
 - **The messages in the table of `tests/refusal_messages.rs` are pinned**:

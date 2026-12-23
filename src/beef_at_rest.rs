@@ -343,11 +343,13 @@ pub const NOT_PLACED_TEXT: &str =
 /// What a refusal says (`cause` `other`) of an input whose coin the walk does
 /// not hold.
 pub const COIN_NOT_CARRIED_TEXT: &str = "the coin's output is not in the payment";
-/// What a refusal says (`cause` `other`) of an input whose parent the payment
-/// gives by its id alone, the parent's proof carried: no script is run.
+/// What a refusal says (`cause` `other`) of an input whose parent is read by
+/// its id alone, the parent's proof carried and no bytes naming it (none are
+/// given, or an entry of them does not name it): no script is run.
 pub const PARENT_BY_ID_ALONE_TEXT: &str =
-    "the input's parent is given by its id alone, without its bytes: present the same payment \
-     again with that transaction's bytes in it, and do not pay a second time";
+    "the input's parent is read by its id alone, with no bytes that name its proof: present the \
+     same payment again with that transaction's bytes in the bundle, naming its proof, and do \
+     not pay a second time";
 /// What a refusal says of an input whose value, or the inputs' total with
 /// it, passes the money range: this server's sentence, never the library's.
 pub const INPUT_VALUE_TEXT: &str =
@@ -1643,7 +1645,7 @@ async fn judge_with<S: AsyncByteSource>(
                 _ => why.to_string(),
             },
         }),
-        // The parent's output is not in the payment, so no script is run.
+        // No output of the parent is read, so no script is run.
         Verdict::SpendRefused {
             offset,
             txid,

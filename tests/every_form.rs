@@ -1761,9 +1761,10 @@ fn paying(inputs: &[([u8; 32], u32, &[u8])], sats: u64, lock: &[u8]) -> Vec<u8> 
 /// door takes it, whatever its unlocking script and whether or not a proof
 /// is carried: `ERR_NOT_JUDGED`, `other`, at the input where a proof of the
 /// txid is carried, a refusal of the form where none is. The signer does not
-/// judge it. With the parent's bytes beside the txid, in either order, the
-/// doors judge the spend; the signer judges it where the entry it keeps is
-/// the bytes naming their proof. (The parent's lock is `OP_2 OP_EQUAL`; `OP_2`
+/// judge it. With the parent's bytes naming their proof beside the txid, in
+/// either order, the doors judge the spend; bytes that do not name it leave
+/// the parent read by its txid, not judged. The signer judges it where the
+/// entry it keeps is the bytes naming their proof. (The parent's lock is `OP_2 OP_EQUAL`; `OP_2`
 /// unlocks it, `OP_3` does not.)
 #[test]
 fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_parent_by_id_alone() {
@@ -1800,7 +1801,8 @@ fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_pa
         ("the id then the bytes, valid", known, good, true, vec![alone(), named()], "taken", "taken"),
         ("the id then the bytes, invalid", known, bad, true, vec![alone(), named()], "refused", "refused"),
         ("the bytes then the id, invalid", known, bad, true, vec![named(), alone()], "refused", "not judged"),
-        ("the id then the bytes unnamed, invalid", known, bad, true, vec![alone(), bare()], "refused", "not judged"),
+        ("the id then the bytes unnamed, invalid", known, bad, true, vec![alone(), bare()], "not judged", "not judged"),
+        ("the id then the bytes unnamed, valid", known, good, true, vec![alone(), bare()], "not judged", "not judged"),
     ];
     let mut wrong = Vec::new();
     for (name, prev, unlock, proven, entries, door_want, signer_want) in rows {
