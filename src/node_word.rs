@@ -56,11 +56,12 @@ use crate::services::chaintracker::{HeaderService, TipHeaders, MEDIAN_SPAN};
 pub const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
 
 /// The work figure, in the library's units (`Spend::work_spent`: one per
-/// opcode reached, plus each byte fed to a hash): 2^31 units. It is a figure
-/// of this stack's, not a constant of the node's: it is anchored on the
-/// node's own bound for validating a non-standard transaction. It holds at
-/// the doors for one input and for one transaction's total alike, so it is
-/// one figure, named once and used for both bounds of
+/// opcode reached, plus each byte fed to a hash, plus each byte a signature
+/// check reads): 2^31 units. It is a figure of this stack's, not a constant
+/// of the node's: it is anchored on the node's own bound for validating a
+/// non-standard transaction. It holds at the doors for one input and for one
+/// transaction's total alike, so it is one figure, named once and used for
+/// both bounds of
 /// [`SCRIPT_WORK_BUDGET`]: the two cannot drift apart.
 pub const SCRIPT_WORK_FIGURE: u64 = 1 << 31;
 
@@ -457,9 +458,9 @@ pub const NEEDS_TIP: &str = "needsTip";
 pub const OTHER: &str = "other";
 
 impl NotJudged {
-    /// The library's cause, with its word. An unsettled era's text is this
-    /// server's sentence, which says what the caller does; any other cause's
-    /// is the library's, pinned by `tests/refusal_messages.rs`.
+    /// The library's cause, with its word. The text of an unsettled era and
+    /// of a transaction's total work is this server's sentence; any other
+    /// cause's is the library's.
     #[must_use]
     pub fn of(cause: &NotJudgedCause) -> Self {
         let word = match cause {
@@ -476,10 +477,15 @@ impl NotJudged {
         };
         Self {
             cause: word,
-            detail: if word == crate::coin_era::COIN_ERA_UNSETTLED {
-                crate::coin_era::COIN_ERA_UNSETTLED_TEXT.to_string()
-            } else {
-                cause.to_string()
+            detail: match cause {
+                NotJudgedCause::CoinEraUnsettled { .. } => {
+                    crate::coin_era::COIN_ERA_UNSETTLED_TEXT.to_string()
+                }
+                NotJudgedCause::TransactionWorkBudgetExceeded { limit, total, .. } => format!(
+                    "the transaction's inputs together exceeded transaction work budget {limit} \
+                     units after {total} units of work"
+                ),
+                _ => cause.to_string(),
             },
         }
     }

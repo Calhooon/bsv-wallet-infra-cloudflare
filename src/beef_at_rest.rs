@@ -37,7 +37,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 
-use bsv_sdk::script::NotJudgedCause;
 use bsv_sdk::transaction::beef_stream::SpendRefusal;
 use bsv_sdk::transaction::beef_stream::{
     display_hex, AsyncVerifyError, ChainTip, Hash32, Step, TxBody,
@@ -293,9 +292,10 @@ pub enum AtRestError {
         check: String,
     },
     /// The library declines to judge a spend (a budget passed, a coin or a
-    /// spend before Genesis, a verdict this build does not name). Never a
-    /// verdict on the bytes; refused, and nothing is written. `word` is the
-    /// cause's word on the wire (`crate::node_word::NotJudged`).
+    /// spend before Genesis, a parent given by its id alone, a verdict this
+    /// build does not name). Never a verdict on the bytes; refused, and
+    /// nothing is written. `word` is the cause's word on the wire
+    /// (`crate::node_word::NotJudged`).
     NotJudged {
         offset: u64,
         txid: String,
@@ -317,7 +317,8 @@ pub enum AtRestError {
 
 /// `data.code` of a payment whose spend the node's word refuses: a script
 /// fails, or the spend breaks the transaction's own rule (it pays a P2SH
-/// output, creates value, spends an output twice or one not there).
+/// output, creates value, spends an output twice or one not there, or
+/// spends more than the money range). Never a spend not judged.
 pub const SPEND_REFUSED_CODE: &str = "ERR_SPEND_REFUSED";
 /// `data.code` of a payment not final for the next block under the mining
 /// tip; `data.lockTime` is its lock time.
@@ -327,7 +328,7 @@ pub const NOT_FINAL_CODE: &str = "ERR_NOT_FINAL";
 pub const IMMATURE_COINBASE_CODE: &str = "ERR_IMMATURE_COINBASE";
 /// `data.code` of a payment whose spend this server did not judge (a coin or
 /// a spend before Genesis, a budget passed, a check only a mining tip
-/// answers); `data.cause` says which.
+/// answers, a parent given without its bytes); `data.cause` says which.
 pub const NOT_JUDGED_CODE: &str = "ERR_NOT_JUDGED";
 
 /// What a refusal says (`cause` `other`) where the walk of the payment did
@@ -342,6 +343,15 @@ pub const NOT_PLACED_TEXT: &str =
 /// What a refusal says (`cause` `other`) of an input whose coin the walk does
 /// not hold.
 pub const COIN_NOT_CARRIED_TEXT: &str = "the coin's output is not in the payment";
+/// What a refusal says (`cause` `other`) of an input whose parent the payment
+/// gives by its id alone, the parent's proof carried: no script is run.
+pub const PARENT_BY_ID_ALONE_TEXT: &str =
+    "the input's parent is given by its id alone, without its bytes: present the same payment \
+     again with that transaction's bytes in it, and do not pay a second time";
+/// What a refusal says of an input whose value, or the inputs' total with
+/// it, passes the money range: this server's sentence, never the library's.
+pub const INPUT_VALUE_TEXT: &str =
+    "the input's value, or the inputs' total with it, is more than 21,000,000 coins";
 
 impl AtRestError {
     /// The refusal's reason with its data, when it is a refusal of the bytes.
@@ -1566,7 +1576,8 @@ impl ChainTracker for WhileStreaming {
 /// transaction the BEEF does not prove is run, each input once, and one it
 /// proves is not (its roots are handed back). A spend the word refuses is
 /// [`AtRestError::SpendRefused`]; one the library does not judge (a budget
-/// passed, a coin or a spend before Genesis) is [`AtRestError::NotJudged`];
+/// passed, a coin or a spend before Genesis, a parent given by its id alone,
+/// a refusal this build does not name) is [`AtRestError::NotJudged`];
 /// a lock time the tip has not passed is [`AtRestError::NotFinal`], a
 /// coinbase not matured [`AtRestError::ImmatureCoinbase`]; a check only a
 /// mining tip answers, with none given, is [`AtRestError::Unverifiable`].
@@ -1628,12 +1639,22 @@ async fn judge_with<S: AsyncByteSource>(
                 _ => node_word::OTHER,
             },
             cause: match &why {
-                SpendRefusal::NotJudged {
-                    cause: cause @ NotJudgedCause::CoinEraUnsettled { .. },
-                    ..
-                } => node_word::NotJudged::of(cause).detail,
+                SpendRefusal::NotJudged { cause, .. } => node_word::NotJudged::of(cause).detail,
                 _ => why.to_string(),
             },
+        }),
+        // The parent's output is not in the payment, so no script is run.
+        Verdict::SpendRefused {
+            offset,
+            txid,
+            input,
+            why: SpendRefusal::ParentIsTxidOnly,
+        } => Err(AtRestError::NotJudged {
+            offset,
+            txid: display_hex(&txid),
+            input,
+            cause: PARENT_BY_ID_ALONE_TEXT.to_string(),
+            word: node_word::OTHER,
         }),
         // Not final, or a coinbase not matured, under the tip: each its own
         // word, never "the script failed".
@@ -1658,17 +1679,27 @@ async fn judge_with<S: AsyncByteSource>(
             input,
             coinbase_height: height,
         }),
+        // Each refusal that is a judgment, by name: a script that failed, or
+        // the transaction's own rule. One a later release adds is not one.
         Verdict::SpendRefused {
             offset,
             txid,
             input,
-            why,
+            why:
+                why @ (SpendRefusal::Script(_)
+                | SpendRefusal::OutputNotAvailable { .. }
+                | SpendRefusal::CreatesValue
+                | SpendRefusal::InputValueOutOfRange
+                | SpendRefusal::P2shOutput { .. }),
         } => Err(AtRestError::SpendRefused {
             offset,
             txid: display_hex(&txid),
             input,
             script: matches!(why, SpendRefusal::Script(_)),
-            why: format!("{why:?}"),
+            why: match why {
+                SpendRefusal::InputValueOutOfRange => INPUT_VALUE_TEXT.to_string(),
+                why => format!("{why:?}"),
+            },
         }),
         Verdict::NotJudged {
             offset,
