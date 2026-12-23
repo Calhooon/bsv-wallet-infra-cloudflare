@@ -482,8 +482,8 @@ impl NotJudged {
                     crate::coin_era::COIN_ERA_UNSETTLED_TEXT.to_string()
                 }
                 NotJudgedCause::TransactionWorkBudgetExceeded { limit, total, .. } => format!(
-                    "judging the transaction exceeded its work budget of {limit} units after \
-                     {total} units"
+                    "judging the transaction exceeded transaction work budget {limit} units \
+                     after {total} units of work"
                 ),
                 _ => cause.to_string(),
             },

@@ -680,6 +680,12 @@ struct Walked {
 /// little beside what the verifier holds of a payment that passes it.
 const RESTS_ON_BOUND: usize = 32_768;
 
+/// An output: its transaction and its index.
+type Outpoint = (Hash32, u32);
+
+/// How many outputs a transaction has, and what its inputs spend.
+type Spends<'a> = (usize, &'a [Outpoint]);
+
 /// What each transaction read so far spends, whatever its place or its proof:
 /// from it, what the subject rests on (itself, and each transaction of the
 /// bundle its inputs reach). An output that is not there to spend refuses a
@@ -690,7 +696,7 @@ struct RestsOn {
     /// Each transaction, how many outputs it has, and where its inputs end in
     /// `spends`.
     txs: Vec<(Hash32, usize, usize)>,
-    spends: Vec<(Hash32, u32)>,
+    spends: Vec<Outpoint>,
     /// The bundle passed [`RESTS_ON_BOUND`]: nothing is held, and no payment
     /// is seen to rest on anything.
     past: bool,
@@ -719,7 +725,7 @@ impl RestsOn {
     /// the bundle only adds to this: a true answer stands whatever follows.
     fn never_mined(&self, subject: Hash32, txid: Hash32, vin: u32) -> bool {
         let mut from = 0;
-        let mut read: HashMap<Hash32, (usize, &[(Hash32, u32)])> = HashMap::new();
+        let mut read: HashMap<Hash32, Spends<'_>> = HashMap::new();
         for (txid, outputs, to) in &self.txs {
             read.insert(*txid, (*outputs, &self.spends[from..*to]));
             from = *to;
