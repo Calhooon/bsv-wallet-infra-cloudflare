@@ -4,6 +4,39 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.6, 2026-12-24: each call acts on the caller's own rows
+
+### What each method answers
+
+- **`abortAction`** ends a transaction that the caller alone holds here. One
+  that another user of this server also holds, its row not failed, is refused,
+  `-32602`, and nothing is written: "Cannot abort: transaction {txid} has been
+  handed on and may still be sent".
+- **`processAction`** takes a signed transaction that spends the inputs of its
+  own action, each once, and no other. Any other is refused, `-32602`, "rawTx
+  inputs not equal to the inputs of the action.", with nothing written, and
+  the action can still be signed.
+- **`processAction`** moves the broadcast request of a transaction that
+  another user also holds only forward, and keeps the input BEEF the request
+  stores. A completed request stays completed.
+- **`relinquishCertificate`** by `certificateId` acts only on the caller's own
+  certificates: `1` for one relinquished, `0` for any other number.
+- **`findProvenTxReqs`**: `inputBeef` is answered to the user whose
+  `processAction` made the request, and to a user who alone holds the
+  transaction; otherwise `null`.
+- **`internalizeAction`** of a payment presented again, with no broadcast
+  request standing, offers the caller's own outputs when the send is taken.
+
+### Tests
+
+- `tests/worker_two_users.mjs`: two users of one store, through the compiled
+  Worker; each property above, every row of the other user as it was, and
+  each user's calls on its own rows served.
+- `src/storage/relinquish_rows.rs`: a certificate id finds the caller's own
+  row alone.
+- `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have
+  their rows.
+
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 
 ### The key library and the work budget
