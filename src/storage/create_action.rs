@@ -19,10 +19,10 @@ use crate::types::{
     StorageProvidedBy,
 };
 use bsv_sdk::transaction::{Beef, MerklePath, Txid};
-use bsv_sdk::wallet::CreateActionArgs;
+use bsv_sdk::wallet::{CreateActionArgs, CreateActionInput, Outpoint};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::StorageD1;
 
@@ -185,6 +185,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let version = args.version.unwrap_or(1);
         let lock_time = args.lock_time.unwrap_or(0);
         let is_no_send = options.no_send.unwrap_or(false);
+        // The unlocking script length counted, and answered, for each input:
+        // a named input's as given, `P2PKH_UNLOCK_LEN` for one given none and
+        // for each coin added below.
+        let named_unlocks: Vec<u64> = user_inputs
+            .iter()
+            .map(|i| {
+                i.unlocking_script_length
+                    .map_or(P2PKH_UNLOCK_LEN, u64::from)
+            })
+            .collect();
 
         if outputs.is_empty() {
             return Err(Error::ValidationError(
@@ -220,7 +230,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
             if all_found {
                 let total_output_sats: u64 = outputs.iter().map(|o| o.satoshis).sum();
-                let est_size = estimate_tx_size(user_inputs.len(), outputs.len() + 1, &outputs);
+                let est_size = estimated_size(&named_unlocks, outputs.len() + 1, &outputs);
                 let est_fee = ceiling_div(est_size * FEE_RATE, 1000);
                 if named_sats < total_output_sats + est_fee {
                     return Err(named_inputs_short(named_sats, total_output_sats, est_fee));
@@ -233,6 +243,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // =====================================================================
         let basket = self.find_or_create_default_basket(user_id).await?;
         let basket_id = basket.basket_id;
+
+        // `options.noSendChange`, read of an action that is not sent, as the
+        // reference reads it (`createAction.ts:1118-1156` at ts-stack
+        // 57c5f13); refused before the action's record is written.
+        let mut no_send_change = match &options.no_send_change {
+            Some(named) if is_no_send && !named.is_empty() => {
+                self.no_send_change_coins(user_id, basket_id, named, &user_inputs)
+                    .await?
+            }
+            _ => Vec::new(),
+        };
 
         // =====================================================================
         // Step 3: Generate reference and derivation prefix
@@ -310,7 +331,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 let vout_val: i64 = txid_hex[dot + 1..].parse().unwrap_or(0);
 
                 let rows: Vec<UtxoRow> = Query::new(
-                    r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?
+                    r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?,
+                                          spending_description = ?
                        WHERE output_id = (
                            SELECT o.output_id FROM outputs o
                            JOIN transactions t ON o.transaction_id = t.transaction_id
@@ -325,6 +347,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 )
                 .bind(tx_id)
                 .bind(now)
+                .bind(ui.input_description.as_str())
                 .bind(user_id)
                 .bind(txid_str)
                 .bind(vout_val)
@@ -333,16 +356,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
                 match rows.into_iter().next() {
                     Some(row) => {
-                        let ci = AllocatedInput {
-                            output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
-                            satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
-                            txid: row.txid.unwrap_or_default(),
-                            vout: row.vout.map(|v| v as u32).unwrap_or(0),
-                            locking_script_hex: row.locking_script.unwrap_or_default(),
-                            derivation_prefix: row.derivation_prefix,
-                            derivation_suffix: row.derivation_suffix,
-                            sender_identity_key: row.sender_identity_key,
-                        };
+                        let ci = self.allocated_input(row).await?;
                         input_txids.push(ci.txid.clone());
                         allocated_inputs.push(ci);
                     }
@@ -374,12 +388,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
 
             // =====================================================================
-            // Step 7b: Auto-select more inputs if needed to cover outputs + fees
+            // Step 7b: Add inputs while the outputs + fees are not covered: the
+            // coins `options.noSendChange` names, the last named first (the
+            // reference's order, `createAction.ts:1346-1355` at ts-stack
+            // 57c5f13), then the server's own selection
             // =====================================================================
+            let mut unlocks = named_unlocks;
             loop {
-                let n_inputs = allocated_inputs.len();
                 let n_outputs = outputs.len() + 1; // +1 for change output
-                let est_size = estimate_tx_size(n_inputs, n_outputs, &outputs);
+                let est_size = estimated_size(&unlocks, n_outputs, &outputs);
                 let est_fee = ceiling_div(est_size * FEE_RATE, 1000);
 
                 let total_available: u64 = allocated_inputs.iter().map(|i| i.satoshis).sum();
@@ -400,14 +417,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
                 // Need more — select the best-fit change UTXO
                 let target = total_output_sats + est_fee - total_available;
-                let allocated = self
-                    .allocate_change_input(user_id, basket_id, tx_id, target)
-                    .await?;
+                let allocated = match no_send_change.pop() {
+                    Some(coin) => Some(self.claim_no_send_change(user_id, tx_id, coin).await?),
+                    None => {
+                        self.allocate_change_input(user_id, basket_id, tx_id, target)
+                            .await?
+                    }
+                };
 
                 match allocated {
                     Some(ci) => {
                         input_txids.push(ci.txid.clone());
                         allocated_inputs.push(ci);
+                        unlocks.push(P2PKH_UNLOCK_LEN);
                     }
                     None => {
                         // No more UTXOs available — fail (abort handled by outer match)
@@ -425,9 +447,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // =====================================================================
             // Step 8: Final fee and change calculation
             // =====================================================================
-            let n_inputs = allocated_inputs.len();
             let n_outputs = outputs.len() + 1; // +1 for change
-            let final_size = estimate_tx_size(n_inputs, n_outputs, &outputs);
+            let final_size = estimated_size(&unlocks, n_outputs, &outputs);
             let final_fee = ceiling_div(final_size * FEE_RATE, 1000);
 
             let total_available: u64 = allocated_inputs.iter().map(|i| i.satoshis).sum();
@@ -639,7 +660,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // =====================================================================
             let mut result_inputs: Vec<StorageCreateTransactionInput> = Vec::new();
 
-            for (i, ci) in allocated_inputs.iter().enumerate() {
+            // The named inputs come first, in the caller's order.
+            for (i, (ci, unlock)) in allocated_inputs.iter().zip(&unlocks).enumerate() {
                 result_inputs.push(StorageCreateTransactionInput {
                     vin: i as u32,
                     source_txid: ci.txid.clone(),
@@ -647,10 +669,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     source_satoshis: ci.satoshis,
                     source_locking_script: ci.locking_script_hex.clone(),
                     source_transaction: None,
-                    unlocking_script_length: P2PKH_UNLOCK_LEN as u32,
+                    unlocking_script_length: *unlock as u32,
                     provided_by: StorageProvidedBy::Storage,
                     input_type: "P2PKH".to_string(),
-                    spending_description: None,
+                    spending_description: user_inputs
+                        .get(i)
+                        .map(|named| named.input_description.clone())
+                        .filter(|description| !description.is_empty()),
                     derivation_prefix: ci.derivation_prefix.clone(),
                     derivation_suffix: ci.derivation_suffix.clone(),
                     sender_identity_key: ci.sender_identity_key.clone(),
@@ -764,7 +789,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // automatic release path; no cron needed). Explicitly-named inputs
         // (step 7a) bypass this gate — see the comment there.
         let rows: Vec<UtxoRow> = Query::new(
-            r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?
+            r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?,
+                                  spending_description = NULL
                WHERE output_id = (
                    SELECT o.output_id
                    FROM outputs o
@@ -794,17 +820,77 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         .await?;
 
         match rows.into_iter().next() {
-            Some(row) => Ok(Some(AllocatedInput {
-                output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
-                satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
-                txid: row.txid.unwrap_or_default(),
-                vout: row.vout.map(|v| v as u32).unwrap_or(0),
-                locking_script_hex: row.locking_script.unwrap_or_default(),
-                derivation_prefix: row.derivation_prefix,
-                derivation_suffix: row.derivation_suffix,
-                sender_identity_key: row.sender_identity_key,
-            })),
+            Some(row) => Ok(Some(self.allocated_input(row).await?)),
             None => Ok(None), // No available UTXOs
+        }
+    }
+
+    /// The input a locked row makes, its locking script whole: one the bucket
+    /// keeps is read from there.
+    async fn allocated_input(&self, row: UtxoRow) -> Result<AllocatedInput> {
+        let output_id = row.output_id.map(|v| v as i64).unwrap_or(0);
+        let script = self
+            .whole_scripts(vec![(output_id, row.locking_script)])
+            .await?;
+        Ok(AllocatedInput {
+            output_id,
+            satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
+            txid: row.txid.unwrap_or_default(),
+            vout: row.vout.map(|v| v as u32).unwrap_or(0),
+            locking_script_hex: script.into_iter().flatten().next().unwrap_or_default(),
+            derivation_prefix: row.derivation_prefix,
+            derivation_suffix: row.derivation_suffix,
+            sender_identity_key: row.sender_identity_key,
+        })
+    }
+
+    /// The coins `options.noSendChange` names, in its order, each held to the
+    /// reference's conditions ([`NO_SEND_CHANGE_SQL`]) and named once: not
+    /// twice there, nor there and in `inputs`. Nothing is written.
+    async fn no_send_change_coins(
+        &self,
+        user_id: i64,
+        basket_id: i64,
+        named: &[Outpoint],
+        inputs: &[CreateActionInput],
+    ) -> Result<Vec<NoSendCoin>> {
+        let txids: Vec<serde_json::Value> =
+            named.iter().map(|o| o.txid.to_string().into()).collect();
+        let rows: Vec<NoSendChangeRow> = Query::new(NO_SEND_CHANGE_SQL)
+            .bind(user_id)
+            .bind(basket_id)
+            .bind(serde_json::Value::Array(txids).to_string())
+            .fetch_all(self.db)
+            .await?;
+        let inputs: Vec<String> = inputs.iter().map(|i| i.outpoint.to_string()).collect();
+        let named: Vec<String> = named.iter().map(Outpoint::to_string).collect();
+        judge_no_send_change(&named, &inputs, rows)
+    }
+
+    /// Lock one coin of `options.noSendChange` for the action, its conditions
+    /// held again by the statement that locks it. One taken since it was
+    /// judged is refused as the reference refuses it
+    /// (`createAction.ts:1699-1701` at ts-stack 57c5f13).
+    async fn claim_no_send_change(
+        &self,
+        user_id: i64,
+        tx_id: i64,
+        coin: NoSendCoin,
+    ) -> Result<AllocatedInput> {
+        let rows: Vec<UtxoRow> = Query::new(CLAIM_NO_SEND_CHANGE_SQL)
+            .bind(tx_id)
+            .bind(Utc::now())
+            .bind(coin.output_id)
+            .bind(user_id)
+            .fetch_all(self.db)
+            .await?;
+        match rows.into_iter().next() {
+            Some(row) => self.allocated_input(row).await,
+            None => Err(no_send_change_refused(
+                &coin.outpoint,
+                "taken",
+                "outputs that remain spendable during action planning",
+            )),
         }
     }
 
@@ -1856,6 +1942,103 @@ struct SatsRow {
     satoshis: Option<f64>,
 }
 
+/// The coins an action that is not sent may be given in
+/// `options.noSendChange`: the user's own, spendable and spent by nothing, of
+/// the change basket, worth something, and change the wallet signs for by
+/// BRC-29, as the reference's `isAutoSpendableChangeOutput`
+/// (`managedChange.ts:29-47`) and `validateNoSendChange`
+/// (`createAction.ts:1135-1141` at ts-stack 57c5f13) have it. A payment the
+/// wallet took in is the reference's `purpose: 'change'` and this server's
+/// `receive`. Its transaction is one this server spends from.
+/// Binds: user_id, basket_id, the txids as a JSON array.
+const NO_SEND_CHANGE_SQL: &str = "SELECT o.output_id, o.txid, o.vout FROM outputs o \
+     JOIN transactions t ON o.transaction_id = t.transaction_id \
+     WHERE o.user_id = ? AND o.basket_id = ? \
+       AND o.txid IN (SELECT value FROM json_each(?)) \
+       AND o.spendable = 1 AND o.spent_by IS NULL AND o.satoshis > 0 \
+       AND o.type = 'P2PKH' AND o.change = 1 AND o.provided_by = 'storage' \
+       AND o.purpose IN ('change', 'receive') \
+       AND o.derivation_prefix <> '' AND o.derivation_suffix <> '' \
+       AND t.status IN ('completed', 'unproven', 'nosend', 'sending')";
+
+/// Locks a coin [`NO_SEND_CHANGE_SQL`] gave, while it is still free and its
+/// transaction still one to spend from.
+/// Binds: transaction_id, updated_at, output_id, user_id.
+const CLAIM_NO_SEND_CHANGE_SQL: &str = "UPDATE outputs \
+     SET spendable = 0, spent_by = ?, updated_at = ?, spending_description = NULL \
+     WHERE output_id = ? AND user_id = ? AND spendable = 1 AND spent_by IS NULL \
+       AND transaction_id IN (SELECT transaction_id FROM transactions \
+         WHERE status IN ('completed', 'unproven', 'nosend', 'sending')) \
+     RETURNING output_id, satoshis, txid, vout, hex(locking_script) as locking_script, \
+               derivation_prefix, derivation_suffix, sender_identity_key";
+
+#[derive(Debug, Deserialize)]
+struct NoSendChangeRow {
+    output_id: Option<f64>,
+    txid: Option<String>,
+    vout: Option<f64>,
+}
+
+/// A coin of `options.noSendChange` that holds the conditions.
+#[derive(Debug, PartialEq, Eq)]
+struct NoSendCoin {
+    output_id: i64,
+    outpoint: String,
+}
+
+/// The coins `named`, in its order, from the `rows` that hold the conditions;
+/// the first that does not, or is named again, there or in `inputs`, refused.
+fn judge_no_send_change(
+    named: &[String],
+    inputs: &[String],
+    rows: Vec<NoSendChangeRow>,
+) -> Result<Vec<NoSendCoin>> {
+    let held: HashMap<String, i64> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let outpoint = format!("{}.{}", r.txid?, r.vout? as u32);
+            Some((outpoint, r.output_id? as i64))
+        })
+        .collect();
+    let mut seen: HashSet<&str> = inputs.iter().map(String::as_str).collect();
+    named
+        .iter()
+        .map(|outpoint| {
+            let Some(&output_id) = held.get(outpoint) else {
+                return Err(no_send_change_refused(
+                    outpoint,
+                    "notManagedChange",
+                    "wallet-managed BRC-29 change",
+                ));
+            };
+            if !seen.insert(outpoint) {
+                return Err(no_send_change_refused(
+                    outpoint,
+                    "duplicate",
+                    "unique. Duplicates are not allowed.",
+                ));
+            }
+            Ok(NoSendCoin {
+                output_id,
+                outpoint: outpoint.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The refusal of a coin of `options.noSendChange`: the reference's text, and
+/// the coin and why in `data`.
+fn no_send_change_refused(outpoint: &str, reason: &str, must_be: &str) -> Error {
+    Error::Refused {
+        message: format!("The noSendChange outpoint parameter must be {must_be}"),
+        data: serde_json::json!({
+            "code": "ERR_NO_SEND_CHANGE",
+            "outpoint": outpoint,
+            "reason": reason,
+        }),
+    }
+}
+
 /// `"<txid>.<vout>"` as step 7a reads it.
 fn split_outpoint(outpoint: &str) -> (String, i64) {
     let dot = outpoint.rfind('.').unwrap_or(0);
@@ -1993,18 +2176,21 @@ fn read_varint_at(data: &[u8], pos: usize) -> Option<(u64, usize)> {
 
 /// Estimate transaction size in bytes.
 ///
-/// Assumes P2PKH inputs (106-byte unlocking scripts) and variable-length outputs.
-fn estimate_tx_size(
-    n_inputs: usize,
+/// An input for each of `unlocks`, the length of its unlocking script, and
+/// variable-length outputs.
+fn estimated_size(
+    unlocks: &[u64],
     n_outputs: usize,
     user_outputs: &[bsv_sdk::wallet::CreateActionOutput],
 ) -> u64 {
     // Fixed: 4 (version) + varint(n_inputs) + varint(n_outputs) + 4 (locktime)
-    let fixed: u64 = 4 + varint_size(n_inputs as u64) + varint_size(n_outputs as u64) + 4;
+    let fixed: u64 = 4 + varint_size(unlocks.len() as u64) + varint_size(n_outputs as u64) + 4;
 
     // Inputs: 32 (txid) + 4 (vout) + varint(script_len) + script_len + 4 (sequence)
-    let input_size: u64 = 32 + 4 + varint_size(P2PKH_UNLOCK_LEN) + P2PKH_UNLOCK_LEN + 4;
-    let inputs_total: u64 = n_inputs as u64 * input_size;
+    let inputs_total: u64 = unlocks
+        .iter()
+        .map(|len| 32 + 4 + varint_size(*len) + len + 4)
+        .sum();
 
     // User outputs: 8 (satoshis) + varint(script_len) + script_len
     let user_outputs_total: u64 = user_outputs
@@ -2023,6 +2209,16 @@ fn estimate_tx_size(
     let change_total = n_change * change_output_size;
 
     fixed + inputs_total + user_outputs_total + change_total
+}
+
+/// [`estimated_size`] of `n_inputs` P2PKH inputs.
+#[cfg(test)]
+fn estimate_tx_size(
+    n_inputs: usize,
+    n_outputs: usize,
+    user_outputs: &[bsv_sdk::wallet::CreateActionOutput],
+) -> u64 {
+    estimated_size(&vec![P2PKH_UNLOCK_LEN; n_inputs], n_outputs, user_outputs)
 }
 
 /// VarInt encoding size.

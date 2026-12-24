@@ -1,9 +1,11 @@
 // The reference's own storage client against the compiled Worker: `StorageClient` from
-// @bsv/wallet-toolbox-client (the version ts-stack 57c5f13 publishes, 2.18.1) completes
-// makeAvailable, findOrInsertUser, internalizeAction, listOutputs, listActions, createAction,
+// @bsv/wallet-toolbox-client 2.19.1 over @bsv/sdk 3.2.0 (the versions ci.yml installs, with
+// miniflare 4.20260426.0) completes makeAvailable, findOrInsertUser, internalizeAction, listOutputs, listActions, createAction,
 // abortAction, processAction and destroy over its own BRC-31 AuthFetch, with arguments from
 // the SDK's own validators as a reference wallet sends them, and the transaction signed as
-// the reference's signer signs it (BRC-29 inputs, BRC-29 change). Beside them: getSettings,
+// the reference's signer signs it (BRC-29 inputs, BRC-29 change). It names an input, spends a
+// held action's change through `noSendChange`, and lists its outputs with their locking
+// scripts and with their transactions. Beside them: getSettings,
 // getCapabilities, migrate, insertCertificateAuth, relinquishCertificate, the error a
 // refusal decodes to, and findOrInsertUser under another identity.
 // Then the reference's own WALLET (`Wallet` over a `WalletStorageManager` holding one
@@ -19,7 +21,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
-const { AuthFetch, ProtoWallet, PrivateKey, KeyDeriver, Transaction, Script, P2PKH, Validation } = await import(process.env.BSV_SDK_MODULE)
+const { AuthFetch, ProtoWallet, PrivateKey, KeyDeriver, Transaction, Script, P2PKH, Validation, Beef } = await import(process.env.BSV_SDK_MODULE)
 const { StorageClient, Wallet, WalletStorageManager, ScriptTemplateBRC29 } = await import(process.env.REFERENCE_CLIENT_MODULE)
 const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
@@ -324,6 +326,72 @@ await check('listActions: both actions after the spend', async () => {
   return `${r.totalActions} actions`
 })
 
+const chainRoots = { isValidRootForHeight: async (root, height) => roots.get(height) === root, currentHeight: async () => HEIGHT + 10 }
+const listed = async args => client.listOutputs(state.auth, Validation.validateListOutputsArgs({ basket: 'default', limit: 1000, ...args }))
+
+await check('listOutputs with includeLockingScripts: each output\'s lockingScript', async () => {
+  const vargs = Validation.validateListOutputsArgs({ basket: 'default', include: 'locking scripts' })
+  assert.equal(vargs.includeLockingScripts, true); assert.equal(vargs.include, undefined)
+  const r = await listed({ include: 'locking scripts' })
+  assert.ok(r.outputs.length >= 1)
+  for (const o of r.outputs) {
+    const row = await db.prepare('SELECT hex(locking_script) AS script FROM outputs WHERE txid = ? AND vout = ?').bind(o.outpoint.txid, o.outpoint.vout).first()
+    assert.ok(row.script.length > 0); assert.equal(o.lockingScript?.toUpperCase(), row.script)
+  }
+  return `${r.outputs.length} outputs`
+})
+
+await check('listOutputs with includeTransactions: one BEEF that verifies and holds each output\'s transaction', async () => {
+  const vargs = Validation.validateListOutputsArgs({ basket: 'default', include: 'entire transactions' })
+  assert.equal(vargs.includeTransactions, true); assert.equal(vargs.include, undefined)
+  const r = await listed({ include: 'entire transactions' })
+  assert.ok(r.outputs.length >= 1); assert.ok(Array.isArray(r.BEEF), `members ${Object.keys(r)}`)
+  const beef = Beef.fromBinary(r.BEEF)
+  assert.equal(await beef.verify(chainRoots, false), true)
+  for (const o of r.outputs) assert.ok(beef.findTxid(o.outpoint.txid)?.tx?.outputs[o.outpoint.vout], JSON.stringify(o.outpoint))
+  return `${r.BEEF.length} bytes, ${beef.txs.length} transactions`
+})
+
+await check('createAction names an input by the object outpoint: it is the action\'s first, with the length and the description given', async () => {
+  const { outpoint } = (await listed({})).outputs.at(-1)
+  const vargs = Validation.validateCreateActionArgs({ ...pay(2), inputs: [{ outpoint: `${outpoint.txid}.${outpoint.vout}`, inputDescription: 'the input named', unlockingScriptLength: 107 }] })
+  assert.deepEqual(vargs.inputs[0].outpoint, outpoint)
+  const dcr = await client.createAction(state.auth, vargs)
+  try {
+    const input = dcr.inputs.find(i => i.vin === 0)
+    assert.deepEqual([input.sourceTxid, input.sourceVout], [outpoint.txid, outpoint.vout])
+    assert.equal(input.unlockingScriptLength, 107); assert.equal(input.spendingDescription, 'the input named')
+  } finally {
+    assert.equal((await client.abortAction(state.auth, Validation.validateAbortActionArgs({ reference: dcr.reference }))).aborted, true)
+  }
+  return `${outpoint.txid}.${outpoint.vout}`
+})
+
+// An action held (`noSend`), and a second that names the first's change in `noSendChange`.
+await check('createAction with noSend, then one whose noSendChange names its change: the second spends it', async () => {
+  const hold = async (n, noSendChange) => {
+    const vargs = Validation.validateCreateActionArgs({ ...pay(n), options: { noSend: true, noSendChange } })
+    assert.equal(vargs.isNoSend, true)
+    const dcr = await client.createAction(state.auth, vargs)
+    const tx = sign(dcr)
+    await tx.sign()
+    await client.processAction(state.auth, { isNewTx: true, isSendWith: false, isNoSend: true, isDelayed: vargs.isDelayed, reference: dcr.reference, txid: tx.id('hex'), rawTx: tx.toUint8Array(), sendWith: [] })
+    assert.equal((await db.prepare('SELECT status FROM transactions WHERE txid = ?').bind(tx.id('hex')).first()).status, 'nosend')
+    return { dcr, change: dcr.noSendChangeOutputVouts.map(vout => ({ txid: tx.id('hex'), vout })) }
+  }
+  const one = await hold(3, [])
+  assert.equal(one.change.length, 1)
+  const [{ txid: t, vout }] = one.change
+  // A coin that fits the second better: the one the server would choose for itself.
+  const fits = 1004 + 30
+  await db.prepare("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, script_length, spendable, change, derivation_prefix, derivation_suffix) SELECT user_id, transaction_id, basket_id, 99, ?, provided_by, purpose, type, txid, locking_script, script_length, 1, change, derivation_prefix, derivation_suffix FROM outputs WHERE txid = ? AND vout = ?").bind(fits, t, vout).run()
+  try {
+    const two = await hold(4, [`${t}.${vout}`])
+    assert.deepEqual(two.dcr.inputs.map(i => [i.sourceTxid, i.sourceVout]), [[t, vout]])
+  } finally { await db.prepare('DELETE FROM outputs WHERE txid = ? AND vout = 99').bind(t).run() }
+  return `spends ${t}.${vout}`
+})
+
 await check('getSettings: as makeAvailable', async () => {
   const s = await client.rpcCall('getSettings', [])
   assert.equal(s.chain, 'main'); assert.equal(s.dbtype, 'SQLite'); assert.equal(s.storageIdentityKey, storageKey)
@@ -470,6 +538,15 @@ await check('Wallet: createAction spends what it received, signed and processed 
   assert.equal(spent.spendable, 0)
   walletState.spend = r.txid
   return `txid ${r.txid}, status ${row.status}`
+})
+
+await check('Wallet: listOutputs with locking scripts, then with entire transactions, as the reference\'s wallet reads them', async () => {
+  const scripts = await wallet.listOutputs({ basket: 'default', include: 'locking scripts' })
+  assert.ok(scripts.outputs.length >= 1); assert.ok(scripts.outputs.every(o => o.lockingScript?.length === 50), JSON.stringify(scripts.outputs))
+  const r = await wallet.listOutputs({ basket: 'default', include: 'entire transactions' })
+  assert.ok(r.BEEF?.length > 0, `members ${Object.keys(r)}`)
+  assert.equal(await Beef.fromBinary([...r.BEEF]).verify(chainRoots, false), true)
+  return `${scripts.outputs.length} outputs, a BEEF of ${r.BEEF.length} bytes`
 })
 
 await check('Wallet: listActions shows both actions', async () => {

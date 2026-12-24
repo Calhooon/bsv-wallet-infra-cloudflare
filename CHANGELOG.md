@@ -4,6 +4,42 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.6, unreleased
+
+### Requests in the reference's form (issue #96)
+
+A request in the reference's validated form and one in bsv-rs 0.8's are both
+read. docs/DIVERGENCES.md rows 40 to 54 name each member of the reference's
+form and what this server does with it.
+
+- **`listOutputs` reads `includeLockingScripts`, `includeTransactions` and
+  `knownTxids`** beside `include`. A transaction named in `knownTxids` that is
+  an ancestor of a listed one is in the bundle by its id alone. An `include`
+  that is neither `locking scripts` nor `entire transactions`, or a
+  `knownTxids` member that is not 64 hex digits, is refused by name.
+- **The transactions come under the name and in the form the client that asks
+  reads**: `BEEF`, an array of byte numbers, for `includeTransactions: true`;
+  `beef`, one hex text, for `include: "entire transactions"`; `BEEF` where a
+  request carries both. A client that sends `include: "entire transactions"`
+  and reads `BEEF` sends `includeTransactions: true`.
+- **A locking script is answered whole whatever its length**: by
+  `listOutputs`, by `listActions`, and as `createAction`'s
+  `sourceLockingScript`. One that cannot be read is an internal error for the
+  call (`-32603`, `WERR_INTERNAL`). Scripts that together pass the response
+  bound are answered `413`, `-32005`, before they are read.
+- **`createAction` honours `options.noSendChange`** for a `noSend` action:
+  the coins named are taken as the action needs them, the last named first,
+  before any other of the wallet's. One that is not wallet-managed change free
+  to spend, or that is named twice, is refused `-32602`, `parameter`
+  `noSendChange outpoint`, `data` `{code: "ERR_NO_SEND_CHANGE", outpoint,
+  reason}`, nothing written.
+- **`createAction` reads `inputs[].unlockingScriptLength`** for the size, the
+  fee and the answer; 106 where none is given. A value that is not an integer
+  from 0 to 4,294,967,295, or not the length of the `unlockingScript` beside
+  it, is refused by name.
+- **`inputs[].inputDescription` is kept** with the coin the action spends and
+  answered as the input's `spendingDescription`.
+
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 
 ### The key library and the work budget

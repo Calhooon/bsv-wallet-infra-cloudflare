@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 use super::Refusal;
+use crate::error::Error;
 
 /// The JSON body bound, 8 MiB (`StorageServer.ts:391-398, 496-507`).
 pub const MAX_JSON_BODY_BYTES: u64 = 8 * 1024 * 1024;
@@ -15,6 +16,10 @@ pub const MAX_BINARY_BODY_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The response bound, 8 MiB (`StorageServer.ts:369-379`).
 pub const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The JSON-RPC code and the text of a response past the bound.
+pub const RESPONSE_SIZE_CODE: i32 = -32005;
+pub const RESPONSE_SIZE_TEXT: &str = "The requested response exceeds the configured service limit.";
 
 /// The largest list limit a caller may ask for (`StorageServer.ts:348-354`).
 pub const MAX_LIST_LIMIT: u32 = 1_000;
@@ -74,23 +79,39 @@ pub fn json_len(value: &Value) -> u64 {
 
 /// The response as it goes out: its text within the bound, or the
 /// reference's `413 -32005` naming the request's `id`
-/// (`StorageServer.ts:666-668, 737-746`).
+/// (`StorageServer.ts:666-668, 737-746`). A method that knew its answer would
+/// pass the bound before building it wrote that refusal itself.
 pub fn bound_response(text: String, id: &Value) -> (u16, String) {
-    if text.len() as u64 > MAX_RESPONSE_BYTES {
-        drop(text);
-        let refusal = serde_json::json!({
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32005,
-                "message": "The requested response exceeds the configured service limit."
-            },
-            "id": id,
-        });
-        // A value of texts and numbers, which always writes.
-        let text = crate::json_text::to_string(&refusal).expect("a refusal's text");
-        return (413, text);
+    // A value of texts and numbers, which always writes.
+    let refusal =
+        crate::json_text::to_string(&response_size_refusal(id)).expect("a refusal's text");
+    if text.len() as u64 > MAX_RESPONSE_BYTES || text == refusal {
+        return (413, refusal);
     }
     (200, text)
+}
+
+/// The refusal of a response past the bound.
+pub(crate) fn response_size_refusal(id: &Value) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": { "code": RESPONSE_SIZE_CODE, "message": RESPONSE_SIZE_TEXT },
+        "id": id,
+    })
+}
+
+/// The error of a method that knows its answer would pass the bound, before
+/// it builds it.
+pub(crate) fn response_size_error() -> Error {
+    Error::Refused {
+        message: RESPONSE_SIZE_TEXT.to_string(),
+        data: serde_json::json!({ "code": RESPONSE_SIZE_CODE }),
+    }
+}
+
+/// Whether `e` is [`response_size_error`].
+pub(crate) fn is_response_size(e: &Error) -> bool {
+    matches!(e, Error::Refused { data, .. } if data["code"] == RESPONSE_SIZE_CODE)
 }
 
 /// The array and nesting budget over the whole parameters
@@ -186,6 +207,17 @@ mod tests {
         let at = "x".repeat(MAX_RESPONSE_BYTES as usize);
         assert_eq!(bound_response(at.clone(), &json!(7)).0, 200);
         assert_eq!(bound_response(at + "x", &json!(7)).0, 413);
+    }
+
+    #[test]
+    fn an_answer_known_to_pass_the_bound_is_the_bounds_own_refusal() {
+        let refusal = crate::door::errors::rpc_error(json!(7), &response_size_error());
+        let text = crate::json_text::to_string(&refusal).unwrap();
+        let past = "x".repeat(MAX_RESPONSE_BYTES as usize + 1);
+        assert_eq!(
+            bound_response(text, &json!(7)),
+            bound_response(past, &json!(7))
+        );
     }
 
     #[test]
