@@ -827,7 +827,8 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
     }
     // (v) The word is the payment's own. Where the library's word is of one the
     // payment does not rest on, the answer is the one on the payment alone, and
-    // where that is taken, not judged, naming what is beside it. Where it is of
+    // where that is taken, not judged, naming what is beside it; the whole says
+    // which of the payment's own are mined. Where it is of
     // the payment's own, the answer is of that transaction: a refusal of the
     // form is that refusal, one of a mined transaction is not judged, a parent
     // given by its id alone is not judged there. Where the library takes the
@@ -846,14 +847,21 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
     let mut spends = form.set.iter().flat_map(|t| &t.spends);
     let twice = spends.any(|output| !spent.insert(output));
     for ((door, a), alone) in [("inline", &fi), ("at rest", &fa)].into_iter().zip(alone) {
-        let instead = match &alone {
-            A::Taken => Some(a) == beside.as_ref(),
-            word => as_alone(a, form, word, &payment),
-        };
         let typed = |code: &str, cause: &str, k: usize, whole: bool| {
             matches!(a, A::Typed { code: c, cause: w, txid, input }
                 if c == code && w == cause && *txid == shape.display(k)
                     && input.is_none() == whole)
+        };
+        let instead = match &alone {
+            A::Taken => Some(a) == beside.as_ref(),
+            // The payment alone can lack what shows its own to be mined.
+            A::Typed { code, txid, .. } if code != "ERR_NOT_JUDGED" && !twice => {
+                match shape.mined.iter().find(|k| shape.display(**k) == *txid) {
+                    Some(k) => typed("ERR_NOT_JUDGED", "other", *k, true),
+                    None => a == &alone,
+                }
+            }
+            word => as_alone(a, form, word, &payment),
         };
         let unsettled = |k: usize| {
             ["coinEraUnsettled", "beforeGenesis"]

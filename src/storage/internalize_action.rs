@@ -107,7 +107,7 @@ const INTERNALIZE_RESTORE_SPENDABLE_SQL: &str = "UPDATE outputs \
 /// `WERR_errors.ts:105`). Answered here for a subject that carries no proof
 /// and names an input whose parent the BEEF does not hold: a
 /// `ValidationError`, `-32602` on the wire.
-const VALID_ATOMIC_BEEF_TEXT: &str = "The tx parameter must be valid AtomicBEEF";
+pub const VALID_ATOMIC_BEEF_TEXT: &str = "The tx parameter must be valid AtomicBEEF";
 
 /// The internalizing call's own transactions row, failed on the network's
 /// refusal: never a row that is `completed` or carries a proof.
@@ -245,7 +245,7 @@ fn written_after_take<T>(txid: &str, what: &str, written: Result<T>) -> Option<T
 /// A subject with no proof of its own whose input names a parent the BEEF
 /// does not hold (no entry, or a txid alone with no BUMP): the reference's
 /// BEEF validity refuses it (`Beef.verifyValid`, missing inputs).
-fn unproven_subject_lacks_a_parent(beef: &Beef, txid: Txid, inputs: &[Txid]) -> bool {
+pub fn unproven_subject_lacks_a_parent(beef: &Beef, txid: Txid, inputs: &[Txid]) -> bool {
     if beef.find_bump(txid).is_some() {
         return false;
     }

@@ -57,8 +57,9 @@ form and what this server does with it.
   stored as it came. One bundle stays whole: where a mined transaction on none
   of those lines spends a coin the subject needs, so that whoever reads the
   bundle finds it. The definition and the cut are one module,
-  `src/rests_on.rs`. What a payment door takes or refuses for given bytes is
-  unchanged, and stored rows are not rewritten.
+  `src/rests_on.rs`. This cut changes nothing a payment door takes or refuses
+  for given bytes (the judgment is told below), and stored rows are not
+  rewritten.
 - **`processAction` refuses, before anything is written, an own action whose
   input fails over a parent the server holds**, `ERR_SPEND_REFUSED` naming the
   input, also where the action's stored bundle gives that parent by its id
@@ -79,6 +80,52 @@ form and what this server does with it.
   `{code: "ERR_BEEF_UNVERIFIED", txid}`; an answer past the response bound is
   `413`, `-32005`. A proven transaction is answered as before, and who is
   answered is unchanged.
+
+### The judgment of a payment whose bundle carries more than the payment
+
+Nothing is taken that was not. A payment's bundle is read to its end before it
+is answered, and one with at most one fault of its own has one answer at a
+door whatever the order of its transactions.
+
+- **A refusal of a spend names the payment or a transaction it rests on**,
+  never another of the bundle.
+- **A mined transaction that spent a coin the payment needs refuses it**:
+  `ERR_SPEND_REFUSED`, naming the payment's input and the mined transaction.
+  Only where the header service confirms its proof.
+- **Two transactions the payment rests on that spend one output, or one that
+  names an output its parent does not have, refuse it**: `ERR_SPEND_REFUSED`.
+- **A fault beside the payment is not the payment's**: it is judged once more,
+  alone, and where nothing is found against it the answer is `ERR_NOT_JUDGED`,
+  `cause` `other`, `data.txid` a transaction the payment does not rest on,
+  `data.input` null. The remedy: the same payment again with only what it rests
+  on.
+- **A transaction the bundle shows is mined is not refused by a rule for
+  transactions not yet mined**: `ERR_NOT_JUDGED`, `cause` `other`, asking for
+  its own proof.
+- **An unproven transaction with a pay-to-script-hash output whose height can
+  lie before Genesis** is `ERR_NOT_JUDGED`, `cause` `beforeGenesis`.
+- **In a bundle of more than 32,768 transactions and inputs together, no spend
+  is refused**: `ERR_NOT_JUDGED`, `cause` `other` (issue #98).
+- **A root the header service cannot answer, or whose height it does not hold,
+  is an internal error (`-32603`)**, no verdict, and no row of the payment is
+  written.
+- Inline, the structure is checked first: a bundle carrying a transaction the
+  payment does not reach is refused there, `-32602` with no `data`.
+- **Messages.** The sentence for a transaction beside the payment is new, and
+  so are those of a mined conflict, of a mined transaction refused by a relay
+  rule, of a pay-to-script-hash output before Genesis and of a bundle past the
+  figure above. The structure refusal of the inline script check says "the
+  payment's bytes are refused at offset N"; it and the one at rest name the
+  place and the fault. All are in the table of `tests/refusal_messages.rs`. A
+  bundle that does not carry its own payment is refused at rest as
+  `SubjectMissing`.
+- **For library users**: `beef_at_rest::read_at_rest` takes a `Bytes`, which
+  opens the same bytes again, in place of one source (a closure returning a
+  source is one); `SpendRule` gains `P2shOutput`, and `Output` also means an
+  output another transaction spent; `BESIDE_THE_PAYMENT_TEXT` replaces
+  `TAKEN_BY_A_STRANGER_TEXT`; `bundle` is a new module.
+- `tests/fixtures/payment-forms.json` holds the forms of a bundle with the
+  answer of each, for another implementation to read.
 
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 

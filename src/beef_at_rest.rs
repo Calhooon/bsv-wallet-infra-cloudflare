@@ -480,6 +480,11 @@ impl AtRestError {
             None => txid.to_string(),
         };
         match self {
+            AtRestError::Refused {
+                offset,
+                kind,
+                reason,
+            } => format!("the payment's bytes are refused at offset {offset}: {kind} ({reason})"),
             AtRestError::SpendRefused {
                 txid, input, why, ..
             } => format!("{} does not spend ({why})", at(input, txid)),

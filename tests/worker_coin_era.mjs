@@ -38,7 +38,10 @@
 // 15. a payment beside what it does not rest on, and one whose own do not agree: refused where
 //     the fault is its own or a mined transaction spent its coin; where only a transaction it
 //     does not rest on is at fault, never refused as a spend: a refusal of the structure
-//     inline, not judged at rest; nothing stored.
+//     inline, not judged at rest; nothing stored;
+// 16. a root the header service cannot answer, or whose height it does not hold: an internal
+//     error at both doors, no verdict, every row of every table as it was, whatever else the
+//     bundle carries; the same payment is taken once the service answers.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -152,6 +155,8 @@ let onTipAsk = null
 // A root lookup at a height resolves the waiter registered for it.
 const rootAsked = new Map()
 const rootAt = new Map()
+// What the service answers of a height in place of its header (section 16).
+const headerAt = new Map()
 const outbound = async request => {
   const url = new URL(request.url)
   if (url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
@@ -181,6 +186,7 @@ const outbound = async request => {
   if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
     const height = Number(url.searchParams.get('height'))
     if (rootAsked.has(height)) { rootAsked.get(height)(); rootAsked.delete(height) }
+    if (headerAt.has(height)) return headerAt.get(height)()
     const roots = rootAt.get(height) || []
     const root = roots[roots.length - 1]
     return new Response(JSON.stringify({ status: 'success', value: { merkleRoot: root ? display(root) : '00'.repeat(32), height } }), { headers: { 'content-type': 'application/json' } })
@@ -797,6 +803,49 @@ try {
           assert.deepEqual(await door.stored(), before)
         })
       }
+    }
+  }
+
+  // 16. A payment over G, with G's height unanswered: the payment by itself, the payment whose own
+  // script fails, and the payment whose coin a mined transaction spent, one it rests on and one it
+  // does not (`beside`: inline, the structure is refused first, whatever the service answers).
+  {
+    door = await boot()
+    served = tipAt(980000)
+    assert.equal(await door('inline', ordinary(960000)), 'taken')
+    const none = Buffer.alloc(0)
+    const over = (g, value, height) => ({ raw: tx([[hash(g.raw), 0, none]], [[value, OP_TRUE]]), height })
+    const root = lock => ({ raw: tx([[nowhere(), 0, none]], [[1000, lock]]), height: 957000 - ++below })
+    const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } })
+    const silences = [
+      ['the service fails', () => new Response('unavailable', { status: 503 })],
+      ['no such route or height (404)', () => new Response('not found', { status: 404 })],
+      ['the height is not held', () => json({ status: 'success', value: null })],
+    ]
+    const payments = [
+      ['the payment by itself', 'taken', () => { const g = root(OP_TRUE), s = over(g, 700); return [g, [g, s], s] }],
+      ['its own script fails', 'ERR_SPEND_REFUSED', () => { const g = root(Buffer.from([0x00])), s = over(g, 700); return [g, [g, s], s] }],
+      ['a mined transaction it rests on spent its coin', 'ERR_SPEND_REFUSED', () => { const g = root(OP_TRUE), p = over(g, 800, 957000 - ++below), s = { raw: tx([[hash(p.raw), 0, none], [hash(g.raw), 0, none]], [[700, OP_TRUE]]) }; return [g, [p, g, s], s] }],
+      ['a mined transaction beside it spent its coin', 'ERR_SPEND_REFUSED', () => { const g = root(OP_TRUE), x = over(g, 800, 957000 - ++below), s = over(g, 700); return [g, [g, x, s], s] }, true],
+    ]
+    for (const [silence, answer] of silences) for (const [name, then, payment, beside] of payments) for (const form of ['inline', 'at rest']) {
+      const structure = beside && form === 'inline'
+      await check(`16 ${silence}, ${name}, ${form}: ${structure ? 'the structure refused' : `-32603, no row written; then ${then}`}`, async () => {
+        const [g, entries, subject] = payment()
+        const before = await door.stored()
+        assert.ok(before.transactions !== '[]', 'no rows to compare')
+        headerAt.set(g.height, answer)
+        const v = await door(form, entries, subject)
+        console.log(`  16 ${silence}, ${name}, ${form}: ${v}`)
+        assert.match(v, structure ? /^error .*-32602/ : /^error .*-32603/)
+        assert.deepEqual(await door.stored(), before)
+        headerAt.delete(g.height)
+        const answered = await door(form, entries, subject)
+        if (structure) assert.equal(answered, v)
+        else assert.equal(answered, then)
+        if (then === 'taken') assert.notEqual((await door.stored()).transactions, before.transactions)
+        else assert.deepEqual(await door.stored(), before)
+      })
     }
   }
 } finally {
