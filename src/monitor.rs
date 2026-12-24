@@ -268,9 +268,11 @@ pub(crate) fn decide_escalation(
 /// outputs again (at its send's take, at its stored proof, at the canary's
 /// SEEN and at the unfail pass's proof): a wallet payment's (`change = 1`)
 /// and a basket insertion's that carries its instructions, held and not
-/// spent. What internalizeAction holds is tied to it by a native test.
+/// spent. A failed transaction's are never offered: a batch that restores one
+/// writes its status first. What internalizeAction holds is tied to it by a
+/// native test.
 /// Binds: updated_at, txid.
-pub(crate) const REMARK_FREED_OUTPUTS_SQL: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+pub(crate) const REMARK_FREED_OUTPUTS_SQL: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND t.status = 'failed')";
 
 /// Books mutation on a positive ARC fail verdict (DoubleSpend/InvalidTx) for
 /// a tx identified by txid: RELEASE the inputs the tx had locked. Mirrors

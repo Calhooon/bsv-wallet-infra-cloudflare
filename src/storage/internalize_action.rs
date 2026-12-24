@@ -1090,7 +1090,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 existing_tx.as_ref().unwrap().status,
                 TransactionStatus::NoSend
             ) {
-                let promoted = if has_proof { "completed" } else { "unproven" };
+                // Completed only where a request stands: with none, the
+                // proof stored for the txid or the monitor completes it,
+                // and a call cut before either leaves a row the next one
+                // finishes.
+                let promoted = if has_proof && !heal {
+                    "completed"
+                } else {
+                    "unproven"
+                };
                 Query::new(
                     "UPDATE transactions SET status = ?, updated_at = ? WHERE transaction_id = ? AND status = 'nosend'",
                 )
@@ -1662,16 +1670,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
-        // A merge that sent nothing itself is answered by its row as it stands
-        // when the call ends: one failed, or held on a refusal, since it was
-        // read is answered that refusal, and the inputs this call marked for
-        // a transaction it holds no proof of are given back.
+        // A merge is answered by its row as it stands when the call ends,
+        // whatever its own send was answered: one failed, or held on a
+        // refusal, since it was read is answered that refusal. The inputs this
+        // call marked for a transaction it holds no proof of are given back; a
+        // call that sent it settled them by the send's answer.
         let settled = existing_tx
             .as_ref()
             .is_none_or(|t| matches!(t.status, TransactionStatus::Completed));
-        if !settled && (has_proof || !heal) {
+        if !settled {
             if let Some(refusal) = self.merged_row_refusal(user_id, &txid).await? {
-                if !has_proof {
+                if !has_proof && !heal {
                     self.restore_internalized_inputs(&input_transitions, now)
                         .await?;
                 }
@@ -4964,7 +4973,7 @@ mod tests {
     /// The re-mark's text, pinned: the one statement run at
     /// the send's take, the stored proof, the canary's SEEN and the unfail
     /// proof.
-    const REMARK_TEXT_PINNED: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+    const REMARK_TEXT_PINNED: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND t.status = 'failed')";
 
     /// The monitor's statement that offers a transaction's outputs again (at
     /// the send's take, at the stored proof, ...), read from its one place,

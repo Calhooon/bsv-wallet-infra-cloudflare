@@ -773,6 +773,51 @@ try {
     assert.ok(again.error, JSON.stringify(again)); assert.equal(again.error.data.code, 'ERR_TX_REFUSED', JSON.stringify(again))
     assert.deepEqual({ ...(await w.db.prepare('SELECT spendable, spent_by FROM outputs WHERE txid = ? AND user_id = ?').bind(txid(funding), userB).first()) }, { spendable: 1, spent_by: null })
   })
+  // A `nosend` row of the caller's with no request for its txid: an own action cut before its
+  // request was written.
+  await check('x10 a payment presented again with its proof onto a row not sent and with no request, that call cut before the request is written: the next answer is accepted with the row completed or a request standing, and the output is offered in the end', async () => {
+    const n = 6810, p = provenPayment(n)
+    await unfinished(n, p)
+    await w.exec("UPDATE transactions SET status = 'nosend' WHERE txid = ?", p.t)
+    await reqInsertErrs(p.t)
+    let cut
+    try { cut = await internalizeB(n, p.proven) } finally { await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+    assert.ok(cut.error, JSON.stringify(cut)); assert.equal(await reqOf(p.t), null)
+    const next = await internalizeB(n, p.proven)
+    assert.ok(next.result, JSON.stringify(next)); assert.equal(next.result.accepted, true)
+    assert.ok((await txOf(p.t)).linked === 1 || (await reqOf(p.t)), `accepted with ${JSON.stringify([await txOf(p.t), await reqOf(p.t), await spendableOf(p.t)])}`)
+    assert.equal(await reqsOf(p.t), 1)
+    await monitorRun()
+    assert.deepEqual([await txOf(p.t), (await reqOf(p.t)).status, await spendableOf(p.t)], [{ status: 'completed', linked: 1 }, 'completed', [[0, 1]]])
+  })
+  // The call that writes the request is answered no verdict, a policy refusal, or queues it,
+  // and the row and its request are failed by another call before it ends.
+  for (const [n, how] of [[6811, 'no verdict'], [6812, 'a policy refusal'], [6813, 'queued']]) {
+    await check(`x11 a payment with no broadcast request presented again, its send ${how}, and the row failed by another call before this one ends: answered the refusal, never accepted`, async () => {
+      const queued = how === 'queued', { atomic, t } = queued ? largePayment(n) : payment(n)
+      const present = async label => queued ? (await presentAtRest(n, atomic, [paid(n, 0)], label)).r : internalizeB(n, atomic)
+      await reqInsertErrs(t); arcade = 'unverified'
+      try { const first = await present('first'); assert.ok(first.error, JSON.stringify(first)) } finally { arcade = 'accept'; await w.exec('DROP TRIGGER fixture_req_insert_errs') }
+      assert.equal(await reqOf(t), null)
+      // The other call's writes, once this call has written its request and gone on.
+      await w.exec(`CREATE TRIGGER fixture_failed AFTER ${{ queued: 'INSERT', 'a policy refusal': 'UPDATE OF history', 'no verdict': 'UPDATE OF input_beef' }[how]} ON proven_tx_reqs WHEN NEW.txid = '${t}' AND NEW.status <> 'invalid' BEGIN UPDATE outputs SET spendable = 0 WHERE txid = '${t}'; UPDATE transactions SET status = 'failed' WHERE txid = '${t}'; UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = '${t}'; END`)
+      arcade = how === 'a policy refusal' ? 'policy' : 'unverified'
+      let again
+      try { again = await present('again') } finally { arcade = 'accept'; await w.exec('DROP TRIGGER fixture_failed') }
+      assert.equal((await txOf(t)).status, 'failed', 'the fixture failed no row')
+      assert.ok(again.error, JSON.stringify(again)); assert.equal(again.error.data.code, 'ERR_TX_REFUSED', JSON.stringify(again))
+    })
+  }
+  await check('x12 a payment with no broadcast request presented again where its proof is stored, and the row failed by another call before this one ends: its output stays held, answered the refusal', async () => {
+    const n = 6814, p = provenPayment(n)
+    await unfinished(n, p)
+    await w.exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)', p.t, p.height, 'cd'.repeat(32), p.t, p.path, p.subject)
+    await w.exec(`CREATE TRIGGER fixture_failed AFTER UPDATE OF description ON transactions WHEN NEW.txid = '${p.t}' BEGIN UPDATE transactions SET status = 'failed' WHERE txid = '${p.t}'; END`)
+    let again
+    try { again = await internalizeB(n, p.proven) } finally { await w.exec('DROP TRIGGER fixture_failed') }
+    assert.equal((await txOf(p.t)).status, 'failed'); assert.deepEqual(await spendableOf(p.t), [[0, 0]], 'the output of a failed transaction is offered')
+    assert.equal(again.error?.data?.code, 'ERR_TX_REFUSED', JSON.stringify(again))
+  })
   await check('a1 the monitor\'s send of a payment at rest asks arc.gorillapool.io alone, and it alone decides; a page that is not an ARC answer is no answer, whatever its words', async () => {
     const n = 6801, { atomic, t } = largePayment(n)
     const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
