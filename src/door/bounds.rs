@@ -41,6 +41,12 @@ pub const MAX_ARRAY_ITEMS: usize = 1_000_000;
 /// `MAX_ARRAY_ITEMS`, plus the small lists around it).
 pub const MAX_TOTAL_ARRAY_ITEMS: usize = 1_500_000;
 
+/// The most object members the whole parameters may hold together, counted as
+/// the array items are. It sits above what any body within
+/// `MAX_JSON_BODY_BYTES` names that carries the door's largest payment and its
+/// outputs.
+pub const MAX_TOTAL_MEMBERS: usize = 300_000;
+
 /// The deepest nesting of the parameters (`StorageServer.ts:803`).
 pub const MAX_NESTING: usize = 64;
 
@@ -73,14 +79,15 @@ pub fn check_body(length: u64, content_type: Option<&str>) -> Result<(), Refusal
 }
 
 /// A structural pass over the raw JSON body, before it is parsed into a
-/// `Value`, that holds the request's arrays to `MAX_TOTAL_ARRAY_ITEMS`. A body
-/// over the bound (or nested deeper than the pre-scan tracks) is refused here
+/// `Value`, that holds the request's arrays to `MAX_TOTAL_ARRAY_ITEMS` and its
+/// objects to `MAX_TOTAL_MEMBERS`. A body
+/// over a bound (or nested deeper than the pre-scan tracks) is refused here
 /// rather than built into a `Value` first; a body within it parses exactly as
 /// before, and the parsed value still meets `check_params_shape`'s per-array
 /// and nesting limits. Malformed JSON is left for the parser to reject.
 pub fn prescan_body(body: &[u8]) -> Result<(), Refusal> {
-    match scan_array_items(body) {
-        Some(total) if total <= MAX_TOTAL_ARRAY_ITEMS => Ok(()),
+    match scan_counts(body) {
+        Some(n) if n.items <= MAX_TOTAL_ARRAY_ITEMS && n.members <= MAX_TOTAL_MEMBERS => Ok(()),
         _ => Err(Refusal::plain(
             413,
             "ERR_PARAMS_TOO_LARGE",
@@ -89,22 +96,32 @@ pub fn prescan_body(body: &[u8]) -> Result<(), Refusal> {
     }
 }
 
-/// The total number of array items across every array in `body`, read straight
+/// What a body holds, across every array and every object in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    items: usize,
+    members: usize,
+}
+
+/// The total number of array items across every array in `body`, and of object
+/// members across every object, read straight
 /// from the bytes without building a value: for each array, the count of its
-/// items (nested arrays add their own items too). Strings and their escapes are
+/// items (nested arrays add their own items too), and a member for each name.
+/// Strings and their escapes are
 /// skipped, so brackets and commas inside a string are not miscounted. Returns
 /// `None` only when the nesting is deeper than `PRESCAN_MAX_DEPTH` (so the
 /// stack stays bounded). Allocates only that depth stack.
-fn scan_array_items(body: &[u8]) -> Option<usize> {
+fn scan_counts(body: &[u8]) -> Option<Counts> {
     // Each open container: an array carries whether it holds any item yet and
-    // how many item separators it has seen; an object carries nothing (its
-    // values that are arrays are counted when they close).
+    // how many item separators it has seen; an object carries nothing (each of
+    // its members is counted at its colon, and its values that are arrays when
+    // they close).
     enum Container {
         Array { has_item: bool, commas: usize },
         Object,
     }
     let mut stack: Vec<Container> = Vec::new();
-    let mut total_items: usize = 0;
+    let mut total = Counts::default();
     let mut in_string = false;
     let mut escaped = false;
 
@@ -127,7 +144,8 @@ fn scan_array_items(body: &[u8]) -> Option<usize> {
             continue;
         }
         match byte {
-            b' ' | b'\t' | b'\n' | b'\r' | b':' => {}
+            b' ' | b'\t' | b'\n' | b'\r' => {}
+            b':' => total.members += 1,
             b'"' => {
                 mark_item(&mut stack);
                 in_string = true;
@@ -151,7 +169,7 @@ fn scan_array_items(body: &[u8]) -> Option<usize> {
             }
             b']' => {
                 if let Some(Container::Array { has_item, commas }) = stack.last() {
-                    total_items += if *has_item { commas + 1 } else { 0 };
+                    total.items += if *has_item { commas + 1 } else { 0 };
                     stack.pop();
                 }
                 // A `]` with no open array is malformed; leave it for the parser.
@@ -169,7 +187,7 @@ fn scan_array_items(body: &[u8]) -> Option<usize> {
             _ => mark_item(&mut stack),
         }
     }
-    Some(total_items)
+    Some(total)
 }
 
 /// The length of `value` as JSON, counted without building the bytes.
@@ -366,6 +384,17 @@ mod tests {
         }
     }
 
+    /// The members of every object in a parsed value.
+    fn total_members(v: &Value) -> usize {
+        match v {
+            Value::Array(items) => items.iter().map(total_members).sum(),
+            Value::Object(fields) => {
+                fields.len() + fields.values().map(total_members).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
     #[test]
     fn prescan_counts_match_the_parsed_value() {
         // Including strings that carry [ ] , and escapes, which must not be
@@ -382,8 +411,11 @@ mod tests {
         for raw in cases {
             let v: Value = serde_json::from_slice(raw).unwrap();
             assert_eq!(
-                scan_array_items(raw),
-                Some(total_array_items(&v)),
+                scan_counts(raw),
+                Some(Counts {
+                    items: total_array_items(&v),
+                    members: total_members(&v),
+                }),
                 "{}",
                 String::from_utf8_lossy(raw)
             );
@@ -405,7 +437,7 @@ mod tests {
             big.push(b'0');
         }
         big.extend_from_slice(br#"]}"#);
-        assert_eq!(scan_array_items(&big), Some(MAX_ARRAY_ITEMS));
+        assert_eq!(scan_counts(&big).map(|n| n.items), Some(MAX_ARRAY_ITEMS));
         assert!(prescan_body(&big).is_ok());
     }
 
@@ -431,6 +463,59 @@ mod tests {
             request.params[1]["tx"].as_array().map(Vec::len),
             Some(tx.len())
         );
+    }
+
+    /// A body of `n` objects of one member each, one in the other or side by
+    /// side, and no array.
+    fn objects(n: usize) -> Vec<u8> {
+        let mut body = br#"{"jsonrpc":"2.0","id":1,"method":"x","params":{"#.to_vec();
+        for k in 0..n / 2 {
+            if k > 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(format!(r#""{k:x}":{{"a":{{}}}}"#).as_bytes());
+        }
+        body.extend_from_slice(b"}}");
+        body
+    }
+
+    #[test]
+    fn prescan_counts_an_objects_members_as_it_counts_an_arrays_items() {
+        let past = objects(400_000);
+        assert!(check_body(past.len() as u64, Some("application/json")).is_ok());
+        let r = prescan_body(&past).expect_err("nested objects with no array pass");
+        assert_eq!(
+            (r.status, &r.body["code"]),
+            (413, &json!("ERR_PARAMS_TOO_LARGE"))
+        );
+        assert!(prescan_body(&objects(290_000)).is_ok());
+    }
+
+    #[test]
+    fn the_largest_payment_naming_its_outputs_passes_the_counts_and_parses() {
+        // The payment of the door's figure as bytes, and as many wallet
+        // payments of it as the body bound leaves room for.
+        use crate::door::payment::{parse_request, Parsed, DEFAULT_MAX_PAYMENT_BYTES};
+        let output = |k: usize| {
+            json!({"outputIndex": k, "protocol": "basket insertion",
+                "insertionRemittance": {"basket": "b"}})
+        };
+        let tx = "ff".repeat(DEFAULT_MAX_PAYMENT_BYTES as usize);
+        let room = MAX_JSON_BODY_BYTES as usize - tx.len() - 1_000;
+        // The most outputs the payment's bytes hold, nine bytes each.
+        let most = (DEFAULT_MAX_PAYMENT_BYTES as usize / 9).min(room / 95);
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "internalizeAction",
+            "params": [{"identityKey": "02"},
+                {"tx": tx, "outputs": (0..most).map(output).collect::<Vec<_>>()}],
+        }))
+        .unwrap();
+        assert!(check_body(body.len() as u64, Some("application/json")).is_ok());
+        assert!(prescan_body(&body).is_ok(), "{:?}", scan_counts(&body));
+        let Parsed::Request(request) = parse_request(&body, DEFAULT_MAX_PAYMENT_BYTES) else {
+            panic!("not a request");
+        };
+        assert!(check_params_shape(&request.params).is_ok());
     }
 
     #[test]

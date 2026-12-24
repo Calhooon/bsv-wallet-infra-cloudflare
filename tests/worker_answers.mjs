@@ -170,6 +170,20 @@ try {
     assert.ok(s.error, JSON.stringify(s)); assert.equal(s.error.code, -32602, JSON.stringify(s)); assert.match(s.error.message, /namedInputsOnly/)
     assert.deepEqual(await coinRowA(named), { spendable: 1, spent_by: null })
   })
+  await check('n6 createAction names coins whose scripts pass the response bound together, none alone: refused before one is read, every coin given back', async () => {
+    const script = Buffer.alloc(2000000, 0x51), coins = []
+    for (const n of [6021, 6022, 6023]) {
+      const c = await coinA(n, 1000); coins.push(c)
+      await w.exec("UPDATE outputs SET locking_script = NULL, script_length = ?, change = 0, type = 'custom' WHERE txid = ?", script.length, c.txid)
+      const { output_id: id } = await w.db.prepare('SELECT output_id FROM outputs WHERE txid = ?').bind(c.txid).first()
+      await (await w.mf.getR2Bucket('BLOBS')).put(`outputs/${id}/locking_script`, new Uint8Array(script))
+    }
+    let status = null, r = null
+    try { r = await createA(coins, 800, { namedInputsOnly: true }) } catch (e) { status = e.message }
+    const rows = await Promise.all(coins.map(coinRowA))
+    for (const row of rows) assert.deepEqual(row, { spendable: 1, spent_by: null }, `${status ?? JSON.stringify(r).slice(0, 200)}: a coin is left locked`)
+    assert.match(status ?? JSON.stringify(r.error), /413/)
+  })
   await check('n4 the flag absent or false: a named coin that does not cover is joined by a coin the server selects', async () => {
     for (const [n, options] of [[6005, undefined], [6006, { namedInputsOnly: false }]]) {
       const named = await coinA(n, 1000)

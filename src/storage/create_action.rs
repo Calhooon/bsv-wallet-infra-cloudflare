@@ -141,7 +141,6 @@ struct BeefTxData {
 
 #[derive(Debug, Clone)]
 struct AllocatedInput {
-    #[allow(dead_code)]
     output_id: i64,
     satoshis: u64,
     txid: String,
@@ -150,6 +149,23 @@ struct AllocatedInput {
     derivation_prefix: Option<String>,
     derivation_suffix: Option<String>,
     sender_identity_key: Option<String>,
+}
+
+impl AllocatedInput {
+    /// The input a locked row makes, its locking script as the row gives it:
+    /// empty for one the bucket keeps, until `whole_input_scripts`.
+    fn of(row: UtxoRow) -> Self {
+        Self {
+            output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
+            satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
+            txid: row.txid.unwrap_or_default(),
+            vout: row.vout.map(|v| v as u32).unwrap_or(0),
+            locking_script_hex: row.locking_script.unwrap_or_default(),
+            derivation_prefix: row.derivation_prefix,
+            derivation_suffix: row.derivation_suffix,
+            sender_identity_key: row.sender_identity_key,
+        }
+    }
 }
 
 // =============================================================================
@@ -348,7 +364,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
                 match rows.into_iter().next() {
                     Some(row) => {
-                        let ci = self.allocated_input(row).await?;
+                        let ci = AllocatedInput::of(row);
                         input_txids.push(ci.txid.clone());
                         allocated_inputs.push(ci);
                     }
@@ -432,6 +448,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     }
                 }
             }
+            self.whole_input_scripts(&mut allocated_inputs).await?;
             bench
                 .borrow_mut()
                 .lap_with("allocate_inputs", allocated_inputs.len());
@@ -815,29 +832,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         .fetch_all(self.db)
         .await?;
 
-        match rows.into_iter().next() {
-            Some(row) => Ok(Some(self.allocated_input(row).await?)),
-            None => Ok(None), // No available UTXOs
-        }
+        // None: no available UTXOs.
+        Ok(rows.into_iter().next().map(AllocatedInput::of))
     }
 
-    /// The input a locked row makes, its locking script whole: one the bucket
-    /// keeps is read from there.
-    async fn allocated_input(&self, row: UtxoRow) -> Result<AllocatedInput> {
-        let output_id = row.output_id.map(|v| v as i64).unwrap_or(0);
-        let script = self
-            .whole_scripts(vec![(output_id, row.locking_script)])
-            .await?;
-        Ok(AllocatedInput {
-            output_id,
-            satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
-            txid: row.txid.unwrap_or_default(),
-            vout: row.vout.map(|v| v as u32).unwrap_or(0),
-            locking_script_hex: script.into_iter().flatten().next().unwrap_or_default(),
-            derivation_prefix: row.derivation_prefix,
-            derivation_suffix: row.derivation_suffix,
-            sender_identity_key: row.sender_identity_key,
-        })
+    /// The locking script of every input of the action, whole: those the
+    /// bucket keeps are read from there, all of them held to the response
+    /// bound together before the first is read ([`Self::whole_scripts`]).
+    async fn whole_input_scripts(&self, inputs: &mut [AllocatedInput]) -> Result<()> {
+        let scripts = inputs
+            .iter_mut()
+            .map(|i| (i.output_id, Some(std::mem::take(&mut i.locking_script_hex))))
+            .collect();
+        for (input, script) in inputs.iter_mut().zip(self.whole_scripts(scripts).await?) {
+            input.locking_script_hex = script.unwrap_or_default();
+        }
+        Ok(())
     }
 
     /// The coins `options.noSendChange` names, in its order, each held to the
@@ -881,7 +891,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .fetch_all(self.db)
             .await?;
         match rows.into_iter().next() {
-            Some(row) => self.allocated_input(row).await,
+            Some(row) => Ok(AllocatedInput::of(row)),
             None => Err(no_send_change_refused(
                 &coin.outpoint,
                 "taken",
