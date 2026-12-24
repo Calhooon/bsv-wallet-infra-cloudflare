@@ -388,8 +388,20 @@ await check('createAction with noSend, then one whose noSendChange names its cha
   try {
     const two = await hold(4, [`${t}.${vout}`])
     assert.deepEqual(two.dcr.inputs.map(i => [i.sourceTxid, i.sourceVout]), [[t, vout]])
+    state.held = { first: t, last: two.change[0].txid }
   } finally { await db.prepare('DELETE FROM outputs WHERE txid = ? AND vout = 99').bind(t).run() }
   return `spends ${t}.${vout}`
+})
+
+await check('getBeefForTxid over the reference client\'s own call: a held, unproven action comes with a bundle the library verifies; another identity is answered null', async () => {
+  const ask = c => c.rpcCall('getBeefForTxid', [state.auth, { txid: state.held.last }])
+  const r = await ask(client)
+  assert.deepEqual([r.txid, r.proven, r.merklePath], [state.held.last, false, null])
+  const beef = Beef.fromString(r.beef)
+  assert.equal(await beef.verify(chainRoots, false), true)
+  assert.ok(beef.findTxid(state.held.last) && beef.findTxid(state.held.first))
+  assert.equal(await new StorageClient(new ProtoWallet(PrivateKey.fromRandom()), new URL('/', base).toString()).rpcCall('getBeefForTxid', [state.auth, { txid: state.held.last }]), null)
+  return `${beef.txs.length} transactions, ${beef.bumps.length} bumps`
 })
 
 await check('getSettings: as makeAvailable', async () => {

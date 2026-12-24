@@ -1470,7 +1470,20 @@ fn beef_for_txid(n: usize) -> Option<rust_wallet_infra::storage::create_action::
         raw_tx: hex::encode(vec![0u8; n]),
         merkle_path: None,
         proven: false,
+        beef: None,
     })
+}
+
+/// The same with the bundle it rests on, `n` bytes beside `n` of its own.
+fn beef_for_txid_with_its_bundle(
+    n: usize,
+) -> Option<rust_wallet_infra::storage::create_action::BeefForTxid> {
+    beef_for_txid(n).map(
+        |held| rust_wallet_infra::storage::create_action::BeefForTxid {
+            beef: Some(hex::encode(vec![0u8; n])),
+            ..held
+        },
+    )
 }
 
 /// `createAction`'s result with its input's source transaction already in
@@ -1543,6 +1556,10 @@ fn every_answer_that_carries_bytes_stays_under_the_ceiling() {
         at_bound_peak(list_actions_result, 4, answered),
     );
     run("getBeefForTxid", at_bound_peak(beef_for_txid, 2, answered));
+    run(
+        "getBeefForTxid, with its bundle",
+        at_bound_peak(beef_for_txid_with_its_bundle, 4, answered),
+    );
     run(
         "createAction, unfilled",
         at_bound_peak(

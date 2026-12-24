@@ -57,7 +57,8 @@ pub fn rpc_error(id: Value, e: &Error) -> Value {
 /// The argument a refusal names, as the reference names it in
 /// `WERR_INVALID_PARAMETER`: the outpoint of an unavailable input
 /// (`createAction.ts:1062-1065` at ts-stack 57c5f13), `noSendChange outpoint`
-/// for a coin named there (`:1140, 1145`), `tx` for a payment the
+/// for a coin named there (`:1140, 1145`), `txid` for a held transaction whose
+/// bundle does not verify here, `tx` for a payment the
 /// network refused, one over the payment figure, or one whose spend the node's
 /// word refuses (a script, a lock time not passed, a coinbase not matured) or
 /// this server did not judge.
@@ -66,6 +67,7 @@ fn parameter_of(e: &Error) -> Option<String> {
         Error::PaymentSize { .. } => Some("tx".to_string()),
         Error::Refused { data, .. } => match data["code"].as_str() {
             Some("ERR_INPUT_UNAVAILABLE") => data["outpoint"].as_str().map(str::to_string),
+            Some("ERR_BEEF_UNVERIFIED") => Some("txid".to_string()),
             Some("ERR_NO_SEND_CHANGE") => Some("noSendChange outpoint".to_string()),
             Some(
                 "ERR_TX_REFUSED"

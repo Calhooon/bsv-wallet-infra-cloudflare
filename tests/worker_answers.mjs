@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
-const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE)
+const { AuthFetch, ProtoWallet, PrivateKey, Beef } = await import(process.env.BSV_SDK_MODULE)
 const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
 const txid = b => Buffer.from(hash(b)).reverse().toString('hex')
@@ -415,12 +415,27 @@ try {
       assert.deepEqual(found.result[0].rawTx, [...s.child], who)
     }
   })
+  // The library's own check of a bundle, its roots asked of the header stub's.
+  const headers = { currentHeight: async () => 999999, isValidRootForHeight: async (root, height) => roots.get(height) === root }
+  // `tx`'s proof, stored: alone in the block at `height`.
+  const storeProof = async (tx, height) => {
+    roots.set(height, txid(tx))
+    await w.exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)', txid(tx), height, '00'.repeat(32), txid(tx), bumped(tx, height).subarray(5), tx)
+  }
+  const parentOf = n => raw(Buffer.alloc(32, n), 0x51, n)
+  const bundleOf = async answer => {
+    const beef = Beef.fromString(answer.beef)
+    assert.equal(await beef.verify(headers, false), true, 'the bundle does not verify')
+    return beef.txs.map(t => t.txid).sort()
+  }
   await check('r8 getBeefForTxid answers an unproven transaction to its holders alone, null to any other user; a proven one to every user', async () => {
     const userOfB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
     const s = await w.seed(6409, false, 'nosend')
     const ask = async (call, t) => { const r = await call('getBeefForTxid', [{}, { txid: t }]); assert.equal(r.error, undefined, JSON.stringify(r)); return r.result }
+    await storeProof(parentOf(6409), 960409)
     const own = { txid: s.txid, rawTx: s.child.toString('hex'), merklePath: null, proven: false }
-    assert.deepEqual(await ask(w.rpc, s.txid), own)
+    const { beef, ...answered } = await ask(w.rpc, s.txid)
+    assert.deepEqual(answered, own); if (beef) own.beef = beef
     assert.equal(await ask(rpcB, s.txid), null, 'a user who does not hold it')
     await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid) VALUES (?, 'holder-6409', 'completed', 0, 'fixture', ?)", userOfB, s.txid)
     assert.deepEqual(await ask(rpcB, s.txid), own)
@@ -431,6 +446,52 @@ try {
     const mined = raw(Buffer.alloc(32, 9), 0x51, 6411)
     await w.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 950000, 0, ?, ?, ?, ?)", txid(mined), '00'.repeat(32), txid(mined), Buffer.from([1, 2, 3]), mined)
     for (const call of [w.rpc, rpcB]) assert.deepEqual(await ask(call, txid(mined)), { txid: txid(mined), rawTx: mined.toString('hex'), merklePath: '010203', proven: true })
+  })
+  const beefFor = (call, t) => call('getBeefForTxid', [{}, { txid: t }])
+  await check('r11 a held, unproven transaction whose parent is mined is answered with a bundle the library verifies; a stranger is answered null', async () => {
+    const s = await w.seed(6421, false, 'nosend')
+    await storeProof(parentOf(6421), 960421)
+    const r = await beefFor(w.rpc, s.txid); assert.ok(r.result, JSON.stringify(r))
+    assert.deepEqual([r.result.rawTx, r.result.merklePath, r.result.proven], [s.child.toString('hex'), null, false])
+    assert.ok(r.result.beef, 'the transfer alone')
+    assert.deepEqual(await bundleOf(r.result), [s.txid, txid(parentOf(6421))].sort())
+    const stranger = await beefFor(rpcB, s.txid); assert.equal(stranger.error, undefined); assert.equal(stranger.result, null)
+  })
+  // A chain of held, unproven transactions on one mined: its last, `n` steps above the mined one.
+  const chain = async (marker, n) => {
+    const first = raw(Buffer.alloc(32, marker), 0x51, marker); await storeProof(first, 960000 + marker)
+    let last = first; const ids = [txid(first)]
+    for (let i = 1; i <= n; i++) {
+      last = raw(hash(last), 0x51, marker * 100 + i); ids.push(txid(last))
+      await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'fixture', ?, ?)", userA, `chain-${marker}-${i}`, txid(last), last)
+    }
+    return ids
+  }
+  await check('r12 the bundle goes back through unproven transactions to the mined one, eleven steps at most; past them the call is refused ERR_BEEF_UNVERIFIED', async () => {
+    const ids = await chain(431, 11), r = await beefFor(w.rpc, ids.at(-1))
+    assert.ok(r.result, JSON.stringify(r)); assert.deepEqual(await bundleOf(r.result), [...ids].sort())
+    const deeper = (await chain(432, 12)).at(-1), refused = await beefFor(w.rpc, deeper)
+    assert.ok(refused.error, 'answered past the bound'); assert.equal(refused.error.code, -32602); assert.equal(refused.error.parameter, 'txid')
+    assert.deepEqual(refused.error.data, { code: 'ERR_BEEF_UNVERIFIED', txid: deeper })
+  })
+  await check('r13 a held, unproven transaction resting on one neither held here nor known to the network is refused ERR_BEEF_UNVERIFIED, with no bundle; a stranger is answered null', async () => {
+    const lone = raw(Buffer.alloc(32, 0xc3), 0x51, 6441)
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, 'lone-6441', 'nosend', 1, 'fixture', ?, ?)", userA, txid(lone), lone)
+    const r = await beefFor(w.rpc, txid(lone))
+    assert.ok(r.error, 'answered'); assert.equal(r.error.code, -32602)
+    assert.deepEqual(r.error.data, { code: 'ERR_BEEF_UNVERIFIED', txid: txid(lone) })
+    assert.equal((await beefFor(rpcB, txid(lone))).result, null)
+  })
+  await check('r14 a held transaction whose bundle passes the response bound is answered 413', async () => {
+    const script = Buffer.alloc(4300000, 0x51), len = Buffer.from([0xfe, 0, 0, 0, 0]); len.writeUInt32LE(script.length, 1)
+    const large = Buffer.concat([u32(1), Buffer.from([1]), Buffer.alloc(32, 0xc4), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([1]), sats(1000), len, script, u32(6451)])
+    const child = raw(hash(large), 0x51, 6452)
+    roots.set(966451, txid(large))
+    await w.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 966451, 0, ?, ?, ?, x'')", txid(large), '00'.repeat(32), txid(large), bumped(large, 966451).subarray(5))
+    const { proven_tx_id: id } = await w.db.prepare('SELECT proven_tx_id FROM proven_txs WHERE txid = ?').bind(txid(large)).first()
+    await (await w.mf.getR2Bucket('BLOBS')).put(`proven_txs/${id}/raw_tx`, new Uint8Array(large))
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, 'large-6452', 'nosend', 1, 'fixture', ?, ?)", userA, txid(child), child)
+    await assert.rejects(beefFor(w.rpc, txid(child)), /413 !== 200/)
   })
   await check('r9 reviewStatus writes nothing and answers 0, for the user whose rows wait and for any other; the operator\'s monitor run settles them', async () => {
     const s = await w.seed(6412, false, 'sending')

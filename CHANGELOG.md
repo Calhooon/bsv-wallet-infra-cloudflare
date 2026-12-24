@@ -46,6 +46,14 @@ form and what this server does with it.
   1,500,000 items the answer is `413`, `ERR_PARAMS_TOO_LARGE`.
 - **A payment presented again is finished whether or not the presentation
   carries its proof.**
+- **`getBeefForTxid` answers an unproven transaction its caller holds with the
+  bundle it rests on**: `beef`, a BEEF as one hex text, the transaction and
+  its ancestors back to proofs, checked before it is answered. One whose
+  ancestors do not reach proofs here (one is not found, or lies more than
+  eleven steps back) is refused `-32602`, `parameter` `txid`, `data`
+  `{code: "ERR_BEEF_UNVERIFIED", txid}`; an answer past the response bound is
+  `413`, `-32005`. A proven transaction is answered as before, and who is
+  answered is unchanged.
 
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 

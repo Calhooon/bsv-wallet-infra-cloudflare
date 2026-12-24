@@ -27,7 +27,9 @@ use std::collections::{HashMap, HashSet};
 use super::StorageD1;
 
 /// `getBeefForTxid`'s answer: the transaction and its BRC-74 merkle path as
-/// stored, each a hex text, and whether it is proven.
+/// stored, each a hex text, and whether it is proven. For a transaction with
+/// no proof, `beef` is the bundle it rests on, itself among it, back to
+/// proofs: a BEEF as one hex text. Absent for a proven one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BeefForTxid {
@@ -35,7 +37,13 @@ pub struct BeefForTxid {
     pub raw_tx: String,
     pub merkle_path: Option<String>,
     pub proven: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beef: Option<String>,
 }
+
+/// The `data.code` of a held transaction whose bundle does not reach proofs
+/// here, or does not verify.
+pub(crate) const BEEF_UNVERIFIED_CODE: &str = "ERR_BEEF_UNVERIFIED";
 
 // =============================================================================
 // Constants
@@ -997,8 +1005,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// R2 blob fallback), so a consumer can anchor a minimal Atomic BEEF
     /// without rebuilding ancestry from an overlay. A transaction with its
     /// proof is public chain data, answered to every user; one with no proof
-    /// is answered only to a user who holds it. No network fallback: this
-    /// reports what the wallet KNOWS; absence is an honest answer, not a
+    /// is answered only to a user who holds it, with the bundle it rests on
+    /// ([`Self::bundle_of_held`]). The transaction itself is what the wallet
+    /// KNOWS, never asked of the network: absence is an honest answer, not a
     /// trigger for side effects.
     pub(crate) async fn get_beef_for_txid(
         &self,
@@ -1022,12 +1031,43 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 return Ok(None);
             }
         }
+        let beef = match data.merkle_path {
+            Some(_) => None,
+            None => Some(self.bundle_of_held(txid, data.raw_tx.len()).await?),
+        };
         Ok(Some(BeefForTxid {
             txid: txid.to_string(),
             raw_tx: hex::encode(&data.raw_tx),
             merkle_path: data.merkle_path.as_ref().map(hex::encode),
             proven: data.merkle_path.is_some(),
+            beef: beef.map(hex::encode),
         }))
+    }
+
+    /// The bundle a held transaction with no proof rests on, as the walk of
+    /// `createAction`'s input BEEF builds it ([`Self::build_input_beef`]) from
+    /// the transaction itself. Answered only when the library's own check of
+    /// the whole passes; where the walk does not reach proofs (an ancestor
+    /// neither held here nor found on the network, or deeper than
+    /// `MAX_BEEF_DEPTH`), the call is refused by name, as the reference's
+    /// `getBeefForTransaction` throws (`getBeefForTransaction.ts:447-448,
+    /// 472-473` at ts-stack 57c5f13). One whose answer would pass the
+    /// response bound is that bound's own refusal.
+    async fn bundle_of_held(&self, txid: &str, raw_len: usize) -> Result<Vec<u8>> {
+        let whole = match self.build_input_beef(&[txid.to_string()]).await {
+            Ok(Some(whole)) => whole,
+            Ok(None) => return Err(beef_unverified(txid, "the bundle is empty")),
+            Err(Error::ValidationError(why)) => return Err(beef_unverified(txid, &why)),
+            Err(e) => return Err(e),
+        };
+        Beef::from_binary(&whole)
+            .map_err(|e| Error::InternalError(format!("BEEF: could not be read back: {e}")))?
+            .verify_structure()
+            .map_err(|kind| beef_unverified(txid, &format!("{kind:?}")))?;
+        if (whole.len() + raw_len) as u64 * 2 > crate::door::bounds::MAX_RESPONSE_BYTES {
+            return Err(crate::door::bounds::response_size_error());
+        }
+        Ok(whole)
     }
 
     pub(crate) async fn build_input_beef(&self, input_txids: &[String]) -> Result<Option<Vec<u8>>> {
@@ -2036,6 +2076,17 @@ fn no_send_change_refused(outpoint: &str, reason: &str, must_be: &str) -> Error 
             "outpoint": outpoint,
             "reason": reason,
         }),
+    }
+}
+
+/// The refusal of `getBeefForTxid` for a held transaction whose bundle does
+/// not verify here.
+fn beef_unverified(txid: &str, why: &str) -> Error {
+    Error::Refused {
+        message: format!(
+            "getBeefForTxid: the transactions {txid} rests on do not verify back to proofs here ({why})"
+        ),
+        data: serde_json::json!({ "code": BEEF_UNVERIFIED_CODE, "txid": txid }),
     }
 }
 
