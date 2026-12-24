@@ -266,6 +266,32 @@ await check('createAction refuses by name a coin named twice in noSendChange, or
   }
   assert.equal(await actions(N), n); assert.deepEqual(await free(held), { spendable: 1, spent_by: null })
 })
+// Two actions and one coin of noSendChange.
+await check('of two createAction calls that name one coin in noSendChange, one spends it and the other is refused by name', async () => {
+  const c = await coin(N.user, 6000, { status: 'nosend' })
+  const both = await Promise.all([act(N, 1000, { noSend: true, noSendChange: [c.object] }), act(N, 1000, { noSend: true, noSendChange: [c.object] })])
+  const [won, lost] = [both.filter(r => r.result), both.filter(r => r.error)]
+  assert.deepEqual([won.length, lost.length], [1, 1], JSON.stringify(both).slice(0, 300))
+  assert.deepEqual(spent(won[0].result), [c.text])
+  const e = refused(lost[0]); assert.equal(e.data.code, 'ERR_NO_SEND_CHANGE'); assert.equal(e.data.outpoint, c.text)
+  const { transaction_id: winner } = await first('SELECT transaction_id FROM transactions WHERE reference = ?', won[0].result.reference)
+  assert.deepEqual(await free(c), { spendable: 0, spent_by: winner })
+  return `the other: ${e.data.reason}`
+})
+await check('a coin of noSendChange another action takes once this one has begun is refused as taken: the other keeps it, and this action holds nothing', async () => {
+  const c = await coin(N.user, 6100, { status: 'nosend' })
+  const other = ok(await act(N, 1000, { noSend: true, noSendChange: [held.object] }))
+  const { transaction_id: id } = await first('SELECT transaction_id FROM transactions WHERE reference = ?', other.reference)
+  // The other action takes the coin as this one's record is written.
+  await run(`CREATE TRIGGER fixture_taken AFTER INSERT ON transactions WHEN NEW.user_id = ${N.user} BEGIN UPDATE outputs SET spendable = 0, spent_by = ${id} WHERE output_id = ${c.output_id}; END`)
+  let r
+  try { r = await act(N, 1000, { noSend: true, noSendChange: [c.object] }) } finally { await run('DROP TRIGGER fixture_taken') }
+  const e = refused(r)
+  assert.equal(e.message, 'The noSendChange outpoint parameter must be outputs that remain spendable during action planning')
+  assert.deepEqual([e.parameter, e.data], ['noSendChange outpoint', { code: 'ERR_NO_SEND_CHANGE', outpoint: c.text, reason: 'taken' }])
+  assert.deepEqual(await free(c), { spendable: 0, spent_by: id })
+  assert.equal((await first("SELECT COUNT(*) AS n FROM outputs o JOIN transactions t ON t.transaction_id = o.spent_by WHERE t.user_id = ? AND t.transaction_id > ?", N.user, id)).n, 0)
+})
 
 const U = await session()
 const named = await coin(U.user, 50000)
