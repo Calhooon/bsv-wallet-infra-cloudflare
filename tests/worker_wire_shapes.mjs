@@ -120,10 +120,27 @@ await check('listOutputs with includeTransactions answers BEEF, an array of byte
   assert.deepEqual(beef.txs.map(t => t.txid).sort(), [older.txid, newer.txid].sort())
   assert.ok(beef.isValid(false)); assert.equal(r.outputs[0].lockingScript, undefined)
 })
-await check('listOutputs with include "entire transactions" answers beef, one hex text, once: the same bytes', async () => {
+await check('listOutputs with include "entire transactions" alone answers BEEF, byte numbers, and beef, one hex text: one bundle, the bytes the boolean is answered', async () => {
   const r = await list({ include: 'entire transactions' })
-  assert.equal(typeof r.beef, 'string', `members ${Object.keys(r)}`); assert.equal('BEEF' in r, false)
-  assert.deepEqual([...Buffer.from(r.beef, 'hex')], (await list({ includeTransactions: true })).BEEF)
+  assert.ok(Array.isArray(r.BEEF), `members ${Object.keys(r)}`); assert.equal(typeof r.beef, 'string')
+  assert.deepEqual([...Buffer.from(r.beef, 'hex')], r.BEEF)
+  assert.deepEqual(r.BEEF, (await list({ includeTransactions: true })).BEEF)
+  assert.deepEqual(Beef.fromBinary(r.BEEF).txs.map(t => t.txid).sort(), [older.txid, newer.txid].sort())
+})
+await check('a page whose bundle passes the response bound in the form asked for is refused whole (413, -32005), no member dropped; the boolean, half as long, is answered', async () => {
+  // A mined transaction of 1,500,000 bytes, its output listed alone.
+  const large = Buffer.concat([u32(1), Buffer.from([1]), Buffer.alloc(32, 7), u32(9), Buffer.from([0]), u32(0xffffffff), Buffer.from([1]), Buffer.from('e803000000000000', 'hex'), Buffer.from([0xfe]), u32(1500000), Buffer.alloc(1500000, 0xff), u32(0)])
+  const c = await coin(L.user, 1000, { basket: 'large' })
+  roots.set(HEIGHT + 77, txid(large))
+  const path = Buffer.concat([Buffer.from([0xfe]), u32(HEIGHT + 77), Buffer.from([1, 1, 0, 2]), hash(large)])
+  await run("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, x'')", txid(large), HEIGHT + 77, '00'.repeat(32), txid(large), path)
+  await blobs.put(`proven_txs/${(await first('SELECT proven_tx_id FROM proven_txs WHERE txid = ?', txid(large))).proven_tx_id}/raw_tx`, new Uint8Array(large))
+  await run('UPDATE outputs SET txid = ? WHERE output_id = ?', txid(large), c.output_id)
+  await run('UPDATE transactions SET txid = ?, raw_tx = NULL WHERE txid = ?', txid(large), c.txid)
+  assert.equal((await list({ includeTransactions: true }, 'large')).BEEF.length > 1500000, true)
+  const r = await L.rpc('listOutputs', { basket: 'large', include: 'entire transactions' })
+  assert.equal(r.status, 413); assert.equal(r.error?.code, -32005); assert.equal(r.result, undefined)
+  assert.equal((await list({}, 'large')).outputs.length, 1)
 })
 await check('listOutputs with both includeTransactions and include is answered as the reference\'s; the two switches together answer both', async () => {
   const both = await list({ include: 'entire transactions', includeTransactions: true })

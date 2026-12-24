@@ -17,11 +17,12 @@ form and what this server does with it.
   an ancestor of a listed one is in the bundle by its id alone. An `include`
   that is neither `locking scripts` nor `entire transactions`, or a
   `knownTxids` member that is not 64 hex digits, is refused by name.
-- **The transactions come under the name and in the form the client that asks
-  reads**: `BEEF`, an array of byte numbers, for `includeTransactions: true`;
-  `beef`, one hex text, for `include: "entire transactions"`; `BEEF` where a
-  request carries both. A client that sends `include: "entire transactions"`
-  and reads `BEEF` sends `includeTransactions: true`.
+- **The transactions are answered as `BEEF`, an array of byte numbers**, in
+  both request forms. `include: "entire transactions"` alone is answered the
+  same bundle as `beef`, one hex text, beside it, for the clients on bsv-rs
+  0.8; `includeTransactions: true`, with the word or without it, is answered
+  `BEEF` alone, and so carries a larger bundle under the response bound. Past
+  the bound the answer is `413`, `-32005`, whole.
 - **A locking script is answered whole whatever its length**: by
   `listOutputs`, by `listActions`, and as `createAction`'s
   `sourceLockingScript`. One that cannot be read is an internal error for the

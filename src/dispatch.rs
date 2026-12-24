@@ -243,9 +243,10 @@ pub fn relinquish_answer(relinquished: bool) -> Value {
     Value::from(u8::from(relinquished))
 }
 
-/// `listOutputs`'s response. The transactions are written once, under the name
-/// and in the form the client that asked reads ([`BundleForm`]): `BEEF`, an
-/// array of byte numbers, as the result writes itself, or `beef`, one hex text.
+/// `listOutputs`'s response. The transactions are `BEEF`, an array of byte
+/// numbers, as the result writes itself; a request that asks for them by
+/// `include` alone is answered the same bundle under `beef` too, one hex text
+/// ([`BundleForm`]).
 pub fn list_outputs_answer(
     result: &ListOutputsResult,
     form: Option<BundleForm>,
@@ -253,14 +254,16 @@ pub fn list_outputs_answer(
 ) -> Result<String, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct HexText<'a> {
+    struct InBothForms<'a> {
         total_outputs: u32,
         outputs: &'a [OutputItem],
+        #[serde(rename = "BEEF", skip_serializing_if = "Option::is_none")]
+        numbers: &'a Option<Vec<u8>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         beef: Option<String>,
     }
     match form {
-        Some(BundleForm::HexText) => {
+        Some(BundleForm::NumbersAndHexText) => {
             // Every member named: a member added to the result does not build
             // until it is answered here too.
             let ListOutputsResult {
@@ -270,9 +273,10 @@ pub fn list_outputs_answer(
             } = result;
             answer(
                 id,
-                &HexText {
+                &InBothForms {
                     total_outputs: *total_outputs,
                     outputs,
+                    numbers: beef,
                     beef: beef.as_ref().map(hex::encode),
                 },
             )
@@ -1197,13 +1201,56 @@ mod tests {
         (answer["result"].clone(), bytes)
     }
 
+    /// The word alone is answered both members, one bundle: each client reads
+    /// the one it knows, and the other does not trouble it.
     #[test]
-    fn a_client_on_bsv_rs_0_8_reads_the_transactions_it_asks_for() {
+    fn transactions_asked_for_by_the_word_alone_are_answered_in_both_forms() {
         let (answer, bytes) = listed(json!({ "include": "entire transactions" }));
-        assert!(answer.get("BEEF").is_none(), "written once");
-        let read: Library08 = serde_json::from_value(answer).unwrap();
+        let read: Library08 = serde_json::from_value(answer.clone()).unwrap();
         assert_eq!(hex::decode(read.beef.expect("beef")).unwrap(), bytes);
         assert_eq!((read.total_outputs, read.outputs.len()), (0, 0));
+        let read: bsv_sdk::wallet::ListOutputsResult = serde_json::from_value(answer).unwrap();
+        assert_eq!(read.beef.expect("BEEF"), bytes);
+    }
+
+    /// The largest bundle a page of no outputs carries under the response
+    /// bound, by the form it is asked for in: of random bytes, and of the
+    /// bytes that write longest. One byte more passes the bound, whole.
+    #[test]
+    fn the_largest_bundle_a_page_carries_in_each_request_form() {
+        use crate::door::bounds::MAX_RESPONSE_BYTES;
+        use crate::storage::readers::{BundleForm, ListOutputsResult};
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<u8> = (0..2_400_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        let long = vec![0xffu8; 2_400_000];
+        let fits = |of: &[u8], form: BundleForm| {
+            let result = ListOutputsResult {
+                total_outputs: 0,
+                outputs: vec![],
+                beef: Some(of.to_vec()),
+            };
+            let text = super::list_outputs_answer(&result, Some(form), &json!(1)).unwrap();
+            text.len() as u64 <= MAX_RESPONSE_BYTES
+        };
+        for (form, of, largest) in [
+            (BundleForm::NumbersAndHexText, &random, 1_506_179),
+            (BundleForm::NumbersAndHexText, &long, 1_398_087),
+            (BundleForm::Numbers, &random, 2_349_771),
+            (BundleForm::Numbers, &long, 2_097_133),
+        ] {
+            assert!(fits(&of[..largest], form), "{form:?}, {largest}");
+            assert!(!fits(&of[..=largest], form), "{form:?}, {largest} and one");
+        }
+        // A page that asks for no transactions carries none.
+        let (none, _) = listed(json!({}));
+        assert!(none.get("beef").is_none() && none.get("BEEF").is_none());
     }
 
     #[test]
@@ -1213,7 +1260,7 @@ mod tests {
             json!({ "includeTransactions": true, "include": "entire transactions" }),
         ] {
             let (answer, bytes) = listed(asked);
-            assert!(answer.get("beef").is_none(), "written once");
+            assert!(answer.get("beef").is_none(), "the bytes alone");
             // bsv-rs 0.9's type, the reference's shape: `BEEF`, byte numbers.
             let read: bsv_sdk::wallet::ListOutputsResult = serde_json::from_value(answer).unwrap();
             assert_eq!(read.beef.expect("BEEF"), bytes);

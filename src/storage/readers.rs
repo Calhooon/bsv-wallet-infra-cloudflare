@@ -114,9 +114,9 @@ pub struct ListOutputsResult {
     /// One aggregate BEEF covering every returned output's transaction plus
     /// its full ancestry (mirrors wallet-toolbox `listOutputsKnex`). Present
     /// only when the transactions were requested. BRC-100 serializes this
-    /// under the uppercase `BEEF` key as a number array; the answer to a
-    /// request of the other form is written by
-    /// `crate::dispatch::list_outputs_answer`.
+    /// under the uppercase `BEEF` key as a number array; a request by
+    /// `include` alone is answered a hex text beside it
+    /// (`crate::dispatch::list_outputs_answer`).
     #[serde(rename = "BEEF", skip_serializing_if = "Option::is_none")]
     pub beef: Option<Vec<u8>>,
 }
@@ -263,9 +263,10 @@ pub enum BundleForm {
     /// `BEEF`, an array of byte numbers: the reference's client, which sends
     /// `includeTransactions`.
     Numbers,
-    /// `beef`, one hex text: a client on bsv-rs 0.8, which sends
-    /// `include: "entire transactions"`.
-    HexText,
+    /// `BEEF`, and the same bundle as `beef`, one hex text:
+    /// `include: "entire transactions"` alone. `beef` serves the clients on
+    /// bsv-rs 0.8, and goes when the last of them is gone.
+    NumbersAndHexText,
 }
 
 impl ListOutputsArgs {
@@ -293,7 +294,7 @@ impl ListOutputsArgs {
         if self.include_transactions == Some(true) {
             Some(BundleForm::Numbers)
         } else if self.include.as_deref() == Some("entire transactions") {
-            Some(BundleForm::HexText)
+            Some(BundleForm::NumbersAndHexText)
         } else {
             None
         }
