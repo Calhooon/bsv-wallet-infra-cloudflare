@@ -72,10 +72,11 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   return { mf, base, db, rpc, session, exec, seed, row, locked }
 }
 let failed = 0, ran = 0
-const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
+const only = process.env.ONLY
+const check = async (name, f) => { if (only && !name.match(only)) return; ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 // The broadcaster stub: Arcade's answer to a submission and its verdict on the events
 // stream, by `arcade`: accept (SEEN_ON_NETWORK), unverified (RECEIVED, no verdict),
-// invalid (a 400 structural refusal), double (DOUBLE_SPEND_ATTEMPTED), echo (a 400
+// invalid (a 400 structural refusal), policy (a 400 with status 465), double (DOUBLE_SPEND_ATTEMPTED), echo (a 400
 // structural refusal whose body carries the request's URL and headers). The second source
 // knows the txids in `known`; ARC takes the monitor's send while `arcTakes`. While
 // `arcPages`, any other ARC host answers every route 410 with a page of words, and
@@ -98,6 +99,7 @@ const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test',
   }
   if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
     posts++
+    if (arcade === 'policy') return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
     if (arcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
     if (arcade === 'echo') return json({ error: 'local fixture structural refusal', request: { url: `${request.url}?callbackToken=fixture-callback`, headers: { ...Object.fromEntries(request.headers), authorization: 'Bearer fixture-bearer' } } }, 400)
     return json({ txStatus: 'RECEIVED' }, 202)
@@ -482,6 +484,14 @@ try {
     assert.ok(r.error, 'answered'); assert.equal(r.error.code, -32602)
     assert.deepEqual(r.error.data, { code: 'ERR_BEEF_UNVERIFIED', txid: txid(lone) })
     assert.equal((await beefFor(rpcB, txid(lone))).result, null)
+  })
+  await check('r15 a held transaction whose stored bundle carries a mined one that spent its coin, and others it does not rest on: answered with what it rests on and the mined one, nothing else', async () => {
+    const parent = parentOf(6461), S = raw(hash(parent), 0x51, 6462), rival = raw(hash(parent), 0x51, 6463), other = parentOf(6464), beside = raw(hash(other), 0x51, 6465)
+    const proven = [parent, rival, other], bump = (t, i) => { roots.set(966461 + i, txid(t)); return bumped(t, 966461 + i).subarray(5) }
+    const stored = Buffer.concat([u32(0xefbe0002), Buffer.from([3]), ...proven.map(bump), Buffer.from([4]), ...proven.map((t, i) => Buffer.concat([Buffer.from([1, i]), t])), Buffer.from([0]), beside])
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, 'contested-6462', 'nosend', 1, 'fixture', ?, ?, ?)", userA, txid(S), S, stored)
+    const r = await beefFor(w.rpc, txid(S)); assert.ok(r.result, JSON.stringify(r))
+    assert.deepEqual(Beef.fromString(r.result.beef).txs.map(t => t.txid).sort(), [parent, S, rival].map(txid).sort())
   })
   await check('r14 a held transaction whose bundle passes the response bound is answered 413', async () => {
     const script = Buffer.alloc(4300000, 0x51), len = Buffer.from([0xfe, 0, 0, 0, 0]); len.writeUInt32LE(script.length, 1)

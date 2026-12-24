@@ -280,7 +280,12 @@ fn before_a_send(p: &Payment) -> (&'static str, Error) {
     let (bumps, entries, subject) = parts_of(p);
     let word = NodeWord::at(Some(ChainTip::new(NOW, MTP)));
     let stored = beef(V2, &bumps, &entries);
-    match block_on(judgment_before_send(&stored, &subject, &word)) {
+    match block_on(judgment_before_send(
+        &stored,
+        &subject,
+        &word,
+        Some(&EveryRoot),
+    )) {
         Some(SendJudgment::Refused(e)) => ("processAction", e),
         other => panic!("processAction: {other:?}"),
     }

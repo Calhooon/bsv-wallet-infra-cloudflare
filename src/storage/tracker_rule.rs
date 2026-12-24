@@ -231,22 +231,74 @@ pub enum SendJudgment {
 /// is settled as at the doors: a coin the bundle proves at the height of its
 /// proof, one it does not under every era its creator's interval of heights
 /// touches. The bundle's proofs are the signer's own, each root taken as
-/// carried; what they show to be mined is read before the cut
+/// carried until an action would be refused for it; what they show to be mined is read before the cut
 /// ([`Outgoing::mined`]). The answers map by the signer's rule ([`SendJudgment`]): a spend every reading refuses, not
 /// final, or spending a coinbase not matured is refused before anything is
 /// written; a spend whose readings differ, or that reaches before Genesis,
 /// or that the judgment does not judge for any other cause, is sent with no
-/// verdict, and the network judges it. `None` when the input BEEF and the
+/// verdict, and the network judges it. A refusal that rests on a proof stands
+/// only where `headers` confirms, when it is made, the root of every proof it
+/// rests on ([`Outgoing::grounds`]): one denied, or not answered, and the
+/// action is sent. No root is asked of an action that is not refused. `None`
+/// when the input BEEF and the
 /// signed transaction do not make one BEEF, so there is no BEEF to judge.
-pub async fn judgment_before_send(
+pub async fn judgment_before_send<H: HeaderService>(
     input_beef: &[u8],
     raw_tx: &[u8],
     word: &NodeWord,
+    headers: Option<&H>,
 ) -> Option<SendJudgment> {
-    judge_outgoing(&mut Outgoing::of(input_beef, raw_tx).ok()?, word).await
+    let mut outgoing = Outgoing::of(input_beef, raw_tx).ok()?;
+    judge_outgoing(&mut outgoing, word, headers).await
 }
 
-async fn judge_outgoing(outgoing: &mut Outgoing, word: &NodeWord) -> Option<SendJudgment> {
+/// Whether every proof the refusal `e` of `outgoing` rests on is one `headers`
+/// confirms: their heights in one question.
+async fn stands_on_the_chain<H: HeaderService>(
+    e: &AtRestError,
+    outgoing: &Outgoing,
+    headers: Option<&H>,
+) -> bool {
+    let (txid, input, conflict) = match e {
+        // What the bytes alone say.
+        AtRestError::NotFinal { .. }
+        | AtRestError::SpendRefused {
+            rule: SpendRule::Own,
+            ..
+        } => return true,
+        AtRestError::SpendRefused {
+            txid, input, rule, ..
+        } => (txid, *input, *rule == SpendRule::Output),
+        AtRestError::ImmatureCoinbase { txid, input, .. } => (txid, *input, false),
+        _ => return false,
+    };
+    let Ok(txid) = Txid::from_hex(txid) else {
+        return false;
+    };
+    let Some(grounds) = outgoing.grounds(txid, input, conflict) else {
+        return false;
+    };
+    if grounds.is_empty() {
+        return true;
+    }
+    let Some(headers) = headers else {
+        return false;
+    };
+    let heights: Vec<u32> = grounds.iter().map(|(height, _)| *height).collect();
+    headers.gather(&heights).await;
+    for (height, root) in &grounds {
+        if headers.is_valid_root_for_height(root, *height).await != Ok(true) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn judge_outgoing<H: HeaderService>(
+    outgoing: &mut Outgoing,
+    word: &NodeWord,
+    headers: Option<&H>,
+) -> Option<SendJudgment> {
     use crate::beef_at_rest::{read_own, AsCarried, Roots, SliceSource, TipFrom};
     let bytes = outgoing.judged().ok()?;
     let judged = read_own(
@@ -267,7 +319,7 @@ async fn judge_outgoing(outgoing: &mut Outgoing, word: &NodeWord) -> Option<Send
             e @ (AtRestError::SpendRefused { .. }
             | AtRestError::NotFinal { .. }
             | AtRestError::ImmatureCoinbase { .. }),
-        ) => SendJudgment::Refused(refused(e)),
+        ) if stands_on_the_chain(&e, outgoing, headers).await => SendJudgment::Refused(refused(e)),
         Err(e) => SendJudgment::NotJudged(e.verdict_words()),
     })
 }
@@ -631,7 +683,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
     ) -> Option<SendJudgment> {
         let mut outgoing = Outgoing::of(input_beef, raw_tx).ok()?;
         let word = NodeWord::of_this_server(self.header_provider).await;
-        let judged = judge_outgoing(&mut outgoing, &word).await;
+        let judged = judge_outgoing(&mut outgoing, &word, self.header_provider).await;
         if !matches!(judged, Some(SendJudgment::NotJudged(_))) {
             return judged;
         }

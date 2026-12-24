@@ -1042,6 +1042,7 @@ fn process_words(b: &Built) -> (V, String) {
         &b.input_beef,
         &b.subject,
         &NodeWord::at(None),
+        Some(&EveryRoot),
     )) {
         Some(SendJudgment::Taken) => (V::Taken, String::new()),
         Some(SendJudgment::Refused(Error::Refused { data, message })) => {
@@ -1567,7 +1568,12 @@ fn the_worker_fixtures_are_these_payments() {
 fn process(b: &Built, tip: Option<u32>) -> V {
     use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
     let word = NodeWord::at(tip_at(tip));
-    match block_on(judgment_before_send(&b.input_beef, &b.subject, &word)) {
+    match block_on(judgment_before_send(
+        &b.input_beef,
+        &b.subject,
+        &word,
+        Some(&EveryRoot),
+    )) {
         Some(SendJudgment::Taken) => V::Taken,
         Some(SendJudgment::Refused(Error::Refused { data, .. })) => V::of_data(Some(&data)),
         Some(SendJudgment::NotJudged(_)) => V::NotJudged,
@@ -1784,6 +1790,7 @@ fn the_three_refusals_are_told_apart_by_a_member() {
             &b.input_beef,
             &b.subject,
             &NodeWord::at(tip_at(tip)),
+            Some(&EveryRoot),
         )) {
             Some(SendJudgment::Refused(e)) => refusals.push(("processAction", e)),
             Some(SendJudgment::NotJudged(_)) if code == "ERR_NOT_JUDGED" => {}
@@ -2021,7 +2028,12 @@ fn process_actions_one_judgment_keeps_every_answer() {
         ),
         ("a coin before Genesis", &old, None),
     ] {
-        let got = block_on(judgment_before_send(&b.input_beef, &b.subject, &word));
+        let got = block_on(judgment_before_send(
+            &b.input_beef,
+            &b.subject,
+            &word,
+            Some(&EveryRoot),
+        ));
         println!("SIGNER {name}: {got:?}");
         match (got, want) {
             (Some(SendJudgment::Refused(Error::Refused { data, .. })), Some(code)) => {
@@ -2038,7 +2050,12 @@ fn process_actions_one_judgment_keeps_every_answer() {
         pays: vec![vec![0x51]],
         ..signer_cases()[0].1.clone()
     });
-    match block_on(judgment_before_send(&late.input_beef, &late.subject, &word)) {
+    match block_on(judgment_before_send(
+        &late.input_beef,
+        &late.subject,
+        &word,
+        Some(&EveryRoot),
+    )) {
         Some(SendJudgment::Refused(Error::Refused { data, .. })) => {
             assert_eq!(data["code"], "ERR_NOT_FINAL")
         }

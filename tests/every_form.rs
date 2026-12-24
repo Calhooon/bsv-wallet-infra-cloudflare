@@ -681,6 +681,7 @@ fn signer(stored: &[u8], subject: &[u8], tip: Option<u32>) -> Option<SendJudgmen
         stored,
         subject,
         &NodeWord::at(tip_at(tip)),
+        Some(&EveryRoot),
     ))
 }
 
@@ -1603,7 +1604,7 @@ fn the_cut_is_taken_wherever_the_whole_was() {
             .entry(match did {
                 Cut::Exact => "exact",
                 Cut::Dropped => "cut",
-                Cut::Contested => "left whole",
+                Cut::Contested => "cut, a mined conflict kept",
             })
             .or_default() += 1;
         let short = atomic_bytes(&mut beef, subject).expect("written");
@@ -1613,12 +1614,12 @@ fn the_cut_is_taken_wherever_the_whole_was() {
                 format!("form {n} (tip {tip:?}), {did:?}: {what}"),
             ))
         };
-        if did != Cut::Dropped
+        if did == Cut::Exact
             && short != atomic_bytes(&mut before.clone(), subject).expect("written")
         {
             say("its bytes moved".into());
         }
-        if did == Cut::Dropped {
+        if did != Cut::Exact {
             let mut seen = HashSet::new();
             for entry in beef.txs() {
                 if !seen.insert(entry.txid()) {

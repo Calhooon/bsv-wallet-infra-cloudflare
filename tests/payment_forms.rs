@@ -1142,7 +1142,12 @@ fn signer(form: &Form) -> &'static str {
         .collect();
     let stored = beef(V2, &bumps, &entries);
     let word = NodeWord::at(Some(ChainTip::new(form.tip, MTP)));
-    match block_on(judgment_before_send(&stored, built.raw("S"), &word)) {
+    match block_on(judgment_before_send(
+        &stored,
+        built.raw("S"),
+        &word,
+        Some(&Headers::of(form)),
+    )) {
         Some(SendJudgment::Taken) => "sent",
         Some(SendJudgment::NotJudged(_)) => "sent, not judged",
         Some(SendJudgment::Refused(_)) => "refused",
@@ -1174,4 +1179,29 @@ fn an_own_action_over_one_the_bundle_shows_is_mined_is_sent() {
             ("8", "refused"),
         ]
     );
+}
+
+/// An own action is ended only where the header service confirms, then, the
+/// proofs the refusal rests on: denied or not answered, it is sent. A fault
+/// its own bytes show rests on no proof, and asks nothing.
+#[test]
+fn an_own_action_is_ended_only_over_proofs_the_header_service_confirms() {
+    // The form, and the proof its refusal rests on.
+    for (n, of) in [("39", "G"), ("48", "G"), ("7", "P"), ("8", "P")] {
+        for (header, want) in [
+            (Header::Held, "refused"),
+            (Header::Denied, "sent, not judged"),
+            (Header::NotHeld, "sent, not judged"),
+        ] {
+            let mut form = every_form().into_iter().find(|f| f.form == n).unwrap();
+            let rests = form.proofs.iter_mut().find(|p| p.of == of).unwrap();
+            rests.header = header;
+            assert_eq!(signer(&form), want, "form {n}, the proof of {of}");
+        }
+    }
+    for n in ["26", "27"] {
+        let mut form = every_form().into_iter().find(|f| f.form == n).unwrap();
+        form.proofs[0].header = Header::Denied;
+        assert_eq!(signer(&form), "refused", "form {n}");
+    }
 }

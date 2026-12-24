@@ -67,6 +67,7 @@ pub fn signer(b: &Built, tip: Option<u32>) -> V {
         &b.input_beef,
         &b.subject,
         &NodeWord::at(tip_at(tip)),
+        Some(&super::EveryRoot),
     )) {
         Some(SendJudgment::Taken) => V::Taken,
         Some(SendJudgment::Refused(e)) => V::of_error(&e),

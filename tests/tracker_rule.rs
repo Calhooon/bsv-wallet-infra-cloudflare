@@ -148,7 +148,16 @@ mod chain {
     use bsv_sdk::transaction::{Transaction, TransactionInput, TransactionOutput};
     use rust_wallet_infra::error::Error;
     use rust_wallet_infra::node_word::NodeWord;
+    use rust_wallet_infra::services::chaintracker::HeaderService;
     use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
+
+    struct EveryRoot;
+
+    impl HeaderService for EveryRoot {
+        async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
 
     fn key(n: u8) -> PrivateKey {
         PrivateKey::from_bytes(&[n; 32]).unwrap()
@@ -231,8 +240,13 @@ mod chain {
                 930_021,
                 &[a.to_binary(), b.to_binary(), c.to_binary()],
             );
-            let judged =
-                judgment_before_send(&input_beef, &own.to_binary(), &NodeWord::at(None)).await;
+            let judged = judgment_before_send(
+                &input_beef,
+                &own.to_binary(),
+                &NodeWord::at(None),
+                Some(&EveryRoot),
+            )
+            .await;
             match (wrong_key, judged) {
                 (true, Some(SendJudgment::Refused(Error::Refused { data, .. }))) => {
                     assert_eq!(data["code"], "ERR_SPEND_REFUSED", "{data}");

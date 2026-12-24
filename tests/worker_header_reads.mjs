@@ -273,6 +273,27 @@ try {
       silent: r => assert.equal(r.error?.code, -32603, JSON.stringify(r).slice(0, 400)),
     })
   })
+  await check('an_own_action_is_refused_only_over_proofs_the_header_service_confirms', async () => {
+    // The stored bundle carries the parent's proof; the store holds none.
+    const own = async () => {
+      const { parents: [parent], P } = wide(1, { lock: 0x00 })
+      const s = await signed(P, beef([[parent, 'proven']])), before = posted.length
+      return { parent, h: heights.get(txid(parent)), run: async () => { headerService(true); const r = await ask('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, ...s, sendWith: [] }]); return { r, sent: posted.length - before } } }
+    }
+    const denied = await own(); roots.delete(denied.h)
+    const d = await denied.run(); console.log(`  denied: ${reads()}`)
+    assert.equal(d.sent, 1, `denied: ${JSON.stringify(d.r).slice(0, 300)}`)
+    const silent = await own(); absent.add(silent.h)
+    const q = await silent.run(); absent.clear()
+    assert.equal(q.sent, 1, `unanswered: ${JSON.stringify(q.r).slice(0, 300)}`)
+    const confirmed = await own(), c = await confirmed.run()
+    assert.equal(c.sent, 0, 'sent over a proof the header service confirms'); assert.match(JSON.stringify(c.r), /ERR_SPEND_REFUSED|rror/)
+    assert.deepEqual([asked.many.length + asked.one.length], [1], 'one read')
+    // One not refused asks nothing.
+    const parent = tx(++marker), P = tx(++marker, [[parent, 0]], { outputs: 1 }), before = posted.length, s = await signed(P, beef([[parent, 'proven']]))
+    headerService(true); await process_(s)
+    assert.equal(posted.length, before + 1); assert.deepEqual([asked.many.length, asked.one.length], [0, 0])
+  })
   await check('a_height_the_header_service_does_not_hold_is_no_verdict', async () => {
     for (const door of [async b => ({ tx: b.toString('hex') }), b => atRest(b, `absent-${++marker}`)]) {
       const { parents, P } = wide(3), bytes = beef([...parents.map(t => [t, 'proven']), [P, 'raw']], P)

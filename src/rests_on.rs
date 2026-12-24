@@ -18,9 +18,10 @@
 //! carries it (its entry names that proof or not; never one of 64 bytes, which
 //! no path proves), or where a mined one spends it, at any depth.
 //!
-//! One bundle is left whole: where a mined transaction that would be dropped
-//! spends a coin the kept ones, not mined, spend. It is the proof that the payment cannot
-//! be mined, and who reads the bundle must still find it.
+//! One thing more is kept: a mined transaction no subject rests on that spends
+//! a coin the kept ones, not mined, spend, with what shows it is mined. It is
+//! the proof that the payment cannot be mined, and who reads the bundle must
+//! still find it.
 //!
 //! Stored rows are never rewritten for this: their bytes are cut where they
 //! are written out. What a payment door takes or refuses for given bytes is
@@ -110,8 +111,8 @@ pub enum Cut {
     Exact,
     /// Something was dropped.
     Dropped,
-    /// Left whole: a mined transaction no subject rests on spends a coin the
-    /// others spend.
+    /// A mined transaction no subject rests on spends a coin the others spend:
+    /// it is kept, with what shows it is mined, and all else was dropped.
     Contested,
 }
 
@@ -218,24 +219,49 @@ impl<'b> Lines<'b> {
             .collect()
     }
 
-    /// Whether a mined transaction outside `kept` spends a coin that one of
+    /// The outputs `txid`'s inputs spend.
+    fn spent_by(&self, txid: Txid) -> Vec<Outpoint> {
+        let raw = self.entry(txid).and_then(|(_, entry)| entry.raw_tx());
+        outpoints(raw.unwrap_or_default())
+    }
+
+    /// The mined transactions outside `kept` that spend a coin that one of
     /// `kept` that is not mined spends, or one of `spends`.
-    fn contested(&self, kept: &HashSet<Txid>, spends: &[Outpoint]) -> bool {
+    fn rivals(&self, kept: &HashSet<Txid>, spends: &[Outpoint]) -> Vec<Txid> {
         if self.stands.keys().all(|txid| kept.contains(txid)) {
-            return false;
+            return Vec::new();
         }
         let mined = self.mined();
-        let spent_by = |txid: &Txid| {
-            let raw = self.entry(*txid).and_then(|(_, entry)| entry.raw_tx());
-            outpoints(raw.unwrap_or_default())
-        };
         let mut coins: HashSet<Outpoint> = spends.iter().copied().collect();
-        coins.extend(kept.difference(&mined).flat_map(spent_by));
-        !coins.is_empty()
-            && mined
-                .difference(kept)
-                .flat_map(spent_by)
-                .any(|coin| coins.contains(&coin))
+        coins.extend(
+            kept.difference(&mined)
+                .flat_map(|txid| self.spent_by(*txid)),
+        );
+        let spends_one = |txid: &&Txid| {
+            let spent = self.spent_by(**txid);
+            spent.iter().any(|coin| coins.contains(coin))
+        };
+        mined.difference(kept).filter(spends_one).copied().collect()
+    }
+
+    /// What shows the mined `rivals` to be so: each of them, and each mined
+    /// transaction that spends one, at any depth.
+    fn shown_by(&self, rivals: &[Txid]) -> Vec<Txid> {
+        let mut children: HashMap<Txid, Vec<Txid>> = HashMap::new();
+        for txid in self.mined() {
+            for (prev, _) in self.spent_by(txid) {
+                children.entry(prev).or_default().push(txid);
+            }
+        }
+        reach(rivals.iter().copied(), |txid| {
+            Some(children.get(&txid).cloned().unwrap_or_default())
+        })
+    }
+
+    /// The first BUMP that carries `txid`, whose height is its coin's.
+    fn first_bump_of(&self, txid: Txid) -> Option<usize> {
+        let of = self.carried.iter().filter(|(_, carried)| *carried == txid);
+        of.map(|(bump, _)| *bump).min()
     }
 }
 
@@ -246,8 +272,9 @@ impl<'b> Lines<'b> {
 /// not move; a txid written twice is written once.
 ///
 /// Every reader that takes the whole takes the cut: what is dropped is on no
-/// line a subject needs. The one thing dropped transactions could say of the
-/// payment, that a mined one spent its coin, leaves the bundle whole.
+/// line a subject needs. The one thing another transaction can say of the
+/// payment, that it is mined and spent its coin, is kept with what shows it
+/// ([`Cut::Contested`]).
 pub fn cut(beef: &mut Beef, subjects: &[Txid], spends: &[Outpoint]) -> Cut {
     let lines = Lines::of(beef);
     let kept = lines.reached(subjects, &HashSet::new());
@@ -256,9 +283,16 @@ pub fn cut(beef: &mut Beef, subjects: &[Txid], spends: &[Outpoint]) -> Cut {
     if kept.len() == beef.txs().len() && used.len() == beef.bumps().len() {
         return Cut::Exact;
     }
-    if lines.contested(&kept, spends) {
-        return Cut::Contested;
-    }
+    let rivals = lines.rivals(&kept, spends);
+    let (kept, used, done) = if rivals.is_empty() {
+        (kept, used, Cut::Dropped)
+    } else {
+        let mut from = subjects.to_vec();
+        from.extend(lines.shown_by(&rivals));
+        let kept = lines.reached(&from, &HashSet::new());
+        let used = lines.bumps_of(&kept);
+        (kept.into_iter().collect(), used, Cut::Contested)
+    };
     let stays: Vec<bool> = beef
         .txs()
         .iter()
@@ -271,7 +305,7 @@ pub fn cut(beef: &mut Beef, subjects: &[Txid], spends: &[Outpoint]) -> Cut {
     let mut stays = stays.into_iter();
     beef.retain_txs(|_| stays.next().unwrap_or(true));
     beef.retain_bumps(|at, _| used.contains(&at));
-    Cut::Dropped
+    done
 }
 
 /// Whether `beef` carries what `subjects` rest on and nothing else.
@@ -283,8 +317,8 @@ pub fn is_exact(beef: &Beef, subjects: &[Txid]) -> bool {
 
 /// `beef` from its `subjects`, the walk stopped at each transaction of
 /// `known` too, which is written by its id alone (`listOutputs`'s
-/// `knownTxids`). A subject is always whole. A contested bundle is left whole
-/// ([`cut`]).
+/// `knownTxids`). A subject is always whole. A contested bundle names none by
+/// its id ([`cut`]).
 pub fn cut_at_known(
     beef: &mut Beef,
     subjects: &[Txid],
@@ -384,6 +418,58 @@ impl Outgoing {
             .filter(|entry| entry.is_txid_only())
             .map(BeefTx::txid)
             .filter(|txid| own.contains(txid))
+            .collect()
+    }
+
+    /// The proofs a refusal of `txid` rests on, each its height and the root it
+    /// computes: of its input `vin`, or of the whole of it. `conflict`: the
+    /// refusal is of an output not there to spend.
+    ///
+    /// - A coin another transaction, mined, spent: the proofs that show that
+    ///   one to be mined. One no transaction shows mined spent, or its
+    ///   creator does not have, rests on none: the bytes say it.
+    /// - Else the coin's height, or the transaction's own where the refusal
+    ///   is of the whole of it: the proof of each creator, or where it has
+    ///   none, those its height is no lower than, each line ended at its first
+    ///   proof.
+    ///
+    /// `None` where one of them computes no root.
+    pub fn grounds(
+        &self,
+        txid: Txid,
+        vin: Option<u32>,
+        conflict: bool,
+    ) -> Option<Vec<(u32, String)>> {
+        let lines = Lines::of(&self.beef);
+        let spent = lines.spent_by(txid);
+        let spent: Vec<Outpoint> = match vin {
+            Some(vin) => spent.get(vin as usize).copied().into_iter().collect(),
+            None => spent,
+        };
+        let bumps: HashSet<usize> = if conflict {
+            let mined = lines.mined().into_iter().filter(|rival| *rival != txid);
+            let rivals: Vec<Txid> = mined
+                .filter(|rival| lines.spent_by(*rival).iter().any(|c| spent.contains(c)))
+                .collect();
+            let shown = lines.shown_by(&rivals);
+            let first = shown.into_iter().filter_map(|t| lines.first_bump_of(t));
+            first.collect()
+        } else {
+            let from = spent.into_iter().map(|(prev, _)| prev);
+            let reached = reach(from, |of| {
+                let (_, entry) = lines.entry(of)?;
+                match lines.first_bump_of(of) {
+                    Some(_) => Some(Vec::new()),
+                    None if entry.is_txid_only() => Some(Vec::new()),
+                    None => lines.parents(of),
+                }
+            });
+            let first = reached.into_iter().filter_map(|t| lines.first_bump_of(t));
+            first.collect()
+        };
+        let bumps = bumps.into_iter().map(|at| &self.beef.bumps()[at]);
+        bumps
+            .map(|bump| Some((bump.block_height, bump.compute_root(None).ok()?.to_string())))
             .collect()
     }
 
@@ -731,8 +817,9 @@ mod tests {
     }
 
     /// A mined transaction that spends a coin the kept ones spend, or one the
-    /// action will spend, leaves the bundle whole: proven itself, or an
-    /// ancestor of one that is. One nothing shows to be mined does not.
+    /// action will spend, is kept with what shows it is mined: its own proof,
+    /// or one that spends it and is proven. All else no subject rests on is
+    /// dropped, and so is a spend nothing shows to be mined.
     #[test]
     fn a_cut_never_drops_a_mined_conflict() {
         let mined = tx(2, &[]);
@@ -740,6 +827,7 @@ mod tests {
         let subject = tx(5, &[(&parent, 0)]);
         let rival = tx(6, &[(&parent, 0)]);
         let after = tx(7, &[(&rival, 0)]);
+        let (other, beside) = (tx(8, &[]), tx(9, &[]));
         let of = |rival_proven, after_proven| {
             bundle(&[
                 (&mined, true),
@@ -747,16 +835,19 @@ mod tests {
                 (&subject, false),
                 (&rival, rival_proven),
                 (&after, after_proven),
+                (&other, true),
+                (&beside, false),
             ])
         };
-        for (name, beef, want) in [
-            ("the rival proven", of(true, false), Cut::Contested),
-            ("its child proven", of(false, true), Cut::Contested),
-            ("neither proven", of(false, false), Cut::Dropped),
+        for (name, beef, want, left, proofs) in [
+            ("the rival proven", of(true, false), Cut::Contested, 4, 2),
+            ("its child proven", of(false, true), Cut::Contested, 5, 2),
+            ("neither proven", of(false, false), Cut::Dropped, 3, 1),
         ] {
             let mut cut_beef = beef.clone();
             assert_eq!(cut(&mut cut_beef, &[id(&subject)], &[]), want, "{name}");
-            assert_eq!(cut_beef.txs().len() == 5, want == Cut::Contested, "{name}");
+            let kept = (cut_beef.txs().len(), cut_beef.bumps().len());
+            assert_eq!(kept, (left, proofs), "{name}");
         }
         // The rival's proof is carried and its entry names none.
         let mut beef = of(false, false);
