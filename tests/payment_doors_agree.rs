@@ -507,12 +507,12 @@ fn tip_at(height: Option<u32>) -> Option<ChainTip> {
 
 /// The at-rest door, with the chain's tip at `tip` (`None`: no tip).
 fn at_rest(b: &Built, tip: Option<u32>) -> (V, String) {
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: &b.bytes[..],
         size: 64 * 1024,
     };
     match block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&EveryRoot),
         b.bytes.len() as u64,
         Roots::Checked,
@@ -1764,12 +1764,12 @@ fn the_three_refusals_are_told_apart_by_a_member() {
             TipFrom::Held(tip_at(tip)),
         ))
         .unwrap_err();
-        let mut source = Chunked {
+        let source = || Chunked {
             inner: &b.bytes[..],
             size: 64 * 1024,
         };
         let rest_err: Error = block_on(read_at_rest(
-            &mut source,
+            source,
             Some(&EveryRoot),
             b.bytes.len() as u64,
             Roots::Checked,

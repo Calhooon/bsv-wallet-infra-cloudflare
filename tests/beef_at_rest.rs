@@ -150,12 +150,12 @@ fn the_payments_at_rest_are_read_one_element_in_hand_and_their_subject_handed_ov
         let (raw, txid) = subject(n);
         let headers = ChainHeaders::honest();
         let start = heap::start();
-        let mut source = Chunked {
+        let source = || Chunked {
             inner: ChainSource::atomic(n),
             size: CHUNK,
         };
         let read = block_on(read_at_rest(
-            &mut source,
+            source,
             Some(&headers),
             size,
             Roots::Checked,
@@ -202,12 +202,12 @@ fn the_payments_at_rest_are_read_one_element_in_hand_and_their_subject_handed_ov
 #[test]
 fn a_proven_subject_is_handed_over_with_its_proof() {
     let size = support::beef_chain::atomic_size(1);
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: ChainSource::atomic(1),
         size: 7,
     };
     let read = block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&ChainHeaders::honest()),
         size,
         Roots::Checked,
@@ -236,18 +236,20 @@ fn a_refusal_names_the_offset_and_the_kind_the_library_names() {
     let mut broken = whole.clone();
     let last_input = whole.len() - (4 + 1 + 32 + 4 + 1 + 4 + 1 + 8 + 1 + 1 + 4) + 5;
     broken[last_input] ^= 0xFF;
+    let subject = bsv_sdk::primitives::sha256d(&broken[last_input - 5..broken.len()]);
+    broken[4..36].copy_from_slice(&subject);
     // Cut inside the third transaction.
     let cut = whole[..whole.len() - 70].to_vec();
     for (name, bytes) in [("broken", broken), ("cut", cut)] {
         let Verdict::Invalid { offset, kind, .. } = library_verdict(&bytes) else {
             panic!("{name}: the library accepts it");
         };
-        let mut source = Chunked {
+        let source = || Chunked {
             inner: &bytes[..],
             size: 13,
         };
         let err = block_on(read_at_rest(
-            &mut source,
+            source,
             Some(&ChainHeaders::honest()),
             bytes.len() as u64,
             Roots::Checked,
@@ -297,12 +299,12 @@ fn a_subject_that_needs_the_mining_tip_is_declined_not_refused() {
         matches!(library_verdict(&bytes), Verdict::Unverifiable { .. }),
         "the library declines"
     );
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: &bytes[..],
         size: CHUNK,
     };
     let err = block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&ChainHeaders::honest()),
         bytes.len() as u64,
         Roots::Checked,
@@ -326,12 +328,12 @@ fn a_root_the_headers_do_not_carry_is_refused_at_its_bump() {
         carry: false,
         ..ChainHeaders::honest()
     };
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: ChainSource::atomic(3),
         size: CHUNK,
     };
     let err = block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&headers),
         size,
         Roots::Checked,
@@ -352,12 +354,12 @@ fn a_header_service_that_cannot_answer_is_no_acceptance_and_no_refusal() {
         fail: true,
         ..ChainHeaders::honest()
     };
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: ChainSource::atomic(3),
         size: CHUNK,
     };
     let err = block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&headers),
         size,
         Roots::Checked,
@@ -371,12 +373,12 @@ fn a_header_service_that_cannot_answer_is_no_acceptance_and_no_refusal() {
 fn bytes_other_than_the_reference_names_are_not_read_as_it() {
     let size = support::beef_chain::atomic_size(3);
     for claimed in [size - 1, size + 1] {
-        let mut source = Chunked {
+        let source = || Chunked {
             inner: ChainSource::atomic(3),
             size: CHUNK,
         };
         let err = block_on(read_at_rest(
-            &mut source,
+            source,
             Some(&ChainHeaders::honest()),
             claimed,
             Roots::Checked,
@@ -394,12 +396,12 @@ fn a_beef_that_is_not_atomic_is_refused() {
         let mut s = ChainSource::new(3);
         std::io::copy(&mut s, &mut std::io::sink()).unwrap()
     };
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: ChainSource::new(3),
         size: CHUNK,
     };
     let err = block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&ChainHeaders::honest()),
         size,
         Roots::Checked,
@@ -454,12 +456,12 @@ fn a_64_byte_subject_naming_a_bump_that_does_not_carry_it_is_refused() {
     beef.extend_from_slice(&[1, 0]);
     beef.extend_from_slice(&subject);
     let size = beef.len() as u64;
-    let mut source = Chunked {
-        inner: std::io::Cursor::new(beef),
+    let source = || Chunked {
+        inner: std::io::Cursor::new(&beef),
         size: 7,
     };
     match block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&ChainHeaders::honest()),
         size,
         Roots::Checked,
@@ -498,12 +500,12 @@ fn a_64_byte_subject_is_handed_over_without_a_proof() {
     beef.extend_from_slice(&[1, 1]);
     beef.extend_from_slice(&subject);
     let size = beef.len() as u64;
-    let mut source = Chunked {
-        inner: std::io::Cursor::new(beef),
+    let source = || Chunked {
+        inner: std::io::Cursor::new(&beef),
         size: 7,
     };
     let read = block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&EveryRoot),
         size,
         Roots::Checked,

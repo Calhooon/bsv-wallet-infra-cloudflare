@@ -212,7 +212,7 @@ fn refusals_of(bytes: &[u8], tip: Option<u32>) -> [(&'static str, Error); 2] {
     ))
     .expect_err("the inline door refuses it");
     let rest = block_on(read_at_rest(
-        &mut SliceSource(bytes),
+        || SliceSource(bytes),
         Some(&EveryRoot),
         bytes.len() as u64,
         Roots::Checked,
@@ -498,8 +498,8 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_IMMATURE_COINBASE", "", "processAction", "processAction: input 0 of {t} spends a coinbase of height 967798 not matured for the next block"),
         ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work)"),
         ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1133: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work); not judged invalid"),
-        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time)"),
-        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 224: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: {t} is not judged (the payment does not rest on this transaction, and the payment was not judged: present the same payment again with only what it rests on, each line ending at its first proven transaction, and do not pay a second time)"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 157: {t} is not judged (the payment does not rest on this transaction, and the payment was not judged: present the same payment again with only what it rests on, each line ending at its first proven transaction, and do not pay a second time); not judged invalid"),
         ("ERR_NOT_JUDGED", "coinEraUnsettled", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined)"),
     ];
     let met: Vec<(String, String, &str, String)> = met

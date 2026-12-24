@@ -246,12 +246,11 @@ pub async fn judgment_before_send(
 }
 
 async fn judge_outgoing(outgoing: &mut Outgoing, word: &NodeWord) -> Option<SendJudgment> {
-    use crate::beef_at_rest::{read_own, Roots, SliceSource, TipFrom};
+    use crate::beef_at_rest::{read_own, AsCarried, Roots, SliceSource, TipFrom};
     let bytes = outgoing.judged().ok()?;
-    let mut source = SliceSource(&bytes);
     let judged = read_own(
-        &mut source,
-        Some(&OwnProofs),
+        || SliceSource(&bytes),
+        Some(&AsCarried),
         bytes.len() as u64,
         Roots::Checked,
         TipFrom::Held(crate::node_word::no_older_than(
@@ -277,16 +276,6 @@ async fn judge_outgoing(outgoing: &mut Outgoing, word: &NodeWord) -> Option<Send
 fn refused(e: AtRestError) -> Error {
     let message = format!("processAction: {}", e.verdict_words());
     e.into_error(message)
-}
-
-/// The signer's own bundle: every root it carries is taken as carried, as
-/// the wallet stored it.
-struct OwnProofs;
-
-impl crate::services::chaintracker::HeaderService for OwnProofs {
-    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> std::result::Result<bool, String> {
-        Ok(true)
-    }
 }
 
 /// Append against the current DB value, so concurrent posts cannot lose notes.

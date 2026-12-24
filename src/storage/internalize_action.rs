@@ -644,8 +644,8 @@ pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
 /// strict) none does. A spend the word refuses is refused with `data.code`
 /// `ERR_SPEND_REFUSED`; one not judged (a coin or a spend before Genesis, a
 /// coin whose era its interval does not settle, a budget passed, a check
-/// only a mining tip answers, a parent given by its id alone, an output a
-/// transaction the payment does not rest on takes) with
+/// only a mining tip answers, a parent given by its id alone, a transaction the
+/// payment does not rest on, a mined one without its own proof) with
 /// `ERR_NOT_JUDGED` and its `data.cause`.
 pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService>(
     tx: &[u8],
@@ -654,9 +654,8 @@ pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService
     roots: crate::beef_at_rest::Roots,
     tip: crate::beef_at_rest::TipFrom,
 ) -> Result<()> {
-    let mut source = crate::beef_at_rest::SliceSource(tx);
-    match crate::beef_at_rest::read_at_rest(&mut source, headers, tx.len() as u64, roots, tip).await
-    {
+    let bytes = || crate::beef_at_rest::SliceSource(tx);
+    match crate::beef_at_rest::read_at_rest(bytes, headers, tx.len() as u64, roots, tip).await {
         Ok(_) => Ok(()),
         Err(e) => {
             let message = format!(
@@ -808,16 +807,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             )
         })?;
         let object = crate::beef_at_rest::open(store, &reference, caller).await?;
-        let mut source = crate::beef_at_rest::body_of(&object)?;
+        let bytes = crate::beef_at_rest::AtRestBytes {
+            store,
+            reference: &reference,
+            caller,
+            first: Some(crate::beef_at_rest::body_of(&object)?),
+        };
         let reading = crate::beef_at_rest::read_at_rest(
-            &mut source,
+            bytes,
             Some(headers),
             reference.size,
             crate::beef_at_rest::Roots::Checked,
             crate::beef_at_rest::TipFrom::Headers,
         )
         .await?;
-        drop(source);
         drop(object);
         let more = reading.carries_more;
         let subject = Subject {
