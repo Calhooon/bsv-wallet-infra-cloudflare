@@ -1701,6 +1701,8 @@ try {
     const parent = tx([0, 1].map(vout => ({ prev: hash(grand.raw), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [LATER, LATER], 0)
     const sign = async p => tx([0, 1].map(vout => ({ prev: hash(p), vout, script: Buffer.alloc(0), sequence: 0xffffffff })), [TRUE], 0)
     const a = await action(18, { parent, parentLock: LATER, inputBeef: beefOf([grand, { raw: parent }]), sign })
+    // Its second input's row, held for the action as the first's is.
+    await sexec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, spent_by) VALUES (?, ?, ?, 1, 1000, 'storage', 'fixture', 'custom', ?, ?, 0, ?)", owner, a.parentId, sBasket, txid(parent), LATER, a.childId)
     headerRoots.set(700000, Buffer.from(hash(grand.raw)).reverse().toString('hex'))
     const before = signerPosts
     const r = await processIt(a)

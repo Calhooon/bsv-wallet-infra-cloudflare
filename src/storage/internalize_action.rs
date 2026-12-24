@@ -1474,15 +1474,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     Ok(())
                 };
                 // A merge that writes the broadcast request: at the take,
-                // the outputs the monitor frees are offered, as the
-                // monitor's take offers them (best-effort, as every write
+                // the caller's own outputs the monitor frees are offered, as
+                // the monitor's take offers every holder's (best-effort, as every write
                 // after a take is).
                 if heal && post == PostOutcome::Sent {
-                    let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
-                        .bind(now)
-                        .bind(txid.as_str())
-                        .execute(self.db)
-                        .await;
+                    let freed = Query::new(format!(
+                        "{} AND user_id = ?",
+                        crate::monitor::REMARK_FREED_OUTPUTS_SQL
+                    ))
+                    .bind(now)
+                    .bind(txid.as_str())
+                    .bind(user_id)
+                    .execute(self.db)
+                    .await;
                     written_after_take(&txid, "the outputs' offer", freed);
                 }
                 if let PostOutcome::Rejected(own) = &post {

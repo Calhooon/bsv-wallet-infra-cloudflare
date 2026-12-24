@@ -31,6 +31,13 @@ struct SpentCountRow {
 // Abortable statuses
 // =============================================================================
 
+/// Holds where no other user holds the aborted transaction, unless failed. A
+/// condition of each write of the abort, so all of them are made or none.
+/// Binds: transaction_id, user_id.
+const HELD_BY_CALLER_ALONE: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
+     WHERE o.txid = (SELECT a.txid FROM transactions a WHERE a.transaction_id = ?) \
+       AND o.user_id != ? AND o.status != 'failed')";
+
 const ABORTABLE_STATUSES: &[&str] = &["unsigned", "unprocessed", "nosend", "nonfinal", "unfail"];
 
 fn is_abortable(status: &str) -> bool {
@@ -45,6 +52,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// Abort an outgoing transaction: release locked UTXOs, mark transaction failed.
     ///
     /// The reference can be a transaction reference string or a txid (64 hex chars).
+    /// A transaction another user also holds is not aborted: the call is
+    /// refused and writes nothing.
     pub async fn abort_action(&self, user_id: i64, reference: &str) -> Result<bool> {
         // Step 1: Find the transaction by reference or txid
         let tx = self.find_transaction_for_abort(user_id, reference).await?;
@@ -174,6 +183,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
         let mut batch = BatchCollector::new(self.db);
 
+        // The binds of each write: updated_at, transaction_id, then the
+        // condition's.
+        let binds = || {
+            vec![
+                QVal::Text(now_str.clone()),
+                QVal::Int(tx_id),
+                QVal::Int(tx_id),
+                QVal::Int(user_id),
+            ]
+        };
+
         // Release locked inputs (outputs that were marked as spent by this transaction).
         // NOTE (G4): do NOT clear `reserved_until` here — reservations placed via
         // the reserveOutputs RPC survive an abort and are released only by
@@ -182,14 +202,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // (basket NULL + spendable 0, e.g. spent externally on-chain) from
         // being resurrected to spendable=1 by this release.
         batch.add(
-            "UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by = ? AND basket_id IS NOT NULL",
-            vec![QVal::Text(now_str.clone()), QVal::Int(tx_id)],
+            &format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by = ? AND basket_id IS NOT NULL AND {HELD_BY_CALLER_ALONE}"),
+            binds(),
         )?;
 
         // Mark the transaction as failed
+        let marked_failed = batch.len();
         batch.add(
-            "UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ?",
-            vec![QVal::Text(now_str.clone()), QVal::Int(tx_id)],
+            &format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ? AND {HELD_BY_CALLER_ALONE}"),
+            binds(),
         )?;
 
         // Kill the proven_tx_req so the monitor can never broadcast an
@@ -200,10 +221,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // a real double-spend race against whatever re-spent them (audit
         // C2). Only non-terminal, pre-proof statuses are clobbered.
         batch.add(
-            "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+            &format!(
+                "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
              WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = ?) \
-               AND status IN ('unsent', 'nosend', 'sending', 'unprocessed', 'unmined', 'unknown', 'unconfirmed', 'callback')",
-            vec![QVal::Text(now_str.clone()), QVal::Int(tx_id)],
+               AND status IN ('unsent', 'nosend', 'sending', 'unprocessed', 'unmined', 'unknown', 'unconfirmed', 'callback') \
+               AND {HELD_BY_CALLER_ALONE}"
+            ),
+            binds(),
         )?;
         // The request this abort marked keeps why: aborted by its maker.
         if let Some(txid) = abort_txid.as_deref() {
@@ -221,7 +245,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             )?;
         }
 
-        batch.execute().await?;
+        let written = batch.execute().await?;
+        let failed = match written.get(marked_failed) {
+            Some(r) => r
+                .meta()
+                .map_err(|e| Error::DatabaseError(e.to_string()))?
+                .and_then(|m| m.changes)
+                .unwrap_or(0),
+            None => 0,
+        };
+        if failed == 0 {
+            return Err(Error::ValidationError(format!(
+                "Cannot abort: transaction {} has been handed on and may still be sent",
+                abort_txid.unwrap_or_default()
+            )));
+        }
 
         Ok(true)
     }

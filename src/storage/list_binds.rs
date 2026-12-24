@@ -442,7 +442,7 @@ fn proven_tx_req_filters_bind_as_one_parameter() {
     }))
     .unwrap();
     let (sql, params) = super::proven_tx_reqs::find_sql(1, &args);
-    assert_eq!(params.len(), 6);
+    assert_eq!(params.len(), 8);
     let rows = run(&limited, &sql, &params).unwrap();
     assert_eq!(rows.len(), N as usize / 2);
     let unfiltered: crate::types::FindProvenTxReqsArgs =

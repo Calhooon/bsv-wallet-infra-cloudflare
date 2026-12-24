@@ -54,6 +54,8 @@ struct OutputForProcessRow {
 
 #[derive(Debug, Deserialize)]
 struct ProvenTxReqIdRow {
+    has_beef: f64,
+    shared: f64,
     proven_tx_req_id: Option<f64>,
     status: Option<String>,
 }
@@ -200,6 +202,30 @@ pub fn check_signed_output(
         ))),
     }
 }
+
+/// The signed transaction spends what its action allocated: the outpoints
+/// its inputs name are those of the outputs `createAction` locked for it
+/// (named or selected; an action has no other input), each once.
+pub fn check_signed_inputs(raw_tx: &[u8], mut allocated: Vec<(String, u32)>) -> Result<()> {
+    let mut signed = crate::monitor::parse_input_outpoints(raw_tx);
+    signed.sort();
+    allocated.sort();
+    if signed == allocated {
+        return Ok(());
+    }
+    Err(Error::ValidationError(
+        "rawTx inputs not equal to the inputs of the action.".to_string(),
+    ))
+}
+
+/// Whether a call moves a transaction's request, which is one row for every
+/// user who holds the transaction. While another user holds it too (its row
+/// not failed), only forward, from `nosend`; and a request that has ended
+/// (`invalid`, `doubleSpend`) stays ended where any other user has a row of it.
+/// Binds: user_id.
+const REQ_MOVES: &str = "(status = 'nosend' OR NOT EXISTS (SELECT 1 FROM transactions o \
+     WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? \
+       AND (o.status != 'failed' OR proven_tx_reqs.status IN ('invalid', 'doubleSpend'))))";
 
 /// Where `createAction` kept an output's script, read from its row: in the
 /// row; in the bucket (the row's column NULL and the length it records over
@@ -459,6 +485,27 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             check_signed_output(raw_tx, &output_scripts, vout, stored.as_deref())?;
         }
 
+        // And every input against the outputs locked for this action.
+        #[derive(Deserialize)]
+        struct AllocatedRow {
+            txid: Option<String>,
+            vout: f64,
+        }
+        let allocated: Vec<AllocatedRow> = Query::new(
+            "SELECT DISTINCT txid, vout FROM outputs WHERE spent_by = ? AND user_id = ?",
+        )
+        .bind(tx_id)
+        .bind(user_id)
+        .fetch_all(self.db)
+        .await?;
+        check_signed_inputs(
+            raw_tx,
+            allocated
+                .into_iter()
+                .map(|o| (o.txid.unwrap_or_default(), o.vout as u32))
+                .collect(),
+        )?;
+
         bench.lap("setup");
 
         // =====================================================================
@@ -580,7 +627,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // Step 10: Create or update proven_tx_req for broadcast tracking
         // =====================================================================
         let existing_req: Option<ProvenTxReqIdRow> =
-            Query::new("SELECT proven_tx_req_id, status FROM proven_tx_reqs WHERE txid = ?")
+            Query::new("SELECT proven_tx_req_id, status, input_beef IS NOT NULL AS has_beef, EXISTS (SELECT 1 FROM transactions o WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ?) AS shared FROM proven_tx_reqs WHERE txid = ?")
+                .bind(user_id)
                 .bind(provided_txid)
                 .fetch_optional(self.db)
                 .await?;
@@ -592,14 +640,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // raw_tx is NOT NULL in schema AND always present — bind directly
             // (matches reference, keeps constraint honest). Only input_beef
             // (nullable, potentially huge) goes through BlobStore.
+            // A request another user's transaction also rests on keeps the
+            // BEEF it stores.
+            let keeps_beef = req.shared != 0.0
+                && (req.has_beef != 0.0
+                    || store
+                        .get("proven_tx_reqs", req_id, "input_beef", None)
+                        .await?
+                        .is_some());
             let req_ib_d1 = match input_beef_bytes.as_deref() {
-                Some(bytes) => {
+                Some(bytes) if !keeps_beef => {
                     store
                         .put("proven_tx_reqs", req_id, "input_beef", bytes)
                         .await?
                         .0
                 }
-                None => None,
+                _ => None,
             };
 
             // Update with raw_tx + input_beef even if status is terminal.
@@ -610,23 +666,26 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if matches!(existing_status, "completed" | "unmined" | "unproven") {
                 // Terminal state — preserve status but fill in missing data
                 Query::new(
-                    "UPDATE proven_tx_reqs SET raw_tx = ?, input_beef = ?, updated_at = ? WHERE proven_tx_req_id = ?",
+                    "UPDATE proven_tx_reqs SET raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, updated_at = ? WHERE proven_tx_req_id = ?",
                 )
                 .bind(raw_tx)
+                .bind(i64::from(keeps_beef))
                 .bind(req_ib_d1)
                 .bind(now)
                 .bind(req_id)
                 .execute(self.db)
                 .await?;
             } else {
-                Query::new(
-                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = ?, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
-                )
+                Query::new(format!(
+                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND {REQ_MOVES}"
+                ))
                 .bind(req_status)
                 .bind(raw_tx)
+                .bind(i64::from(keeps_beef))
                 .bind(req_ib_d1)
                 .bind(now)
                 .bind(req_id)
+                .bind(user_id)
                 .execute(self.db)
                 .await?;
             }
@@ -774,7 +833,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         vec![QVal::Text(now_str.clone()), QVal::Int(tx_id)],
                     );
                     let _ = bcast_batch.add(
-                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ?",
+                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status != 'completed'",
                         vec![QVal::Text(now_str.clone()), QVal::Text(provided_txid.to_string())],
                     );
                     let _ = bcast_batch.add(

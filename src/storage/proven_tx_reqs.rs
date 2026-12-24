@@ -18,6 +18,7 @@ struct Row {
     notify: String,
     raw_tx: String,
     input_beef: String,
+    beef_answered: f64,
     proven_tx_id: Option<f64>,
     batch: Option<String>,
     created_at: String,
@@ -62,9 +63,13 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
                 raw_tx: store
                     .get("proven_tx_reqs", id, "raw_tx", decode(&r.raw_tx)?)
                     .await?,
-                input_beef: store
-                    .get("proven_tx_reqs", id, "input_beef", decode(&r.input_beef)?)
-                    .await?,
+                input_beef: if r.beef_answered != 0.0 {
+                    store
+                        .get("proven_tx_reqs", id, "input_beef", decode(&r.input_beef)?)
+                        .await?
+                } else {
+                    None
+                },
                 proven_tx_id: r.proven_tx_id.map(|v| v as i64),
                 batch: r.batch,
                 created_at: date(&r.created_at)?,
@@ -80,14 +85,16 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
 /// who holds its transaction, and is answered to each of them: its `notify`
 /// names the caller's own transactions of that txid, and its `history` is
 /// answered without its `notes`, its `refusal` record and its `refusalHeld`
-/// record; its other keys stay.
+/// record; its other keys stay. Its `input_beef` is answered to the caller who
+/// is its transaction's one holder, or whose transaction the stored `notify`
+/// names (the maker's, whose `processAction` wrote the request); else null.
 pub(crate) fn find_sql(
     user_id: i64,
     args: &FindProvenTxReqsArgs,
 ) -> (String, Vec<crate::d1::QVal>) {
-    let mut sql = String::from("SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, CASE WHEN json_valid(r.history) THEN json_remove(r.history, '$.notes', '$.refusal', '$.refusalHeld') ELSE '{}' END AS history, r.notified, (SELECT json_object('transactionIds', json_group_array(own.transaction_id)) FROM (SELECT t.transaction_id FROM transactions t WHERE t.txid = r.txid AND t.user_id = ? ORDER BY t.transaction_id) own) AS notify, hex(r.raw_tx) AS raw_tx, hex(r.input_beef) AS input_beef, r.proven_tx_id, r.batch, r.created_at, r.updated_at FROM proven_tx_reqs r WHERE EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.user_id = ?)");
-    // The user of `notify`, then of the scope.
-    let mut values = vec![crate::d1::QVal::Int(user_id), crate::d1::QVal::Int(user_id)];
+    let mut sql = String::from("SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, CASE WHEN json_valid(r.history) THEN json_remove(r.history, '$.notes', '$.refusal', '$.refusalHeld') ELSE '{}' END AS history, r.notified, (SELECT json_object('transactionIds', json_group_array(own.transaction_id)) FROM (SELECT t.transaction_id FROM transactions t WHERE t.txid = r.txid AND t.user_id = ? ORDER BY t.transaction_id) own) AS notify, hex(r.raw_tx) AS raw_tx, hex(r.input_beef) AS input_beef, (NOT EXISTS (SELECT 1 FROM transactions o WHERE o.txid = r.txid AND o.user_id != ?) OR EXISTS (SELECT 1 FROM transactions m WHERE m.txid = r.txid AND m.user_id = ? AND m.transaction_id IN (SELECT value FROM json_each(CASE WHEN json_valid(r.notify) THEN r.notify ELSE '{}' END, '$.transactionIds')))) AS beef_answered, r.proven_tx_id, r.batch, r.created_at, r.updated_at FROM proven_tx_reqs r WHERE EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.user_id = ?)");
+    // The user of `notify`, of `beef_answered` twice, then of the scope.
+    let mut values: Vec<crate::d1::QVal> = (0..4).map(|_| user_id.into()).collect();
     for (column, filter) in [
         ("r.txid", args.txids.clone()),
         (

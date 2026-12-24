@@ -135,8 +135,8 @@ pub struct RelinquishCertificateArgs {
     pub certifier: Option<String>,
 }
 
-/// `relinquishCertificate`'s read: the certificate the arguments name, not
-/// yet relinquished.
+/// `relinquishCertificate`'s read: the caller's own certificate the arguments
+/// name, not yet relinquished.
 pub(crate) fn relinquish_certificate_lookup(
     user_id: i64,
     args: &RelinquishCertificateArgs,
@@ -156,28 +156,14 @@ pub(crate) fn relinquish_certificate_lookup(
         .bind(args.certifier.as_deref()))
     } else if let Some(cid) = args.certificate_id {
         Ok(
-            Query::new("SELECT * FROM certificates WHERE certificate_id = ? AND is_deleted = 0")
-                .bind(cid),
+            Query::new("SELECT * FROM certificates WHERE certificate_id = ? AND user_id = ? AND is_deleted = 0")
+                .bind(cid)
+                .bind(user_id),
         )
     } else {
         Err(Error::ValidationError(
             "relinquishCertificate requires serialNumber or certificateId".to_string(),
         ))
-    }
-}
-
-/// The certificate to relinquish from what the read found: none when it found
-/// none, a refusal when the row is another user's.
-pub(crate) fn relinquish_certificate_target(
-    found: Option<(i64, i64)>,
-    user_id: i64,
-) -> Result<Option<i64>> {
-    match found {
-        None => Ok(None),
-        Some((_, owner)) if owner != user_id => Err(Error::ValidationError(
-            "Certificate does not belong to this user".to_string(),
-        )),
-        Some((certificate_id, _)) => Ok(Some(certificate_id)),
     }
 }
 
@@ -432,7 +418,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     }
 
     /// Soft-delete a certificate by setting is_deleted = 1.
-    /// Identifies the certificate by serial_number or certificate_id. Verifies ownership.
+    /// Identifies the certificate by serial_number or certificate_id, among the caller's own.
     pub async fn relinquish_certificate(
         &self,
         user_id: i64,
@@ -441,10 +427,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let cert: Option<CertificateRow> = relinquish_certificate_lookup(user_id, &args)?
             .fetch_optional(self.db)
             .await?;
-        let found = cert
-            .map(|c| c.into_table())
-            .map(|c| (c.certificate_id, c.user_id));
-        let Some(certificate_id) = relinquish_certificate_target(found, user_id)? else {
+        let Some(certificate_id) = cert.map(|c| c.into_table().certificate_id) else {
             return Ok(false);
         };
         let meta = relinquish_certificate_update(Utc::now(), certificate_id, user_id)
