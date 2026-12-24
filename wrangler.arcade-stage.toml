@@ -15,7 +15,8 @@ workers_dev = true
 # worker-to-worker fetches to *.workers.dev are blocked by Cloudflare
 # (error 1042 class; the monitor's currentHeight was failing and silently
 # falling back to WoC). Verified live: /currentHeight answers on the domain.
-CHAINTRACKS_URL = "https://chaintracks.calhouninfra.com"
+# The operator sets the header service's URL here.
+CHAINTRACKS_URL = "https://headers.example"
 BEEF_VERIFICATION = "strict"
 INTERNALIZE_ZERO_CONF = "true"
 # The migration under test: Arcade V2 primary, ARC/WoC fallback on OUTAGE only.

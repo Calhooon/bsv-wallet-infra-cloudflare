@@ -148,7 +148,7 @@ pub struct TxStatusDetail {
     pub depth: Option<u32>,
 }
 
-/// Spent-status of a single outpoint from a chain-index provider (G5).
+/// Spent-status of a single outpoint from a chain-index provider.
 ///
 /// Owner rule (non-negotiable): on BSV a tx SEEN_ON_NETWORK is FINAL
 /// (first-seen, no RBF). A mempool-only spend therefore counts as `Spent` —
@@ -205,7 +205,9 @@ pub trait ProofService {
             .collect()))
     }
 
-    /// Spent-status lookup for a single outpoint (G5 — external-spend scan).
+    /// Spent-status lookup for a single outpoint, asked for a transaction the
+    /// network does not know (its inputs) and for one recovered from a failed
+    /// mark (its outputs), never on a schedule over the wallet's coins.
     ///
     /// Default implementation returns `Unsupported` so existing providers stay
     /// source-compatible (additive change). Providers with an outpoint-spent

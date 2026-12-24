@@ -32,6 +32,12 @@
 //     naming that parent at both doors, in both halves; without it, taken;
 // 12. an AtomicBEEF carrying a transaction the subject does not reach: refused at both doors,
 //     as its structure inline and not judged at rest.
+// 14. each refusal given before anything is stored (ERR_SPEND_REFUSED, ERR_NOT_FINAL,
+//     ERR_IMMATURE_COINBASE and ERR_NOT_JUDGED by each cause a payment meets), at both doors:
+//     every row of every table as it was;
+// 15. an output not there to spend: refused where the payment rests on every spend that takes
+//     it; where a transaction it does not rest on takes it, never refused as a spend: a
+//     refusal of the structure inline, not judged at rest; nothing stored.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -68,11 +74,11 @@ const tx = (inputs, outputs, lockTime = 0, sequence = 0xffffffff) => Buffer.conc
   u32(lockTime),
 ])
 // An AtomicBEEF (V2) of `entries` ({ raw, height }: a proven one alone in its block at
-// `height`, whose root is its txid), the last the subject.
+// `height`, whose root is its txid; `idOnly`: written by its txid alone), the last the subject.
 const atomic = entries => {
   const proven = entries.filter(e => e.height !== undefined)
   const bumps = proven.map(e => Buffer.concat([varint(e.height), Buffer.from([1, 1, 0, 2]), hash(e.raw)]))
-  const body = entries.map(e => e.height === undefined
+  const body = entries.map(e => e.idOnly ? Buffer.concat([Buffer.from([2]), hash(e.raw)]) : e.height === undefined
     ? Buffer.concat([Buffer.from([0]), e.raw])
     : Buffer.concat([Buffer.from([1]), varint(proven.indexOf(e)), e.raw]))
   const subject = entries[entries.length - 1].raw
@@ -227,7 +233,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   let k = 0
   // The payment through one door: 'taken', or its data.code with data.cause. `subject`, when
   // given, names the subject of entries written in any order.
-  return async (form, entries, subject) => {
+  const door = async (form, entries, subject) => {
     carry(entries)
     const beef = subject ? atomicWire(entries, subject) : atomic(entries)
     const args = form === 'inline' ? { tx: beef.toString('hex') }
@@ -239,6 +245,16 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     if (result) return result.accepted ? 'taken' : `not accepted ${JSON.stringify(result).slice(0, 200)}`
     return error.data ? [error.data.code, error.data.cause].filter(Boolean).join(' ') : `error ${JSON.stringify(error).slice(0, 200)}`
   }
+  // How many rows each table a payment writes to holds.
+  door.rows = async () => { const o = {}; for (const t of ['transactions', 'outputs', 'proven_txs', 'proven_tx_reqs', 'output_baskets']) o[t] = (await db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).first()).n; return o }
+  // Every row of every table.
+  door.stored = async () => {
+    const tables = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name").all()).results
+    const o = {}
+    for (const { name } of tables) o[name] = JSON.stringify((await db.prepare(`SELECT * FROM ${name}`).all()).results)
+    return o
+  }
+  return door
 }
 try {
   let door = await boot()
@@ -391,23 +407,27 @@ try {
     }
   }
 
-  // 5. The other readings inside the transaction's work budget.
+  // 5. The readings inside the work budget. An input whose coin straddles Chronicle is charged the
+  // sum of its runs in the two eras: 150 hashes of 3,999,900 bytes are about 0.6e9 units a run.
   {
     door = await boot()
     served = tipAt(980000)
-    const heavy = Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x9c, 0x08, 0x3d]), Buffer.from([0x80]),
-      Buffer.concat(Array.from({ length: 300 }, () => Buffer.from([0x76, 0xa8, 0x75]))), Buffer.from([0x75, 0x51])])
-    const heavyPayment = (n, lockTime = 0, sequence = 0xffffffff) => {
-      const g = parentAt(900000 - n - (lockTime ? 7 : 0))
-      const p = { raw: tx([[hash(g.raw), 0, Buffer.alloc(0)]], Array.from({ length: n }, () => [1000 / n | 0, heavy])) }
+    const heavy = hashes => Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x9c, 0x08, 0x3d]), Buffer.from([0x80]),
+      Buffer.concat(Array.from({ length: hashes }, () => Buffer.from([0x76, 0xa8, 0x75]))), Buffer.from([0x75, 0x51])])
+    const heavyPayment = (n, lockTime = 0, sequence = 0xffffffff, hashes = 150) => {
+      const g = parentAt(900000 - n - (lockTime ? 7 : 0) - hashes)
+      const p = { raw: tx([[hash(g.raw), 0, Buffer.alloc(0)]], Array.from({ length: n }, () => [1000 / n | 0, heavy(hashes)])) }
       const x = { raw: tx(Array.from({ length: n }, (_, v) => [hash(p.raw), v, Buffer.alloc(0)]), [[100 + (++marker % 50), OP_TRUE]], lockTime, sequence) }
       return [g, p, x]
     }
     const [one, msOne] = await timed(() => door('at rest', heavyPayment(1)))
     const [six, msSix] = await timed(() => door('at rest', heavyPayment(6)))
     const [late, msLate] = await timed(() => door('at rest', heavyPayment(6, 990000, 0xfffffffe)))
+    const [twice, msTwice] = await timed(() => door('at rest', heavyPayment(1, 0, 0xffffffff, 300)))
+    console.log(`  one input of twice the hashes: ${twice} in ${msTwice} ms`)
     console.log(`  one heavy input: ${one} in ${msOne} ms; six: ${six} in ${msSix} ms; six, not final: ${late} in ${msLate} ms`)
     await check('5a an input inside the budget: taken', async () => assert.equal(one, 'taken'))
+    await check('5a one input whose runs in the two eras pass the budget together: not judged', async () => assert.equal(twice, 'ERR_NOT_JUDGED workBudget'))
     await check('5b a transaction past its total: not judged, its other readings stopped with it', async () => {
       assert.equal(six, 'ERR_NOT_JUDGED workBudget')
       assert.ok(msSix < msOne * 2, `six ${msSix} ms, one ${msOne} ms`)
@@ -670,6 +690,101 @@ try {
       assert.match(answers.inline, /-32602/)
       assert.equal(answers['at rest'], 'ERR_NOT_JUDGED coinEraUnsettled')
     })
+  }
+
+  // 13. A payment whose subject spends a parent given by its txid alone, whatever the unlocking
+  // script: not judged at both doors where the parent's proof is carried, a payment that is not
+  // whole where it is not; nothing written, also where this server stores the parent. (The
+  // parent's lock is `OP_2 OP_EQUAL`.)
+  {
+    door = await boot()
+    served = tipAt(980000)
+    for (const form of ['inline', 'at rest']) {
+      const parent = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, Buffer.from([0x52, 0x87])]]), height: 960500 + (form === 'inline' ? 0 : 1) }
+      await check(`13 ${form}: the parent itself, proven, is taken and stored`, async () => assert.equal(await door(form, [parent]), 'taken'))
+      for (const [unlock, script] of [['a valid unlocking script', 0x52], ['an invalid one', 0x53]]) {
+        for (const [proof, height] of [['its proof carried', parent.height], ['no proof', undefined]]) {
+          await check(`13 ${form}: a parent given by its txid alone, ${proof}, ${unlock}: ${height ? 'not judged' : 'refused'}, nothing written`, async () => {
+            const subject = { raw: tx([[hash(parent.raw), 0, Buffer.from([script])]], [[1000 - (++marker % 900), OP_TRUE]]) }
+            const before = await door.rows()
+            const v = await door(form, [{ raw: parent.raw, height, idOnly: true }, subject])
+            if (height) assert.equal(v, 'ERR_NOT_JUDGED other')
+            else assert.match(v, /^error .*-32602/)
+            assert.deepEqual(await door.rows(), before)
+          })
+        }
+      }
+    }
+  }
+
+  // 14. The refusals given before anything is stored. The user and its rows of an ordinary
+  // payment are there first; then each payment, inline and at rest.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    assert.equal(await door('inline', ordinary(960000)), 'taken')
+    const over = (lock, height = 959000 - ++below) => { const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, lock]]), height }; return [p, subjectOf(p.raw)] }
+    const coinbase = height => { const c = { raw: tx([[Buffer.alloc(32), 0xffffffff, Buffer.from([3, 1, 2, ++marker % 256])]], [[1000, OP_TRUE]]), height }; return [c, subjectOf(c.raw)] }
+    // OP_1 <8,000,000> OP_NUM2BIN OP_DROP OP_1: one element past the memory budget.
+    const wide = Buffer.from([0x51, 0x03, 0x00, 0x12, 0x7a, 0x80, 0x75, 0x51])
+    const twice = Buffer.concat([Buffer.from([0x51, 0x03, 0x9c, 0x08, 0x3d, 0x80]), ...Array.from({ length: 300 }, () => Buffer.from([0x76, 0xa8, 0x75])), Buffer.from([0x75, 0x51])])
+    const cases = [
+      ['ERR_SPEND_REFUSED', () => over(Buffer.from([0x00]))],
+      ['ERR_NOT_FINAL', () => ordinary(960000, 980001, 0xfffffffe)],
+      ['ERR_IMMATURE_COINBASE', () => coinbase(979950)],
+      ['ERR_NOT_JUDGED beforeGenesis', () => chainOver([600001], OP_TRUE)],
+      ['ERR_NOT_JUDGED coinEraUnsettled', () => chainOver([700001], NEWER_ONLY)],
+      ['ERR_NOT_JUDGED workBudget', () => chainOver([700002], twice)],
+      ['ERR_NOT_JUDGED memoryBudget', () => over(wide)],
+      ['ERR_NOT_JUDGED other', () => { const [parent, subject] = over(OP_TRUE); return [{ ...parent, idOnly: true }, subject] }],
+      ['ERR_NOT_JUDGED needsTip', () => ordinary(960000, 960001, 0xfffffffe)],
+    ]
+    for (const [want, payment] of cases) {
+      // A header service with no tip, met by an isolate that holds none.
+      if (want.endsWith('needsTip')) { served = null; door = await boot(); assert.equal(await door('inline', ordinary(960000)), 'taken') }
+      for (const form of ['inline', 'at rest']) {
+        await check(`14 ${want}, ${form}: nothing is stored`, async () => {
+          const before = await door.stored()
+          assert.ok(before.transactions !== '[]' && Object.keys(before).length > 5, 'no rows to compare')
+          assert.equal(await door(form, payment()), want)
+          assert.deepEqual(await door.stored(), before)
+        })
+      }
+    }
+  }
+
+  // 15. G proven; X spends G's output and the payment does not rest on it; the subject spends
+  // G's output itself, or over A, which spends it. Then the payment's own two faults: the
+  // subject names an output G does not have, or spends G's output over A, which spends it.
+  {
+    door = await boot()
+    served = tipAt(980000)
+    assert.equal(await door('inline', ordinary(960000)), 'taken')
+    const none = Buffer.alloc(0)
+    const over = (spends, value) => ({ raw: tx(spends.map(([e, vout]) => [hash(e.raw), vout, none]), [[value, OP_TRUE]]) })
+    const root = () => ({ raw: tx([[nowhere(), 0, none]], [[1000, OP_TRUE]]), height: 958000 - ++below })
+    const unjudged = 'ERR_NOT_JUDGED other'
+    const rows = [
+      ['a stranger ahead of the subject', unjudged, () => { const g = root(), x = over([[g, 0]], 800), s = over([[g, 0]], 700); return [[g, x, s], s] }],
+      ['a stranger after the subject', unjudged, () => { const g = root(), x = over([[g, 0]], 800), s = over([[g, 0]], 700); return [[g, s, x], s] }],
+      ['a stranger ahead of an ancestor', unjudged, () => { const g = root(), x = over([[g, 0]], 800), a = over([[g, 0]], 900), s = over([[a, 0]], 700); return [[g, x, a, s], s] }],
+      ['a stranger after an ancestor', unjudged, () => { const g = root(), x = over([[g, 0]], 800), a = over([[g, 0]], 900), s = over([[a, 0]], 700); return [[g, a, x, s], s] }],
+      ['an output the parent does not have', 'ERR_SPEND_REFUSED', () => { const g = root(), s = over([[g, 5]], 700); return [[g, s], s] }],
+      ['an ancestor spends the same output', 'ERR_SPEND_REFUSED', () => { const g = root(), a = over([[g, 0]], 900), s = over([[a, 0], [g, 0]], 700); return [[g, a, s], s] }],
+    ]
+    for (const [name, want, payment] of rows) {
+      for (const form of ['inline', 'at rest']) {
+        const [entries, subject] = payment()
+        const before = await door.stored()
+        const v = await door(form, entries, subject)
+        console.log(`  15 ${name}, ${form}: ${v}`)
+        await check(`15 ${name}, ${form}: ${want === unjudged ? 'not refused as a spend' : want}, nothing stored`, async () => {
+          if (want === unjudged && form === 'inline') assert.match(v, /^error .*-32602/)
+          else assert.equal(v, want)
+          assert.deepEqual(await door.stored(), before)
+        })
+      }
+    }
   }
 } finally {
   for (const mf of instances) await mf.dispose()

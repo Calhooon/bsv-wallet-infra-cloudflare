@@ -41,6 +41,7 @@ const arc = new Map() // txid -> { hex, height } ARC answers MINED with
 const known = new Set() // txids WhatsOnChain's status calls known
 const spentBy = new Map() // 'prevtxid:vout' -> the spender WhatsOnChain names
 const logs = []
+let spentAsks = 0, spentRefused = false // asks of WhatsOnChain's spent-status route; whether it refuses them
 // The Worker's clock: minute 1 or minute 31 of the current hour.
 const entry = `import Base from './shim.mjs'
 export * from './shim.mjs'
@@ -79,6 +80,8 @@ const mf = new Miniflare({ modules: true, script: entry, scriptPath: resolve('bu
       return Response.json(txids.map(t => known.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
     }
     const spent = url.host === 'api.whatsonchain.com' && url.pathname.match(/\/tx\/([0-9a-f]{64})\/(\d+)\/spent$/)
+    if (spent) spentAsks++
+    if (spent && spentRefused) return new Response('refused', { status: 403 })
     if (spent && spentBy.has(`${spent[1]}:${spent[2]}`)) return Response.json({ txid: spentBy.get(`${spent[1]}:${spent[2]}`), vin: 0, status: 'confirmed' })
     const m = url.pathname.match(/^\/v1\/tx\/([0-9a-f]{64})$/)
     if (url.host.startsWith('arc.') && request.method === 'GET' && m && arc.has(m[1])) {
@@ -147,8 +150,19 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   // r5: a row whose request is no longer held (completed requests are purged after 30 days).
   const r5 = await seed(15, 900201, { req: false })
 
-  // Run 1 (minute 31, tip 900200): the tip is recorded; nothing else moves.
-  await monitor()
+  // Run 1 (minute 31, tip 900200), the explorer refusing its spent-status route: the tip is
+  // recorded; nothing else moves.
+  spentRefused = true
+  const run1 = await monitor()
+  spentRefused = false
+  await check("a pass over a store of offered coins asks the explorer's spent-status route nothing; its errors are none and its retired counters 0", async () => {
+    assert.ok((await db.prepare('SELECT COUNT(*) AS n FROM outputs WHERE spendable = 1').first()).n >= 8, 'no coin to ask of')
+    assert.deepEqual({ asks: spentAsks, errors: run1.result.errors }, { asks: 0, errors: [] })
+    assert.deepEqual([run1.result.ext_spends_scanned, run1.result.ext_spends_found], [0, 0])
+    const kept = JSON.parse((await db.prepare("SELECT details FROM monitor_events WHERE event = 'monitor_run' ORDER BY event_id DESC LIMIT 1").first()).details)
+    assert.deepEqual(kept, run1.result, 'the pass\'s record is its answer')
+    assert.equal(await db.prepare("SELECT details FROM monitor_events WHERE event = 'external_spend_cursor'").first(), null)
+  })
 
   // Run 2 (minute 1, same tip): the shallow sweep asks ARC for each recent row.
   const other = raw(99)

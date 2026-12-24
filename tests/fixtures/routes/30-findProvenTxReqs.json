@@ -35,7 +35,7 @@
           "history": "{}",
           "inputBeef": null,
           "notified": false,
-          "notify": "{}",
+          "notify": "{\"transactionIds\":[1]}",
           "provenTxId": null,
           "provenTxReqId": 1,
           "rawTx": [

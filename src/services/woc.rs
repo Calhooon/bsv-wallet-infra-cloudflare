@@ -605,7 +605,7 @@ impl ProofService for WocProvider {
         Ok(all_results)
     }
 
-    /// Outpoint spent-status via WoC `GET /tx/{txid}/{vout}/spent` (G5).
+    /// Outpoint spent-status via WoC `GET /tx/{txid}/{vout}/spent`.
     ///
     /// Semantics (verified live 2026-07-05):
     /// - 200 + `{"txid": ...}` → `Spent` — regardless of the `status` field:
@@ -1553,7 +1553,7 @@ mod tests {
     }
 
     // =========================================================================
-    // parse_spent_response — G5 outpoint spent-status (WoC /tx/{txid}/{vout}/spent)
+    // parse_spent_response — outpoint spent-status (WoC /tx/{txid}/{vout}/spent)
     // =========================================================================
 
     #[test]

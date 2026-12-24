@@ -76,14 +76,18 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
 }
 
 /// The statement of `find_proven_tx_reqs` and its parameters: a filter list
-/// of any length binds as one JSON array. A request's `history` is answered
-/// without its `notes` and its `refusal` record; its other keys stay.
+/// of any length binds as one JSON array. A request is one row for every user
+/// who holds its transaction, and is answered to each of them: its `notify`
+/// names the caller's own transactions of that txid, and its `history` is
+/// answered without its `notes`, its `refusal` record and its `refusalHeld`
+/// record; its other keys stay.
 pub(crate) fn find_sql(
     user_id: i64,
     args: &FindProvenTxReqsArgs,
 ) -> (String, Vec<crate::d1::QVal>) {
-    let mut sql = String::from("SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, CASE WHEN json_valid(r.history) THEN json_remove(r.history, '$.notes', '$.refusal') ELSE '{}' END AS history, r.notified, r.notify, hex(r.raw_tx) AS raw_tx, hex(r.input_beef) AS input_beef, r.proven_tx_id, r.batch, r.created_at, r.updated_at FROM proven_tx_reqs r WHERE EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.user_id = ?)");
-    let mut values = vec![crate::d1::QVal::Int(user_id)];
+    let mut sql = String::from("SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, CASE WHEN json_valid(r.history) THEN json_remove(r.history, '$.notes', '$.refusal', '$.refusalHeld') ELSE '{}' END AS history, r.notified, (SELECT json_object('transactionIds', json_group_array(own.transaction_id)) FROM (SELECT t.transaction_id FROM transactions t WHERE t.txid = r.txid AND t.user_id = ? ORDER BY t.transaction_id) own) AS notify, hex(r.raw_tx) AS raw_tx, hex(r.input_beef) AS input_beef, r.proven_tx_id, r.batch, r.created_at, r.updated_at FROM proven_tx_reqs r WHERE EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.user_id = ?)");
+    // The user of `notify`, then of the scope.
+    let mut values = vec![crate::d1::QVal::Int(user_id), crate::d1::QVal::Int(user_id)];
     for (column, filter) in [
         ("r.txid", args.txids.clone()),
         (

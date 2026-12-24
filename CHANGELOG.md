@@ -4,7 +4,134 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.4, unreleased: every payment door judges a payment under the node's word at the mining tip
+## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
+
+### The key library and the work budget
+
+- **bsv-rs 0.9.15**, the requirement and the lock. Both payment doors and
+  `processAction` name bsv-rs's own finding that the eras an unproven coin's
+  height can lie in read it differently: `ERR_NOT_JUDGED`,
+  `cause: "coinEraUnsettled"`.
+- **An input whose coin's height can lie in two eras is charged to the work
+  budget the sum of its runs in both**: one whose two runs together pass
+  2^31 units is answered `ERR_NOT_JUDGED`, `cause: "workBudget"`, at both
+  payment doors.
+- **What a signature check reads is part of a transaction's work**; a
+  transaction past the work figure is `ERR_NOT_JUDGED`, `cause: "workBudget"`.
+
+### What a payment is answered
+
+- **A payment this server did not judge is answered not judged**,
+  `ERR_NOT_JUDGED`, `cause: "other"`, nothing stored, and the message says
+  what the caller does:
+  - at both payment doors, an input whose parent was read by its id alone,
+    the parent's proof carried: present the same payment again with that
+    parent's bytes, naming its proof, ahead of the transaction that spends it
+    (for a parent of 64 bytes, its own ancestry too), and do not pay a second
+    time;
+  - at rest (`beefAtRest`), an output the judgment finds is not there to
+    spend, where a transaction in the bundle that the payment is not seen to
+    rest on takes it: present the same payment again without that
+    transaction, and do not pay a second time.
+- **Inline (`tx`), a bundle that carries a transaction the payment does not
+  rest on is refused as a structure**: `-32602` with no `data.code`, nothing
+  stored, under `BEEF_VERIFICATION` `strict`, the default. Present the same
+  payment again without that transaction.
+- **An output that is not there refuses a payment only for what the payment
+  rests on.** The judgment stops at the first such output it comes to, and
+  answers `ERR_SPEND_REFUSED` where two transactions it judges, both of which
+  the payment is seen to rest on, spend that output, or where one does and
+  its creator's bytes do not hold that output. What a payment rests on is
+  read of a bundle of at most 32,768 transactions and inputs together, more
+  than the default `MAX_PAYMENT_BYTES` admits; past that, such a payment is
+  not judged. For any other reason, `ERR_SPEND_REFUSED` is answered only
+  where a script ran and failed or a transaction breaks a rule of its own.
+- **The messages in the table of `tests/refusal_messages.rs` are pinned**:
+  each is part of the wire, and changes only with that table and a line here.
+  `ERR_NOT_JUDGED` for a transaction's total work, over one input or several,
+  and `ERR_SPEND_REFUSED` for an input value past the money range are this
+  server's own sentences. So is that of `ERR_NOT_JUDGED`,
+  `cause: "coinEraUnsettled"`, which says what the caller does: present the
+  creator's proof, or the payment again once the creator is mined.
+- **A refusal's `data.txid` names a transaction, or is absent.**
+- **`ERR_TX_REFUSED`'s message says what holds for its `data.refusal`**:
+  "Transaction {txid} was refused at this time." (`invalidTx`,
+  `doubleSpend`); "The sending of transaction {txid} was ended here before
+  the network was known to take it." (`aborted`); "Transaction {txid} is not
+  taken at this time, and this answer carries no reason." (`unrecorded`).
+  Then, for every value: the payment is on record and may still be credited;
+  present the same payment again, and do not pay a second time. Its `data` is
+  `code`, `txid` and `refusal`. The message names no refuser, and the
+  broadcaster's words stay on the request.
+- **What each refusal of a payment means is stated once**, in the README:
+  whether anything is stored when it is answered, and what the caller does.
+
+### What each method answers
+
+- **`updateTransactionStatusAfterBroadcast` takes both forms**: `[txid,
+  success]` and `[auth, txid, success]`, each with its optional last member
+  `{notes: [...]}`, beside the named object. The user is the authenticated
+  connection's in every form; the `auth` member is not read.
+- **`findProvenTxReqs`**: `notify` is the caller's own transaction ids.
+- **`getBeefForTxid`**: a proven transaction, or one the caller holds;
+  otherwise `null`.
+- **`reviewStatus`**: `{"status_synced": 0}`. The store's review runs on the
+  monitor's schedule and at `/monitor/run`.
+- **`processAction` judges a spend at one height with the payment doors**:
+  above the tip and above every proof the stored input BEEF carries.
+
+### The monitor and the settings
+
+- **The monitor asks no explorer whether a coin was spent elsewhere.** A coin
+  spent outside this server stays offered, also after a spend of it is
+  refused, until its wallet relinquishes it (`relinquishOutput`) or
+  internalizes the transaction that spent it, or the checked proof of that
+  transaction is stored here. The pass's record and the answer of
+  `POST /monitor/run` carry `ext_spends_scanned` and `ext_spends_found`,
+  always 0.
+- **The monitor's review of a refused transaction is one write**: the
+  transaction failed, its inputs freed and its outputs withdrawn.
+- **`CHAINTRACKS_URL` in `wrangler.toml` and `wrangler.arcade-stage.toml` is a
+  placeholder**: an operator sets its header service's URL there before a
+  deploy. With no header service of its own the server asks WhatsOnChain for
+  each proof's root and has no mining tip.
+
+### The crate as a library
+
+- A host that builds against this crate meets the rule that refused in
+  `beef_at_rest::AtRestError::SpendRefused`: its field `rule`, a `SpendRule`
+  (`Script`, `Output` or `Own`).
+
+### Tests
+
+- `tests/refusal_messages.rs`: messages of the typed refusals of a payment,
+  word for word, in one table: both payment doors' and `processAction`'s.
+- `tests/worker_coin_era.mjs`, section 14: each refusal given before anything
+  is stored, at both doors, every row of every table as it was;
+  `tests/worker_answers.mjs`, `v1`: the rows `ERR_TX_REFUSED` leaves.
+- `tests/worker_reorg_gate.mjs`: a monitor pass asks the explorer's
+  spent-status route nothing. `tests/worker_answers.mjs`, `r10`: the review's
+  writes.
+- `src/dispatch.rs`, `tests/worker_tracker_rule.mjs`,
+  `tests/worker_reference_client.mjs`: each form of
+  `updateTransactionStatusAfterBroadcast`, its rows the connection's user's
+  whomever the `auth` member names.
+- `tests/worker_answers.mjs`: what the reader methods answer a caller.
+- `tests/every_form.rs`: the property's tips lie on both sides of each
+  activation, and one and two blocks below the newest proof carried; a
+  transaction's first copy unnamed and a later one named, a wrong BUMP
+  index, a txid alone in every position; transactions of version 1 and 2;
+  and `processAction`'s judgment under the same property.
+- `tests/every_form.rs`, `tests/worker_coin_era.mjs`,
+  `tests/worker_tracker_rule.mjs`: a parent given by its txid alone. Neither
+  payment door judges it, and nothing is written; an own action is ended only
+  where a reading refuses it, so one over such a parent is sent. Each form in
+  which a parent is read so, and what makes the same payment judged.
+- `tests/every_form.rs`, `tests/worker_coin_era.mjs` (section 15): an output
+  that is not there to spend, taken by what the payment rests on and by what
+  it does not, the first in every order of the entries.
+
+## 0.8.4, 2026-12-17: every payment door judges a payment under the node's word at the mining tip
 
 ### Changed
 

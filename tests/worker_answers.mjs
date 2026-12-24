@@ -310,6 +310,10 @@ try {
     return { atomic, subject, t: txid(subject) }
   }
   const internalizeB = (n, atomic, index = 0) => rpcB('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'a payment', labels: [], seekPermission: false }])
+  // ERR_TX_REFUSED's messages (word for word in tests/refusal_messages.rs).
+  const REFUSED = /^Transaction [0-9a-f]{64} was refused at this time\. /
+  const ABORTED = /^The sending of transaction [0-9a-f]{64} was ended here before the network was known to take it\. /
+  const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and this answer carries no reason\. /
   const refusalOf = async t => {
     const r = await w.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
     const h = JSON.parse(r.history || '{}').refusal ?? null
@@ -325,7 +329,7 @@ try {
       try {
         const { atomic, t } = payment(n)
         const r = await internalizeB(n, atomic)
-        assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, /rejected by network/)
+        assert.ok(r.error, JSON.stringify(r)); assert.match(r.error.message, REFUSED)
         const got = await refusalOf(t)
         assert.equal(got.status, status); assert.ok(got.refusal, 'no refusal recorded')
         assert.deepEqual({ ...got.refusal, detail: null }, { by: 'internalizeAction', outcome, detail: null, secondSource: 'unknown', when: 'string' })
@@ -389,6 +393,70 @@ try {
       assert.deepEqual(history.broadcastTaken, taken, who)
     }
   })
+  await check('r7 findProvenTxReqs answers each holder of a transaction its own transaction ids in notify', async () => {
+    const s = await w.seed(6408, false, 'unsigned', true)
+    await w.exec('DELETE FROM proven_tx_reqs WHERE txid = ?', s.txid)
+    const sent = await processW(s); assert.ok(sent.result, JSON.stringify(sent))
+    const stored = await w.db.prepare('SELECT notify FROM proven_tx_reqs WHERE txid = ?').bind(s.txid).first()
+    assert.equal(stored.notify, JSON.stringify({ transactionIds: [s.childId] }))
+    await w.exec("UPDATE proven_tx_reqs SET history = json_set(history, '$.refusalHeld', json(?)) WHERE txid = ?", JSON.stringify({ answer: 'a text' }), s.txid)
+    const userOfB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid) VALUES (?, 'holder-6408', 'completed', 0, 'fixture', ?)", userOfB, s.txid)
+    const idOfB = (await w.db.prepare("SELECT transaction_id FROM transactions WHERE reference = 'holder-6408'").first()).transaction_id
+    for (const [who, call, own] of [['the maker', w.rpc, s.childId], ['the second holder', rpcB, idOfB]]) {
+      const found = await call('findProvenTxReqs', [{}, { txids: [s.txid], status: ['unmined', 'unsent', 'sending', 'unprocessed'], since: '2000-01-01T00:00:00Z', paged: { limit: 5, offset: 0 } }])
+      assert.ok(found.result, JSON.stringify(found)); assert.equal(found.result.length, 1, who)
+      assert.equal(found.result[0].notify, JSON.stringify({ transactionIds: [own] }), who)
+      assert.equal(JSON.parse(found.result[0].history).refusalHeld, undefined, who)
+      assert.deepEqual(found.result[0].rawTx, [...s.child], who)
+    }
+  })
+  await check('r8 getBeefForTxid answers an unproven transaction to its holders alone, null to any other user; a proven one to every user', async () => {
+    const userOfB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
+    const s = await w.seed(6409, false, 'nosend')
+    const ask = async (call, t) => { const r = await call('getBeefForTxid', [{}, { txid: t }]); assert.equal(r.error, undefined, JSON.stringify(r)); return r.result }
+    const own = { txid: s.txid, rawTx: s.child.toString('hex'), merklePath: null, proven: false }
+    assert.deepEqual(await ask(w.rpc, s.txid), own)
+    assert.equal(await ask(rpcB, s.txid), null, 'a user who does not hold it')
+    await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid) VALUES (?, 'holder-6409', 'completed', 0, 'fixture', ?)", userOfB, s.txid)
+    assert.deepEqual(await ask(rpcB, s.txid), own)
+    // A request alone, with no user's transaction beside it.
+    const alone = raw(Buffer.alloc(32, 9), 0x51, 6410)
+    await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", txid(alone), alone)
+    assert.equal(await ask(rpcB, txid(alone)), null, 'a request alone')
+    const mined = raw(Buffer.alloc(32, 9), 0x51, 6411)
+    await w.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 950000, 0, ?, ?, ?, ?)", txid(mined), '00'.repeat(32), txid(mined), Buffer.from([1, 2, 3]), mined)
+    for (const call of [w.rpc, rpcB]) assert.deepEqual(await ask(call, txid(mined)), { txid: txid(mined), rawTx: mined.toString('hex'), merklePath: '010203', proven: true })
+  })
+  await check('r9 reviewStatus writes nothing and answers 0, for the user whose rows wait and for any other; the operator\'s monitor run settles them', async () => {
+    const s = await w.seed(6412, false, 'sending')
+    await w.exec("UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?", s.txid)
+    for (const [who, call] of [['another user', rpcB], ['the holder', w.rpc]]) {
+      const r = await call('reviewStatus', [{}, {}])
+      assert.deepEqual(r.result, { status_synced: 0 }, `${who}: ${JSON.stringify(r)}`)
+      assert.equal((await w.row(s)).tx_status, 'sending', who); await w.locked(s)
+    }
+    await monitorRun()
+    assert.equal((await w.row(s)).tx_status, 'failed')
+    assert.equal((await w.db.prepare("SELECT o.spendable FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id WHERE t.reference = 'parent-6412'").first()).spendable, 1)
+  })
+  await check('r10 the monitor fails a transaction only while its request reads refused where the row is written: of two such, one whose request the store sets in flight as the other is written keeps its status, its input held and its own output', async () => {
+    const [a, b] = [await w.seed(6413, false, 'sending'), await w.seed(6414, false, 'sending')]
+    for (const s of [a, b]) {
+      await w.exec("UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?", s.txid)
+      await w.exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, spendable) SELECT user_id, transaction_id, (SELECT basket_id FROM output_baskets b WHERE b.user_id = t.user_id LIMIT 1), 0, 1000, 'storage', 'fixture', 'custom', txid, 1 FROM transactions t WHERE transaction_id = ?", s.childId)
+    }
+    await w.exec(`CREATE TRIGGER fixture_in_flight AFTER UPDATE OF status ON transactions WHEN NEW.status = 'failed' AND NEW.txid IN ('${a.txid}', '${b.txid}') BEGIN UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid IN ('${a.txid}', '${b.txid}') AND txid != NEW.txid AND (SELECT t.status FROM transactions t WHERE t.txid = proven_tx_reqs.txid) = 'sending'; END`)
+    let run
+    try { const response = await w.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', w.base), { method: 'POST' }); run = await response.json() } finally { await w.exec('DROP TRIGGER fixture_in_flight') }
+    const own = async s => (await w.db.prepare('SELECT spendable FROM outputs WHERE transaction_id = ?').bind(s.childId).first()).spendable
+    const input = async s => (await w.db.prepare('SELECT o.spendable, o.spent_by FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id WHERE t.reference = ?').bind(s.reference.replace('child', 'parent')).first())
+    const rows = []
+    for (const s of [a, b]) rows.push({ status: (await w.row(s)).tx_status, own: await own(s), input: (await input(s)).spendable, held: (await input(s)).spent_by === s.childId })
+    rows.sort((x, y) => x.status.localeCompare(y.status))
+    assert.deepEqual(rows, [{ status: 'failed', own: 0, input: 1, held: false }, { status: 'sending', own: 1, input: 0, held: true }])
+    assert.equal(run.status_synced, 1)
+  })
   // A refused transaction answers one member, on its first and on its second presentation.
   const refusedWith = (r, t, refusal) => {
     assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r))
@@ -396,31 +464,31 @@ try {
     return r.error.message
   }
   for (const [n, mode, refusal] of [[6501, 'invalid', 'invalidTx'], [6502, 'double', 'doubleSpend']]) {
-    await check(`v1 a payment the network refuses (${mode}): the first presentation and the second (its own row failed) carry data.refusal ${refusal}; the texts stay`, async () => {
+    await check(`v1 a payment the network refuses (${mode}): the first presentation and the second (its own row failed) carry data.refusal ${refusal} and one message; the payment's rows stand, the transaction failed, its output not offered, its request invalid`, async () => {
       arcade = mode
       try {
         const { atomic, t } = payment(n)
         const first = refusedWith(await internalizeB(n, atomic), t, refusal)
-        assert.match(first, /rejected by network/)
-        const second = refusedWith(await internalizeB(n, atomic), t, refusal)
-        assert.match(second, /invalid status: Failed/)
+        assert.match(first, REFUSED)
+        const rows = async () => (await w.db.prepare('SELECT x.status, o.spendable, r.status AS request FROM transactions x JOIN outputs o ON o.transaction_id = x.transaction_id JOIN proven_tx_reqs r ON r.txid = x.txid WHERE x.txid = ?').bind(t).all()).results
+        assert.deepEqual(await rows(), [{ status: 'failed', spendable: 0, request: 'invalid' }])
+        assert.equal(refusedWith(await internalizeB(n, atomic), t, refusal), first)
+        assert.deepEqual(await rows(), [{ status: 'failed', spendable: 0, request: 'invalid' }])
       } finally { arcade = 'accept' }
     })
   }
-  await check('v2 a payment whose maker aborted it: data.refusal aborted on both presentations', async () => {
+  await check('v2 a payment whose maker aborted it: data.refusal aborted and its message on both presentations', async () => {
     const n = 6503, { atomic, subject, t } = payment(n)
     await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
     await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", t, subject)
     const a = await w.rpc('abortAction', [{}, { reference: `held-${n}` }]); assert.ok(a.result, JSON.stringify(a))
-    assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), /rejected by network/)
-    assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), /invalid status: Failed/)
+    for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), ABORTED)
   })
-  for (const [n, status, refusal] of [[6504, 'invalid', 'unrecorded'], [6505, 'doubleSpend', 'doubleSpend']]) {
-    await check(`v3 a request marked ${status} with no record of why: data.refusal ${refusal} on both presentations`, async () => {
+  for (const [n, status, refusal, message] of [[6504, 'invalid', 'unrecorded', UNRECORDED], [6505, 'doubleSpend', 'doubleSpend', REFUSED]]) {
+    await check(`v3 a request marked ${status} with no record of why: data.refusal ${refusal} and its message on both presentations`, async () => {
       const { atomic, subject, t } = payment(n)
       await w.exec('INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, ?)', t, subject, status)
-      refusedWith(await internalizeB(n, atomic), t, refusal)
-      refusedWith(await internalizeB(n, atomic), t, refusal)
+      for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, refusal), message)
     })
   }
   // Payments presented at rest (past the D1 line), the second source not knowing them: held.

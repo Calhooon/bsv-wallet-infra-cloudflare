@@ -8,7 +8,7 @@ routes = [
 ]
 
 [vars]
-# BUG-005 FIX (2026-04-12): switched from api.calhouninfra.com (old TS
+# BUG-005 FIX (2026-04-12): switched from the older header service (old TS
 # chaintracks, intermittently returns 200-success with empty value for
 # recent heights) to the new rust-chaintracks CF Worker, which has
 # better reliability and correctly serves findHeaderHexForHeight.
@@ -16,7 +16,8 @@ routes = [
 # worker-to-worker fetches to *.workers.dev are blocked by Cloudflare
 # (error 1042 class; the monitor's currentHeight was failing and silently
 # falling back to WoC). Verified live: /currentHeight answers on the domain.
-CHAINTRACKS_URL = "https://chaintracks.calhouninfra.com"
+# The operator sets the header service's URL here.
+CHAINTRACKS_URL = "https://headers.example"
 BEEF_VERIFICATION = "strict"
 # ZERO-CONF dev lever (2026-06-08): keep a freshly-internalized deposit spendable
 # even if the internalize-time broadcast hits a transient ServiceError, removing the
