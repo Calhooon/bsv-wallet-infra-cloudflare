@@ -38,19 +38,22 @@ const HELD_BY_CALLER_ALONE: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
      WHERE o.txid = (SELECT a.txid FROM transactions a WHERE a.transaction_id = ?) \
        AND o.user_id != ? AND o.status != 'failed')";
 
-/// Holds where no other user's row waits on a send of the aborted transaction
-/// or has one: each is failed, held unsent (`nosend`), or its request waits
-/// with the broadcaster's last word on it a refusal. A condition of the
-/// abort's writes to the caller's own rows, so all of them are made or none.
-/// Binds: transaction_id, user_id.
-const NOT_SENT_FOR_ANOTHER: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
+/// Holds unless another user holds the aborted transaction as received, or
+/// has sent it or queued its send: its bytes have left the caller's hands. A
+/// condition of the abort's writes to the caller's own rows, so all of them
+/// are made or none. Binds: transaction_id, user_id.
+const BYTES_NOT_LEFT: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
      WHERE o.txid = (SELECT a.txid FROM transactions a WHERE a.transaction_id = ?) \
-       AND o.user_id != ? AND o.status NOT IN ('failed', 'nosend') \
-       AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r \
-             WHERE r.txid = o.txid AND r.status IN ('nosend', 'unsent', 'sending') \
-               AND (CASE WHEN json_valid(r.history) THEN \
-                      json_type(r.history, '$.refusalHeld.answer') = 'text' \
-                      OR json_type(r.history, '$.sendRefused') = 'object' END)))";
+       AND o.user_id != ? AND o.status != 'failed' \
+       AND (o.is_outgoing = 0 OR o.status != 'nosend'))";
+
+/// The refusal of an abort whose transaction's bytes have left the caller's
+/// hands: one text, whatever the abort learned it from.
+fn already_sent(txid: &str, word: &str) -> Error {
+    Error::ValidationError(format!(
+        "Cannot abort: transaction {txid} is already {word} on the network"
+    ))
+}
 
 const ABORTABLE_STATUSES: &[&str] = &["unsigned", "unprocessed", "nosend", "nonfinal", "unfail"];
 
@@ -66,9 +69,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// Abort an outgoing transaction: release locked UTXOs, mark transaction failed.
     ///
     /// The reference can be a transaction reference string or a txid (64 hex chars).
-    /// The caller's own rows alone end. While the transaction waits on a send
-    /// for another user who holds it, or has been sent, the call is refused
-    /// and writes nothing; the request ends only with its last holder.
+    /// The caller's own rows alone end. Once the transaction's bytes have left
+    /// the caller's hands the call is refused and writes nothing: the action
+    /// ends on evidence. The request ends only with its last holder.
     pub async fn abort_action(&self, user_id: i64, reference: &str) -> Result<bool> {
         // Step 1: Find the transaction by reference or txid
         let tx = self.find_transaction_for_abort(user_id, reference).await?;
@@ -149,10 +152,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .map(|s| s.status)
                     .unwrap_or_else(|| "unavailable".to_string());
                 if net_status == "known" || net_status == "mined" {
-                    return Err(Error::ValidationError(format!(
-                        "Cannot abort: transaction {} is already {} on the network",
-                        txid, net_status
-                    )));
+                    return Err(already_sent(&txid, &net_status));
                 }
                 // The second source answered the txid's entry with an error:
                 // the abort is refused as for a transaction it knows.
@@ -217,14 +217,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // (basket NULL + spendable 0, e.g. spent externally on-chain) from
         // being resurrected to spendable=1 by this release.
         batch.add(
-            &format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by = ? AND basket_id IS NOT NULL AND {NOT_SENT_FOR_ANOTHER}"),
+            &format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by = ? AND basket_id IS NOT NULL AND {BYTES_NOT_LEFT}"),
             binds(),
         )?;
 
         // Mark the transaction as failed
         let marked_failed = batch.len();
         batch.add(
-            &format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ? AND {NOT_SENT_FOR_ANOTHER}"),
+            &format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ? AND {BYTES_NOT_LEFT}"),
             binds(),
         )?;
 
@@ -244,21 +244,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             ),
             binds(),
         )?;
-        // Where every other holder holds it unsent, a send the caller had
-        // queued is taken back: the request waits on a holder's word again.
+        // Where another user holds it too (unsent, or the abort is refused),
+        // a send the caller had queued is taken back.
         batch.add(
             &format!(
                 "UPDATE proven_tx_reqs SET status = 'nosend', updated_at = ? \
              WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = ?) \
                AND status IN ('unsent', 'sending', 'unprocessed') \
-               AND NOT ({HELD_BY_CALLER_ALONE}) \
-               AND NOT EXISTS (SELECT 1 FROM transactions w \
-                     WHERE w.txid = proven_tx_reqs.txid AND w.user_id != ? \
-                       AND w.status NOT IN ('failed', 'nosend'))"
+               AND NOT ({HELD_BY_CALLER_ALONE}) AND {BYTES_NOT_LEFT}"
             ),
             {
                 let mut binds = binds();
-                binds.push(QVal::Int(user_id));
+                binds.extend([QVal::Int(tx_id), QVal::Int(user_id)]);
                 binds
             },
         )?;
@@ -288,10 +285,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             None => 0,
         };
         if failed == 0 {
-            return Err(Error::ValidationError(format!(
-                "Cannot abort: transaction {} has been sent or may still be sent",
-                abort_txid.unwrap_or_default()
-            )));
+            return Err(already_sent(&abort_txid.unwrap_or_default(), "known"));
         }
 
         Ok(true)

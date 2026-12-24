@@ -7,32 +7,38 @@ are named by their program and their date, and the manifest then read 0.1.0.
 ## 0.8.6, 2026-12-24: what a caller's word moves of a transaction two users hold
 
 One transaction may be held by several users of a server: its maker, a
-payee, a co-signer. Each acts on its own rows, and the broadcast request
-they share follows the rules below. No migration; no wire shape changes.
+payee, a co-signer. A call moves its caller's own rows. Evidence of the
+transaction moves every holder's row alike. The broadcast request the
+holders share follows the rules below. No migration; no wire shape changes.
 
 ### What each method answers
 
-- **`abortAction`** ends the caller's own action and frees its inputs. While
-  the transaction waits on a send for another user who holds it, or has been
-  sent for one, the call is refused, `-32602`, with nothing written: "Cannot
-  abort: transaction {txid} has been sent or may still be sent". Where every
-  other holder holds it unsent, or the broadcaster's last word on it is a
-  refusal, the call is taken.
+- **`abortAction`** ends the caller's own action and frees its inputs. Once
+  the transaction's bytes have left the caller's hands the call is refused,
+  `-32602`, with nothing written, in the words of every abort of a
+  transaction that was sent: "Cannot abort: transaction {txid} is already
+  known on the network". A broadcaster's refusal of a send changes nothing of
+  this.
+- **What a maker meets after that refusal**: the action stays listed as it is
+  and its inputs stay held until evidence ends it. The transaction's proof
+  completes it; the monitor's finding that another transaction the network
+  knows spent one of its inputs fails it and offers its inputs again.
 - **`abortAction`** leaves the other holders' rows as they are. The broadcast
-  request ends with the last holder; a send the caller had queued of a
-  transaction the others hold unsent is taken back.
+  request ends with the last holder; a send the caller had queued is taken
+  back with the caller's action.
 - **`processAction`** takes a signed transaction that spends the inputs of its
   own action, each once, and no other. Any other is refused, `-32602`, "rawTx
   inputs not equal to the inputs of the action.", with nothing written, and
   the action can still be signed.
-- **`processAction`** of a transaction whose broadcast request has ended here
-  (`invalid`, `doubleSpend`), another user having a row of it, is refused,
-  `-32602`, with nothing written: "Cannot process: transaction {txid} has been
-  ended here; abort the action or sign another transaction". The action can
-  still be aborted, or signed as another transaction.
 - **`processAction`** moves the waiting request of a transaction that another
-  user also holds only forward, and keeps the input BEEF the request stores. A
-  completed request stays completed.
+  user also holds only forward, counts no attempt on it, and keeps the input
+  BEEF it stores. A completed request stays completed.
+- **`processAction`** with `sendWith` queues a transaction for a caller whose
+  own action of it stands. One the caller has aborted stays aborted while
+  another user holds it, and is not queued by that caller.
+- **A send the broadcaster takes**, by `processAction`, `internalizeAction` or
+  the monitor, marks the transaction's inputs spent in the rows of each user
+  who holds it, and puts each row that waited on the send in flight.
 - **`internalizeAction`**, with no proof, of a transaction the caller holds
   unsent and another user holds too, queues it for the monitor's send.
 - **`internalizeAction`** of a payment presented again, with no broadcast
@@ -41,20 +47,25 @@ they share follows the rules below. No migration; no wire shape changes.
   one the caller's own transaction or request keeps; from any other it carries
   what the coin's transaction rests on and nothing else.
 - **`findProvenTxReqs`**: `inputBeef` is answered to the user whose call stored
-  it, whoever else comes to hold the transaction; otherwise `null`.
+  it, whoever else comes to hold the transaction; otherwise `null`. Where a
+  request names no call, it is answered to the transaction's first holder.
 - **`relinquishCertificate`** by `certificateId` acts only on the caller's own
   certificates: `1` for one relinquished, `0` for any other number.
 - **`updateTransactionStatusAfterBroadcast`** with `success` false counts an
   attempt only on a request no other user holds.
-- **The monitor's send** shares each pass of 100 between users: a request
-  queued behind others of its own user's counts them with its attempts. A user
-  who waits on fewer sends is served first; what is answered does not change.
+- **The monitor's send** takes waiting requests by their attempts, then by the
+  place each took when it was queued: the time, and 3 seconds more for each
+  other request of the same user's that waited. One user's many leave room in
+  each pass of 100 for each other user, and a request that waits comes up in
+  its turn. What is answered does not change.
 
 ### Tests
 
 - `tests/worker_two_users.mjs`: two users of one store, through the compiled
-  Worker; each property above, every row of the other user as it was, and
-  each user's calls on its own rows served.
+  Worker; each property above. Its table holds every state of a transaction
+  two users hold, or one alone, with every call that touches it, and after
+  each call: a word moved its own user's rows, a broadcaster's refusal ended
+  nothing and freed nothing, and no coin reads free by another's call.
 - `src/storage/relinquish_rows.rs`: a certificate id finds the caller's own
   row alone.
 - `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have

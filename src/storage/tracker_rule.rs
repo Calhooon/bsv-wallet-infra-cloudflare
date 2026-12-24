@@ -225,53 +225,26 @@ pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = j
          ELSE json_object('previous', history) END, \
     '$.broadcastTaken', json_object('when', ?, 'by', ?)) WHERE txid = ?";
 
-/// The broadcaster's refusal of a post of the txid, the request still
-/// waiting on a send, kept under the history's own `sendRefused` key, never
-/// among the bounded notes: `{when, outcome}`.
-/// Binds: when, outcome, txid.
-pub(crate) const RECORD_SEND_REFUSED_SQL: &str = "UPDATE proven_tx_reqs SET history = json_set(\
-    CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
-         ELSE json_object('previous', history) END, \
-    '$.sendRefused', json_object('when', ?, 'outcome', ?)) \
-     WHERE txid = ? AND status IN ('nosend', 'unsent', 'sending', 'unprocessed')";
-
-/// The place in the monitor's queue of a waiting request (`unsent`) that no
-/// other user holds: how many other requests of the caller's wait, kept under
-/// the history's own `queuedBehind` key. `send_waiting` counts it with the
-/// attempts, so that each user's first waiting request comes before any
-/// user's hundredth. Reads the caller's own sent or waiting transactions and
-/// the request of each. Binds: user_id, txid, txid, user_id.
-pub(crate) const QUEUED_BEHIND_SQL: &str = "UPDATE proven_tx_reqs SET history = json_set(\
-    CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
-         ELSE json_object('previous', history) END, \
-    '$.queuedBehind', (SELECT COUNT(*) FROM transactions t \
-         CROSS JOIN proven_tx_reqs w ON w.txid = t.txid \
+/// The place in the monitor's queue of a waiting request (`unsent`), kept
+/// under the history's own `queuedAt` key as a time (seconds): when a user
+/// queued it, later by 3 seconds for each other request of that user's that
+/// waits (a pass is 300 seconds and sends 100). `send_waiting` sends in that
+/// order, so one user's many leave room for each other user, and a request
+/// that has waited comes up whatever is queued after it. A second user who
+/// queues it can only bring it forward. Reads the caller's own sent or waiting
+/// transactions and the request of each. Binds: user_id, txid, txid.
+pub(crate) const QUEUED_AT_SQL: &str = "UPDATE proven_tx_reqs SET history = (\
+    WITH place AS (SELECT CAST(strftime('%s', 'now') AS INTEGER) + 3 * COUNT(*) AS at \
+         FROM transactions t CROSS JOIN proven_tx_reqs w ON w.txid = t.txid \
          WHERE t.user_id = ? AND t.status IN ('sending', 'unproven') \
-           AND w.status IN ('unsent', 'sending') AND w.txid != ?)) \
-     WHERE txid = ? AND status = 'unsent' \
-       AND NOT EXISTS (SELECT 1 FROM transactions o \
-             WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed')";
-
-/// Record `outcome`, a hint's word on this server's own post of `txid`, when
-/// it is the broadcaster's refusal. A fault of the service is none.
-pub(crate) async fn record_send_refused(
-    db: &worker::D1Database,
-    txid: &str,
-    outcome: &str,
-) -> Result<()> {
-    if matches!(
-        outcome,
-        "doubleSpend" | "invalidTx" | "policyRefusal" | "conflictHint"
-    ) {
-        Query::new(RECORD_SEND_REFUSED_SQL)
-            .bind(Utc::now().to_rfc3339())
-            .bind(outcome)
-            .bind(txid)
-            .execute(db)
-            .await?;
-    }
-    Ok(())
-}
+           AND w.status IN ('unsent', 'sending') AND w.txid != ?) \
+    SELECT json_set(\
+        CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
+             ELSE json_object('previous', history) END, \
+        '$.queuedAt', MIN(place.at, COALESCE(\
+            CASE WHEN json_valid(history) THEN json_extract(history, '$.queuedAt') END, place.at))) \
+      FROM place) \
+     WHERE txid = ? AND status = 'unsent'";
 
 /// Why a broadcast request was marked refused (`invalid`, `doubleSpend`),
 /// under the history's own `refusal` key: `{when, by, outcome, detail,
@@ -485,14 +458,13 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
     }
 
     /// Give the caller's request for `txid`, if it waits on a send, its place
-    /// in the monitor's queue (`QUEUED_BEHIND_SQL`). An error is logged, never
+    /// in the monitor's queue (`QUEUED_AT_SQL`). An error is logged, never
     /// answered: the request waits all the same.
     pub(super) async fn take_place_in_queue(&self, user_id: i64, txid: &str) {
-        let placed = Query::new(QUEUED_BEHIND_SQL)
+        let placed = Query::new(QUEUED_AT_SQL)
             .bind(user_id)
             .bind(txid)
             .bind(txid)
-            .bind(user_id)
             .execute(self.db)
             .await;
         if let Err(e) = placed {
@@ -530,7 +502,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             batch.add("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + (NOT EXISTS (SELECT 1 FROM transactions o WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed')), updated_at = ? WHERE txid = ? AND status IN ('unsent', 'sending', 'unprocessed')", vec![QVal::Int(user_id), QVal::Text(Utc::now().to_rfc3339()), QVal::Text(txid.into())])?;
         }
         batch.execute().await?;
-        record_send_refused(self.db, txid, outcome).await
+        Ok(())
     }
 
     /// The caller's own transaction `txid` ended by a script that fails under

@@ -223,26 +223,10 @@ pub fn check_signed_inputs(raw_tx: &[u8], mut allocated: Vec<(String, u32)>) -> 
     ))
 }
 
-/// Whether a call moves a transaction's request, which is one row for every
-/// user who holds the transaction. While another user holds it too (its row
-/// not failed), only forward, from `nosend`; and a request that has ended
-/// (`invalid`, `doubleSpend`) stays ended where any other user has a row of it.
-/// Binds: user_id.
-const REQ_MOVES: &str = "(status = 'nosend' OR NOT EXISTS (SELECT 1 FROM transactions o \
-     WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? \
-       AND (o.status != 'failed' OR proven_tx_reqs.status IN ('invalid', 'doubleSpend'))))";
-
-/// Holds unless the transaction's request has ended (`invalid`,
-/// `doubleSpend`) and another user has a row of it: a condition of the write
-/// that signs the caller's action. Binds: txid, user_id.
-const NOT_ENDED: &str = "NOT EXISTS (SELECT 1 FROM proven_tx_reqs r \
-     JOIN transactions o ON o.txid = r.txid \
-     WHERE r.txid = ? AND r.status IN ('invalid', 'doubleSpend') AND o.user_id != ?)";
-
-/// A condition of the output writes of that batch: the action was signed as
-/// the transaction. Binds: txid.
-const SIGNED_AS: &str = "EXISTS (SELECT 1 FROM transactions t \
-     WHERE t.transaction_id = outputs.transaction_id AND t.txid = ?)";
+/// Holds where no other user holds the request's transaction, their row not
+/// failed: the request is one row for every user who holds it. Binds: user_id.
+const CALLER_ALONE: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
+     WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed')";
 
 /// Where `createAction` kept an output's script, read from its row: in the
 /// row; in the bucket (the row's column NULL and the length it records over
@@ -549,18 +533,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // txs. tx_id is known here so single-phase works.
         let store = crate::r2::BlobStore::new(self.blobs);
         let (raw_tx_d1, _) = store.put("transactions", tx_id, "raw_tx", raw_tx).await?;
-        // A transaction whose request has ended is not taken for sending: the
-        // whole batch writes nothing and the action stays as it is.
         batch.add(
-            &format!("UPDATE transactions SET txid = ?, status = ?, raw_tx = ?, input_beef = NULL, updated_at = ? WHERE transaction_id = ? AND {NOT_ENDED}"),
+            "UPDATE transactions SET txid = ?, status = ?, raw_tx = ?, input_beef = NULL, updated_at = ? WHERE transaction_id = ?",
             vec![
                 QVal::Text(provided_txid.to_string()),
                 QVal::Text(tx_status.to_string()),
                 raw_tx_d1.map(QVal::Blob).unwrap_or(QVal::Null),
                 QVal::Text(now_str.clone()),
                 QVal::Int(tx_id),
-                QVal::Text(provided_txid.to_string()),
-                QVal::Int(user_id),
             ],
         )?;
 
@@ -601,7 +581,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .await?;
 
                 batch.add(
-                    &format!("UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, locking_script = ?, spendable = 1, updated_at = ? WHERE output_id = ? AND {SIGNED_AS}"),
+                    "UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, locking_script = ?, spendable = 1, updated_at = ? WHERE output_id = ?",
                     vec![
                         QVal::Text(provided_txid.to_string()),
                         QVal::Int(script_info.offset as i64),
@@ -609,7 +589,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         script_d1.map(QVal::Blob).unwrap_or(QVal::Null),
                         QVal::Text(now_str.clone()),
                         QVal::Int(output_id),
-                        QVal::Text(provided_txid.to_string()),
                     ],
                 )?;
             } else if is_ours {
@@ -618,47 +597,32 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // Record the on-chain offset/length and flip spendable = 1 so
                 // future create_action calls can select this UTXO.
                 batch.add(
-                    &format!("UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, spendable = 1, updated_at = ? WHERE output_id = ? AND {SIGNED_AS}"),
+                    "UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, spendable = 1, updated_at = ? WHERE output_id = ?",
                     vec![
                         QVal::Text(provided_txid.to_string()),
                         QVal::Int(script_info.offset as i64),
                         QVal::Int(script_info.length as i64),
                         QVal::Text(now_str.clone()),
                         QVal::Int(output_id),
-                        QVal::Text(provided_txid.to_string()),
                     ],
                 )?;
             } else {
                 // External recipient: set txid and script offset only.
                 // Keep spendable = 0 — these outputs belong to the recipient.
                 batch.add(
-                    &format!("UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, updated_at = ? WHERE output_id = ? AND {SIGNED_AS}"),
+                    "UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, updated_at = ? WHERE output_id = ?",
                     vec![
                         QVal::Text(provided_txid.to_string()),
                         QVal::Int(script_info.offset as i64),
                         QVal::Int(script_info.length as i64),
                         QVal::Text(now_str.clone()),
                         QVal::Int(output_id),
-                        QVal::Text(provided_txid.to_string()),
                     ],
                 )?;
             }
         }
 
-        let written = batch.execute().await?;
-        let signed = match written.first() {
-            Some(r) => r
-                .meta()
-                .map_err(|e| Error::DatabaseError(e.to_string()))?
-                .and_then(|m| m.changes)
-                .unwrap_or(0),
-            None => 0,
-        };
-        if signed == 0 {
-            return Err(Error::ValidationError(format!(
-                "Cannot process: transaction {provided_txid} has been ended here; abort the action or sign another transaction"
-            )));
-        }
+        batch.execute().await?;
 
         // =====================================================================
         // Step 10: Create or update proven_tx_req for broadcast tracking
@@ -719,8 +683,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .execute(self.db)
                 .await?;
             } else {
+                // While another user holds it too, the request moves only
+                // forward, from one that waits on nobody's send, and counts
+                // no attempt of the caller's.
                 Query::new(format!(
-                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND {REQ_MOVES}"
+                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + ({CALLER_ALONE}), updated_at = ? WHERE proven_tx_req_id = ? AND (status IN ('nosend', 'invalid', 'doubleSpend') OR {CALLER_ALONE})"
                 ))
                 .bind(req_status)
                 .bind(raw_tx)
@@ -728,6 +695,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(req_ib_d1)
                 .bind(i64::from(keeps_beef))
                 .bind(notify_json.as_str())
+                .bind(user_id)
                 .bind(now)
                 .bind(req_id)
                 .bind(user_id)
@@ -889,6 +857,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             QVal::Text(provided_txid.to_string()),
                         ],
                     );
+                    let _ = crate::monitor::mark_inputs_at_take(
+                        &mut bcast_batch,
+                        provided_txid,
+                        &hex::encode(raw_tx),
+                        &now_str,
+                    );
                     let _ = bcast_batch.execute().await;
                     sent_word = Some(ReviewActionResultStatus::Success);
                 }
@@ -953,9 +927,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     status: "sending".to_string(),
                 });
 
-                // Update the send_with transaction's status
+                // Update the send_with transaction's status. One the caller
+                // has ended stays so while another user holds it.
                 Query::new(
-                    "UPDATE transactions SET status = 'sending', updated_at = ? WHERE txid = ? AND user_id = ?",
+                    "UPDATE transactions SET status = 'sending', updated_at = ? WHERE txid = ? AND user_id = ? \
+                       AND (status != 'failed' OR NOT EXISTS (SELECT 1 FROM transactions o \
+                             WHERE o.txid = transactions.txid AND o.user_id != transactions.user_id \
+                               AND o.status != 'failed'))",
                 )
                 .bind(now)
                 .bind(sw_txid.as_str())
@@ -975,7 +953,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
                      WHERE txid = ? AND status = 'nosend' \
                        AND EXISTS (SELECT 1 FROM transactions tx \
-                                   WHERE tx.txid = proven_tx_reqs.txid AND tx.user_id = ?)",
+                                   WHERE tx.txid = proven_tx_reqs.txid AND tx.user_id = ? \
+                                     AND tx.status != 'failed')",
                 )
                 .bind(now)
                 .bind(sw_txid.as_str())

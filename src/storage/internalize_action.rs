@@ -10,7 +10,7 @@
 //! semantics for the write phase.
 
 use crate::beef_at_rest::{AtRestBucket, BeefAtRest};
-use crate::d1::Query;
+use crate::d1::{batch::BatchCollector, Query};
 use crate::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::error::{Error, Result};
 use crate::types::{
@@ -2137,9 +2137,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
         if let Some(note) = policy_hint {
-            let outcome = note["outcome"].as_str().unwrap_or_default().to_string();
             super::tracker_rule::append_note(self.db, txid, note).await?;
-            super::tracker_rule::record_send_refused(self.db, txid, &outcome).await?;
         }
         if taken && !has_verified_proof {
             // This call's own send was taken: recorded on the request, and a
@@ -2165,6 +2163,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .execute(self.db)
                     .await;
                 written_after_take(txid, "the waiting rows' status", moved);
+                let mut marks = BatchCollector::new(self.db);
+                let marked = crate::monitor::mark_inputs_at_take(
+                    &mut marks,
+                    txid,
+                    &hex::encode(raw_tx),
+                    &now.to_rfc3339(),
+                );
+                let marked = match marked {
+                    Ok(()) => marks.execute().await.map(|_| ()),
+                    Err(e) => Err(e),
+                };
+                written_after_take(txid, "the holders' inputs", marked);
             }
         } else if standing.is_some()
             && matches!(

@@ -81,9 +81,10 @@ pub(crate) const PROOF_MARK_SPENT_INPUT_SQL: &str = "UPDATE outputs SET spendabl
              WHERE t.txid = ? AND t.user_id = outputs.user_id))";
 
 /// The mark of a coin of a user who holds a transactions row for the spender
-/// itself, when the broadcaster takes that spender (`send_waiting`): the
-/// rows a call's own internalize restored while the post was held. Another
-/// user's row is left to the proof's store (`PROOF_MARK_SPENT_INPUT_SQL`).
+/// itself, when the broadcaster takes that spender: the rows a call's own
+/// internalize restored while the post was held, or the user's own abort
+/// freed before another holder sent it. The row of a user who holds none is
+/// left to the proof's store (`PROOF_MARK_SPENT_INPUT_SQL`).
 /// Binds: spender txid, updated_at, prev_txid, prev_vout, spender txid.
 pub(crate) const TAKEN_MARK_OWN_INPUT_SQL: &str = "UPDATE outputs SET spendable = 0, \
         spent_by = (SELECT t.transaction_id FROM transactions t \
@@ -92,6 +93,29 @@ pub(crate) const TAKEN_MARK_OWN_INPUT_SQL: &str = "UPDATE outputs SET spendable 
      WHERE txid = ? AND vout = ? AND spendable = 1 AND spent_by IS NULL \
        AND EXISTS (SELECT 1 FROM transactions t \
              WHERE t.txid = ? AND t.user_id = outputs.user_id)";
+
+/// Adds to a take's `batch` the mark of each input of the taken transaction
+/// (`TAKEN_MARK_OWN_INPUT_SQL`).
+pub(crate) fn mark_inputs_at_take(
+    batch: &mut BatchCollector,
+    txid: &str,
+    raw_tx_hex: &str,
+    now: &str,
+) -> crate::error::Result<()> {
+    for (prev_txid, prev_vout) in outpoints_spent_by(&Some(raw_tx_hex.to_string()), txid) {
+        batch.add(
+            TAKEN_MARK_OWN_INPUT_SQL,
+            vec![
+                QVal::Text(txid.to_string()),
+                QVal::Text(now.to_string()),
+                QVal::Text(prev_txid),
+                QVal::Int(prev_vout as i64),
+                QVal::Text(txid.to_string()),
+            ],
+        )?;
+    }
+    Ok(())
+}
 
 /// The outpoints a proven transaction spends, read from its own bytes, and
 /// only when those bytes hash to the txid the proof is for: no bytes, or
@@ -635,16 +659,17 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
     // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
     // accrue attempts and sink, so a wall of stuck rows can no longer
     // permanently occupy the LIMIT-100 window and starve fresh sends
-    // (including the escalation's Rebroadcast → 'unsent' handoff). A request
-    // queued behind its user's others counts them with its attempts
-    // (`QUEUED_BEHIND_SQL`), so one user's many leave room for each other user.
+    // (including the escalation's Rebroadcast → 'unsent' handoff). Among equal
+    // attempts the order is the place each took when it was queued
+    // (`QUEUED_AT_SQL`), so one user's many leave room for each other user.
     let rows: Vec<UnsentTxRow> = Query::new(
         "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx, \
          batch, hex(input_beef) as input_beef \
          FROM proven_tx_reqs \
          WHERE status IN ('unsent', 'sending') \
-         ORDER BY attempts + COALESCE(CASE WHEN json_valid(history) \
-                  THEN json_extract(history, '$.queuedBehind') END, 0) ASC, created_at ASC \
+         ORDER BY attempts ASC, COALESCE(CASE WHEN json_valid(history) \
+                  THEN json_extract(history, '$.queuedAt') END, \
+                  CAST(strftime('%s', created_at) AS INTEGER)) ASC, created_at ASC \
          LIMIT 100",
     )
     .fetch_all(db)
@@ -792,18 +817,8 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                 // Taken: the inputs of a user who holds this transaction
                 // are spent by it again (an internalize held on a policy
                 // refusal restored them).
-                for (prev_txid, prev_vout) in outpoints_spent_by(&row.raw_tx, &txid) {
-                    let _ = batch.add(
-                        TAKEN_MARK_OWN_INPUT_SQL,
-                        vec![
-                            QVal::Text(txid.clone()),
-                            QVal::Text(now.clone()),
-                            QVal::Text(prev_txid),
-                            QVal::Int(prev_vout as i64),
-                            QVal::Text(txid.clone()),
-                        ],
-                    );
-                }
+                let raw_tx = row.raw_tx.as_deref().unwrap_or_default();
+                let _ = mark_inputs_at_take(&mut batch, &txid, raw_tx, &now);
                 let _ = batch.execute().await;
                 sent += 1;
             }
@@ -824,9 +839,6 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                 )
                 .await
                 .map_err(|e| Error::from(e.to_string()))?;
-                crate::storage::tracker_rule::record_send_refused(db, &txid, outcome)
-                    .await
-                    .map_err(|e| Error::from(e.to_string()))?;
                 Query::new("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
                     .bind(Utc::now().to_rfc3339()).bind(req_id).execute(db).await
                     .map_err(|e| Error::from(e.to_string()))?;
