@@ -15,6 +15,10 @@ const sats = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); re
 const raw = (prev, script, marker, outputs = 1, value = 1000) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs]), ...Array.from({ length: outputs }, () => Buffer.concat([sats(value), Buffer.from([1, script])])), u32(marker)])
 // A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
 const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
+// A stored proof of `parent`, alone in the block at `height`, and the header service's roots
+// that confirm the stored ones, by height.
+const storedPath = (parent, height) => Buffer.concat([Buffer.from([0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
+const storedRoots = new Map()
 const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
 // The verdict bsv-rs 0.9.10 moves (the bytes of tests/shift_count_doors.rs): a funding output
 // `<ffff> <count> OP_LSHIFT|OP_RSHIFT <0000> OP_EQUAL`, one opcode a transaction. A count above the
@@ -69,12 +73,16 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   await exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", user)
   const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
   // `beef`: the action's stored input BEEF, its parent proven (true), or the bytes it makes of the parent.
-  // `provenAt`: the height of a stored proof of the parent (none: no proof held, so the server
+  // `provenAt`: the parent's proof is stored, at `provenAt` + `n`, a height of its own whose root
+  // the header service confirms (none: no proof held, so the server
   // does not judge its spend where it holds no input BEEF).
   const seed = async (n, invalid = false, status = 'unsigned', beef = null, lock = null, provenAt = null) => {
     const parent = lock ? rawLock(Buffer.alloc(32, n), lock, n) : raw(Buffer.alloc(32, n), invalid ? 0x00 : 0x51, n)
     const child = raw(hash(parent), 0x51, n + 100)
-    if (provenAt !== null) await exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenAt, '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
+    if (provenAt !== null) {
+      storedRoots.set(provenAt + n, txid(parent))
+      await exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenAt + n, '00'.repeat(32), txid(parent), storedPath(parent, provenAt + n), parent)
+    }
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", user, `parent-${n}`, txid(parent), parent)
     const parentId = (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`parent-${n}`).first()).transaction_id
     await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", user, `child-${n}`, status, txid(child), child, typeof beef === 'function' ? beef(parent) : beef && provenBeef(parent, 800000 + n))
@@ -97,8 +105,12 @@ const REFUSED = /^Transaction [0-9a-f]{64} was refused at this time\. /
 const UNRECORDED = /^Transaction [0-9a-f]{64} is not taken at this time, and this answer carries no reason\. /
 const heldWords = t => `Transaction ${t} rejected by network (invalid tx): Arcade submit HTTP 400: local fixture structural refusal`
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
-const { mf, base, db, rpc, session, exec, seed, row, locked } = await boot({ BROADCASTER: 'arc' }, async request => {
+const { mf, base, db, rpc, session, exec, seed, row, locked } = await boot({ BROADCASTER: 'arc', CHAINTRACKS_URL: 'https://headers.test' }, async request => {
   const url = new URL(request.url)
+  if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
+    const height = Number(url.searchParams.get('height'))
+    return new Response(JSON.stringify({ status: 'success', value: { merkleRoot: storedRoots.get(height) ?? '00'.repeat(32), height } }), { headers: { 'content-type': 'application/json' } })
+  }
   if (request.method === 'POST' && url.pathname === '/v1/tx') {
     posts++
     return new Response(JSON.stringify({ status: 465, detail: 'local fixture policy refusal: non-mandatory-script-verify-flag' }), { status: 465, headers: { 'content-type': 'application/json' } })
@@ -207,18 +219,24 @@ try {
     assert.equal((await db.prepare("SELECT status FROM transactions WHERE reference = 'shared-95'").first()).status, 'sending')
   })
   // The rule of an action's own send: it is ended only where a reading refuses it. An input whose
-  // parent the stored input BEEF gives by its id alone is not judged, and the action is sent.
+  // parent the stored input BEEF gives by its id alone, in whatever order, is judged over the
+  // parent this server holds with a proof the header service confirms, before any write; where it
+  // holds none, or the script passes, the action is sent.
   const idOnly = p => Buffer.concat([Buffer.from([2]), hash(p)]), named = p => Buffer.concat([Buffer.from([1, 0]), p]), bare = p => Buffer.concat([Buffer.from([0]), p])
-  const storedBeef = (n, proven, ...entries) => p => Buffer.concat([proven ? bumped(p, 800000 + n) : Buffer.concat([u32(0xefbe0002), Buffer.from([0])]), Buffer.from([entries.length]), ...entries.map(e => e(p))])
+  const storedBeef = (n, proven, ...entries) => p => { if (proven) storedRoots.set(800000 + n, txid(p)); return Buffer.concat([proven ? bumped(p, 800000 + n) : Buffer.concat([u32(0xefbe0002), Buffer.from([0])]), Buffer.from([entries.length]), ...entries.map(e => e(p))]) }
   const OWN_SENDS = [
     ['its parent an id alone, the proof carried, a script that passes', false, true, [idOnly], true],
-    ['its parent an id alone, the proof carried, a script that fails', true, true, [idOnly], true],
+    // Refused: the parent is held here with its proof confirmed, and the script fails over it.
+    ['its parent an id alone, the proof carried, a script that fails', true, true, [idOnly], false],
     ['its parent an id alone, no proof, a script that passes', false, false, [idOnly], true],
-    ['its parent an id alone, no proof, a script that fails', true, false, [idOnly], true],
+    // Refused: the parent is held here with its proof confirmed, and the bundle need not carry it.
+    ['its parent an id alone, no proof, a script that fails', true, false, [idOnly], false],
     ['its parent an id alone no row of this server holds, the proof carried', false, true, [idOnly], true, true],
     ['its parent an id alone no row of this server holds, no proof', false, false, [idOnly], true, true],
-    ['the parent\'s bytes naming their proof then its id, a script that fails', true, true, [named, idOnly], true],
-    ['its id then the parent\'s bytes naming no proof, a script that fails', true, true, [idOnly, bare], true],
+    // Refused: the parent is held here with its proof confirmed, whichever entry stands last.
+    ['the parent\'s bytes naming their proof then its id, a script that fails', true, true, [named, idOnly], false],
+    // Refused: the parent is held here with its proof confirmed, and the bundle need not carry it.
+    ['its id then the parent\'s bytes naming no proof, a script that fails', true, true, [idOnly, bare], false],
     ['the parent\'s bytes, a script that fails', true, true, [named], false],
     ['its id then the parent\'s bytes naming their proof, a script that fails', true, true, [idOnly, named], false],
   ]
@@ -280,6 +298,7 @@ try {
     for (const [n, bytes] of [[7, null], [8, raw(Buffer.alloc(32, 0xcc), 0x00, 8)]]) {
       const pending = await seed(n, true, 'sending', null, null, PROVEN)
       await exec('UPDATE transactions SET raw_tx = ? WHERE reference = ?', bytes, `parent-${n}`)
+      await exec("UPDATE proven_txs SET raw_tx = ? WHERE txid = ?", bytes ?? Buffer.alloc(0), txid(raw(Buffer.alloc(32, n), 0x00, n)))
       await rpc('updateTransactionStatusAfterBroadcast', [pending.txid, false])
       const r0 = await row(pending); assert.equal(r0.tx_status, 'sending'); assert.equal(r0.req_status, 'unsent'); assert.doesNotMatch(r0.history, /localScriptVerdict/); await locked(pending)
     }
@@ -1490,6 +1509,9 @@ try {
 const MINING = JSON.parse(readFileSync('tests/fixtures/mining_tip.json', 'utf8')).tip
 let tipHeight = MINING.height, signerPosts = 0
 const headerRoots = new Map()
+// The heights the header service was asked for; while `headersSilent` it answers none.
+const headerAsks = []
+let headersSilent = false
 const signer = await boot({ BROADCASTER: 'arc', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'false' }, async request => {
   const url = new URL(request.url)
   const json = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
@@ -1498,6 +1520,8 @@ const signer = await boot({ BROADCASTER: 'arc', CHAINTRACKS_URL: 'https://header
   if (url.host === 'headers.test' && url.pathname === '/getHeaders') return json({ status: 'success', value: MINING.headers })
   if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
     const height = Number(url.searchParams.get('height'))
+    headerAsks.push(height)
+    if (headersSilent) return new Response('unavailable', { status: 503 })
     return json({ status: 'success', value: { merkleRoot: headerRoots.get(height) ?? '00'.repeat(32), height } })
   }
   return new Response('not found', { status: 404 })
@@ -1516,9 +1540,11 @@ try {
   const action = async (n, { parentLock = TRUE, parent, beefHeight = 800000 + n, inputBeef, provenHeight = null, lockTime = 0, sequence = 0xffffffff, outputs = [TRUE], sign }) => {
     parent ??= tx([{ prev: Buffer.alloc(32, n % 256), vout: n, script: Buffer.alloc(0), sequence: 0xffffffff }], [parentLock], 0)
     const child = sign ? await sign(parent) : tx([{ prev: hash(parent), vout: 0, script: Buffer.alloc(0), sequence }], outputs, lockTime)
+    if (beefHeight !== null && !inputBeef) headerRoots.set(beefHeight, txid(parent))
     let provenId = null
     if (provenHeight !== null) {
-      await sexec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenHeight, '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
+      await sexec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenHeight, '00'.repeat(32), txid(parent), storedPath(parent, provenHeight), parent)
+      headerRoots.set(provenHeight, txid(parent))
       provenId = (await sdb.prepare('SELECT proven_tx_id FROM proven_txs WHERE txid = ?').bind(txid(parent)).first()).proven_tx_id
     }
     await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, proven_tx_id) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?, ?)", owner, `signer-parent-${n}`, txid(parent), parent, provenId)
@@ -1611,13 +1637,13 @@ try {
   })
   await check('s9 a send of a coin proven before Genesis (600,000), with its input BEEF and with none: not judged, so sent; nothing marked failed or invalid, no refusal recorded', async () => {
     for (const [n, beefHeight] of [[9, 600000], [10, null]]) {
-      const old = await action(n, { beefHeight, provenHeight: 600000 })
+      const old = await action(n, { beefHeight: beefHeight && beefHeight + n, provenHeight: 600000 + n })
       const before = signerPosts
       await sentUnjudged(old, await processIt(old), before)
     }
   })
   await check('s10 a client\'s failed post of a spend of a coin proven before Genesis: not judged, a hint; the action keeps its status and inputs, no refusal recorded', async () => {
-    const old = await action(11, { beefHeight: null, provenHeight: 600000 })
+    const old = await action(11, { beefHeight: null, provenHeight: 600011 })
     await sexec("UPDATE transactions SET status = 'sending' WHERE transaction_id = ?", old.childId)
     const r = await srpc('updateTransactionStatusAfterBroadcast', [old.txid, false]); assert.ok('result' in r, JSON.stringify(r))
     assert.deepEqual(await state(old), { tx: 'sending', req: 'unsent', held: true, refusal: null, verdict: false })
@@ -1659,7 +1685,7 @@ try {
     assert.deepEqual(await state(a), queued)
   })
   await check('s14 a delayed action with no input BEEF spending a coin with a stored proof before Genesis (600,000), its script failing: no verdict, queued for its send (sending, unsent)', async () => {
-    const a = await action(15, { parentLock: FALSE, beefHeight: null, provenHeight: 600000 })
+    const a = await action(15, { parentLock: FALSE, beefHeight: null, provenHeight: 600015 })
     const before = signerPosts
     const r = await processIt(a, { isDelayed: true })
     assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, before)
@@ -1804,6 +1830,146 @@ try {
     assert.deepEqual(r.result.sendWithResults.map(x => [x.txid, x.status]), [[s.txid, 'unproven']])
     assert.equal((await rowsOf('SELECT status FROM transactions WHERE transaction_id = ?', s.actionId))[0].status, 'unproven')
     assert.deepEqual(await coinRow(coin), { spendable: 0, spent_by: s.actionId })
+  })
+  // An own action of `parents`, each input spending output 0 of one: `{ lock, how, height }`. How
+  // the action's stored input BEEF gives it, in entries: 'id' its id, 'bytes' its bytes naming
+  // their proof, 'bare' its bytes naming none (every proof carried). `height`: the parent's stored
+  // proof, whose root the header service confirms (`chain: false`: not on the chain; `path`: other
+  // bytes for it). `holder`: whose row it is (null: no row); `kept`: which rows keep its bytes;
+  // `rowBytes`: other bytes under its id. `beef: null`: no input BEEF is stored.
+  let ownNumber = 0
+  const ownAction = async (parents, { beef, status = 'unsigned' } = {}) => {
+    const n = ++ownNumber, made = [], batch = []
+    const put = (sql, ...args) => batch.push(sdb.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)))
+    for (const [k, p] of parents.entries()) {
+      const parent = p.raw ?? tx([{ prev: Buffer.alloc(32, 0x71), vout: n * 1000 + k, script: Buffer.alloc(0), sequence: 0xffffffff }], [p.lock ?? TRUE], 0)
+      made.push(parent)
+      const { height = null, chain = true, holder = owner, kept = ['transactions', 'proven_txs'], rowBytes = parent } = p
+      if (height !== null) {
+        if (chain) headerRoots.set(height, txid(parent))
+        put("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), height, '00'.repeat(32), p.root ?? txid(parent), p.path ?? storedPath(parent, height), kept.includes('proven_txs') ? rowBytes : Buffer.alloc(0))
+      }
+      if (holder !== null) put("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'fixture', ?, ?)", holder, `own-parent-${n}-${k}`, txid(parent), kept.includes('transactions') ? rowBytes : null)
+    }
+    const child = Buffer.concat([u32(1), count(made.length), ...made.map(p => Buffer.concat([hash(p), u32(0), Buffer.from([0]), u32(0xffffffff)])), Buffer.from([1]), sats(1000), Buffer.from([1, 0x51]), u32(n)])
+    const entries = parents.flatMap((p, k) => (p.how ?? ['id']).map(how => how === 'id' ? Buffer.concat([Buffer.from([2]), hash(made[k])]) : how === 'bytes' ? Buffer.concat([Buffer.from([1]), count(k), made[k]]) : Buffer.concat([Buffer.from([0]), made[k]])))
+    const stored = beef === null ? null : Buffer.concat([u32(0xefbe0002), count(made.length), ...made.map((p, k) => storedPath(p, parents[k].height ?? 700000 + k)), count(entries.length), ...entries])
+    // A row keeps a small BEEF; a larger one is in the bucket.
+    const inRow = stored === null || stored.length <= 4096
+    put("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, 'fixture', ?, ?, ?)", owner, `own-${n}`, status, txid(child), child, inRow ? stored : null)
+    put('INSERT INTO proven_tx_reqs (txid, raw_tx, status, input_beef) VALUES (?, ?, ?, ?)', txid(child), child, status === 'nosend' ? 'nosend' : 'unprocessed', status === 'nosend' && inRow ? stored : null)
+    await sdb.batch(batch)
+    const childId = (await sdb.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(`own-${n}`).first()).transaction_id
+    if (!inRow) await (await signer.mf.getR2Bucket('BLOBS')).put(`transactions/${childId}/input_beef`, new Uint8Array(stored))
+    return { child, childId, txid: txid(child), reference: `own-${n}`, parents: made }
+  }
+  const count = n => n < 0xfd ? Buffer.from([n]) : Buffer.from([0xfd, n & 0xff, n >> 8])
+  // Every row the call could write, the action's own and its request's.
+  const ownRows = async a => JSON.stringify([await rowsOf('SELECT * FROM transactions WHERE transaction_id = ?', a.childId), await rowsOf('SELECT * FROM proven_tx_reqs WHERE txid = ?', a.txid), await rowsOf('SELECT COUNT(*) AS n FROM outputs')])
+  // The answer to its send: 'sent', or the refusal, and that nothing was written or posted for it.
+  const answerTo = async (a, mode = {}) => {
+    const posts = signerPosts, rows = await ownRows(a)
+    const r = await processIt(a, mode)
+    if ('result' in r) { assert.equal(signerPosts, posts + 1, 'not posted'); assert.equal((await rowsOf('SELECT status FROM transactions WHERE transaction_id = ?', a.childId))[0].status, 'unproven'); return 'sent' }
+    assert.equal(signerPosts, posts, 'posted'); assert.equal(await ownRows(a), rows, 'a row was written')
+    return `${r.error.code} ${r.error.data.code} input ${r.error.data.input}: ${r.error.message.replaceAll(a.txid, 'T')}`
+  }
+  const REFUSED_AT = n => new RegExp(`^-32602 ERR_SPEND_REFUSED input ${n}: processAction: input ${n} of T does not spend`)
+  let proofAt = 960000
+  const fails = (more = {}) => ({ lock: FALSE, height: ++proofAt, ...more }), passes = (more = {}) => ({ height: ++proofAt, ...more })
+  await check('an_own_spend_failing_over_a_stored_proven_parent_given_by_id_is_refused_and_nothing_is_written', async () => {
+    const a = await ownAction([fails()])
+    headerAsks.length = 0
+    assert.match(await answerTo(a), REFUSED_AT(0))
+    assert.equal(headerAsks.filter(h => h === proofAt).length, 1, 'the header service is asked of the parent\'s proof once')
+    // A held companion of that form ends the call it is named in, before any write.
+    const held = await ownAction([fails()], { status: 'nosend' }), carrier = await ownAction([passes({ how: ['bytes'] })])
+    const before = await ownRows(held)
+    assert.match((await answerTo(carrier, { isSendWith: true, sendWith: [held.txid] })).replaceAll(held.txid, 'T'), REFUSED_AT(0))
+    assert.equal(await ownRows(held), before)
+  })
+  await check('the_answer_is_one_whatever_the_order_of_the_id_and_the_bytes', async () => {
+    const forms = [['id'], ['bytes', 'id'], ['id', 'bytes'], ['id', 'bare'], ['bare', 'id'], ['bytes']]
+    // The parent's bytes alone are judged in the bundle: the same words.
+    const answers = []
+    for (const how of forms) answers.push(await answerTo(await ownAction([fails({ how })])))
+    assert.match(answers[0], REFUSED_AT(0)); assert.deepEqual([...new Set(answers)], [answers[0]])
+    for (const how of forms) assert.equal(await answerTo(await ownAction([passes({ how })])), 'sent', how.join())
+  })
+  await check('an_input_whose_parent_is_not_held_does_not_hide_a_failing_one', async () => {
+    const unheld = { holder: null }
+    assert.match(await answerTo(await ownAction([unheld, fails()])), REFUSED_AT(1))
+    assert.match(await answerTo(await ownAction([fails(), unheld])), REFUSED_AT(0))
+    assert.match(await answerTo(await ownAction([{ height: null }, passes(), fails()])), REFUSED_AT(2))
+    // With no input BEEF stored: the action is ended, its script's words recorded, nothing posted.
+    const a = await ownAction([unheld, fails()], { beef: null }), posts = signerPosts
+    await processIt(a)
+    assert.equal(signerPosts, posts, 'posted')
+    assert.match((await rowsOf('SELECT history FROM proven_tx_reqs WHERE txid = ?', a.txid))[0].history, /localScriptVerdict.*input 1: /)
+  })
+  await check('a_parent_whose_row_was_purged_is_read_from_its_proven_row', async () => {
+    assert.match(await answerTo(await ownAction([fails({ kept: ['proven_txs'] })])), REFUSED_AT(0))
+    assert.match(await answerTo(await ownAction([fails({ kept: ['transactions'] })])), REFUSED_AT(0), 'and from its own row where the proven one has none')
+    assert.equal(await answerTo(await ownAction([fails({ kept: [] })])), 'sent', 'its bytes nowhere')
+  })
+  // OP_2 OP_2MUL OP_4 OP_EQUAL OP_NOP: passes for a coin after Chronicle only.
+  const NEWER_ONLY = Buffer.from([0x52, 0x8d, 0x54, 0x87, 0x61])
+  await check('a_stored_proof_off_the_chain_or_unconfirmed_ends_nothing', async () => {
+    // Stored at 943,815, the block before Chronicle, which the chain does not hold it in.
+    const stale = { lock: NEWER_ONLY, height: 943815, chain: false }
+    assert.equal(await answerTo(await ownAction([stale])), 'sent')
+    const noBeef = await ownAction([{ ...stale, raw: undefined }], { beef: null })
+    assert.equal(await answerTo(noBeef), 'sent', 'with no input BEEF')
+    assert.equal(await answerTo(await ownAction([fails({ path: Buffer.alloc(0) })])), 'sent', 'no path stored')
+    assert.equal(await answerTo(await ownAction([fails({ path: storedPath(Buffer.from('another'), proofAt) })])), 'sent', 'a path of another transaction')
+    headersSilent = true
+    try {
+      assert.equal(await answerTo(await ownAction([fails()])), 'sent', 'the header service silent')
+      assert.equal(await answerTo(await ownAction([fails()], { beef: null })), 'sent', 'silent, with no input BEEF')
+    } finally { headersSilent = false }
+    // The row's own column says nothing: the root is computed from the parent's id.
+    for (const root of ['', 'ab'.repeat(32)]) assert.match(await answerTo(await ownAction([fails({ root })])), REFUSED_AT(0))
+    // On the chain at 943,816 the same script passes, and at 943,814 it fails.
+    assert.equal(await answerTo(await ownAction([{ lock: NEWER_ONLY, height: 943816 }])), 'sent')
+    assert.match(await answerTo(await ownAction([{ lock: NEWER_ONLY, height: 943814 }])), REFUSED_AT(0))
+    // No path proves a transaction of 64 bytes.
+    const short = await ownAction([fails({ lock: Buffer.from([0x00, 0x61, 0x61, 0x61]) })])
+    assert.equal(short.parents[0].length, 64); assert.equal(await answerTo(short), 'sent', '64 bytes')
+  })
+  await check('a_read_that_fails_or_passes_the_bound_is_not_judged_and_sent', async () => {
+    const a = await ownAction([fails()])
+    await sexec('ALTER TABLE proven_txs RENAME TO proven_txs_away')
+    try { assert.equal(await answerTo(a), 'sent') } finally { await sexec('ALTER TABLE proven_txs_away RENAME TO proven_txs') }
+    // 400 distinct parents a call: the 400th is judged, the 401st is not.
+    const many = last => [...Array.from({ length: last - 1 }, () => passes()), fails()]
+    assert.match(await answerTo(await ownAction(many(400))), REFUSED_AT(399))
+    assert.equal(await answerTo(await ownAction(many(401))), 'sent')
+  })
+  await check('a_parent_another_user_alone_holds_is_not_read_and_the_answer_is_as_for_an_unknown_one', async () => {
+    const key = PrivateKey.fromRandom()
+    const other = (await signer.session(key)('findOrInsertUser', [key.toPublicKey().toString()])).result.user.userId
+    const theirs = await ownAction([fails({ holder: other })])
+    headerAsks.length = 0
+    const strip = r => JSON.stringify(r).replaceAll(/[0-9a-f]{64}/g, 'T').replace(/"id":\d+/, '')
+    const known = strip(await processIt(theirs))
+    assert.equal(headerAsks.filter(h => h === proofAt).length, 1, 'only as the stored proof the bundle is sent with')
+    const unknown = strip(await processIt(await ownAction([{ lock: FALSE, holder: null }])))
+    assert.equal(known, unknown); assert.match(known, /unproven/)
+  })
+  await check('an own action the server cannot be certain of is sent: no stored proof, a coin before Genesis, other bytes under the id, a passing script, an ancestor by its id alone', async () => {
+    assert.equal(await answerTo(await ownAction([{ lock: FALSE }])), 'sent', 'no stored proof')
+    assert.equal(await answerTo(await ownAction([{ lock: FALSE, height: 600100 }])), 'sent', 'before Genesis')
+    assert.equal(await answerTo(await ownAction([fails({ rowBytes: Buffer.from('other bytes') })])), 'sent', 'other bytes')
+    assert.equal(await answerTo(await ownAction([passes()])), 'sent', 'a passing script')
+    // The mined parent rests on one the bundle gives by its id, whose script the parent fails.
+    const above = tx([{ prev: Buffer.alloc(32, 0x72), vout: 1, script: Buffer.alloc(0), sequence: 0xffffffff }], [FALSE], 0)
+    const parent = tx([{ prev: hash(above), vout: 0, script: Buffer.alloc(0), sequence: 0xffffffff }], [TRUE], 0)
+    headerRoots.set(959001, txid(above)); headerRoots.set(959002, txid(parent))
+    const stored = Buffer.concat([u32(0xefbe0002), Buffer.from([2]), storedPath(above, 959001), storedPath(parent, 959002), Buffer.from([2, 2]), hash(above), Buffer.from([1, 1]), parent])
+    const a = await action(4001, { parent, inputBeef: stored, provenHeight: 959002 })
+    await sexec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 959001, 0, ?, ?, ?, ?)", txid(above), '00'.repeat(32), txid(above), storedPath(above, 959001), above)
+    await sexec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, 'above-4001', 'completed', 0, 'fixture', ?, ?)", owner, txid(above), above)
+    assert.equal(await answerTo(a), 'sent', 'an ancestor by its id alone')
   })
 } finally { await signer.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)

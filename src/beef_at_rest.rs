@@ -39,7 +39,7 @@ use std::io;
 
 use bsv_sdk::transaction::beef_stream::SpendRefusal;
 use bsv_sdk::transaction::beef_stream::{
-    display_hex, AsyncVerifyError, ChainTip, Hash32, Step, TxBody,
+    display_hex, AsyncVerifyError, ChainTip, Hash32, Reason, Step, TxBody,
 };
 use bsv_sdk::transaction::{
     AsyncByteSource, BeefDecoder, ChainTracker, ChainTrackerError, Element, Verdict,
@@ -48,6 +48,7 @@ use bsv_sdk::wallet::InternalizeActionArgs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::bundle::{Facts, Input, Kept, Record};
 use crate::coin_era;
 use crate::error::Error;
 use crate::node_word::{self, NodeWord};
@@ -241,6 +242,11 @@ pub struct AtRestReading {
     /// The subject carries a BUMP of its own and is not 64 bytes long
     /// (`bump_proves_subject`).
     pub has_proof: bool,
+    /// The bundle carries a transaction the subject does not rest on, each
+    /// line ended at its first proven transaction ([`crate::rests_on`]). Not
+    /// known, and `false`, past [`crate::bundle::RECORD_BOUND`]. No part of
+    /// the judgment.
+    pub carries_more: bool,
     pub bytes_read: u64,
 }
 
@@ -250,9 +256,12 @@ pub enum SpendRule {
     /// The interpreter refused the input's scripts (the library's
     /// `SpendRefusal::Script`).
     Script,
-    /// The output the input names is not there to spend, and the payment
-    /// rests on every spend that takes it ([`RestsOn`]).
+    /// The output the input names is not there to spend: its creator does not
+    /// have it, or another transaction spends it.
     Output,
+    /// An output is a pay-to-script-hash one, which only a transaction of a
+    /// block before Genesis may have.
+    P2shOutput,
     /// Another rule of the transaction's own.
     Own,
 }
@@ -302,9 +311,9 @@ pub enum AtRestError {
         check: String,
     },
     /// The library declines to judge a spend (a budget passed, a coin or a
-    /// spend before Genesis, a parent given by its id alone, an output a
-    /// transaction the payment does not rest on takes, a verdict this build
-    /// does not name). Never a verdict on the bytes; refused, and
+    /// spend before Genesis, a parent given by its id alone, a verdict this
+    /// build does not name), or the word is of a transaction the payment does
+    /// not rest on, or refuses one the bundle shows is mined. Never a verdict on the bytes; refused, and
     /// nothing is written. `word` is the cause's word on the wire
     /// (`crate::node_word::NotJudged`).
     NotJudged {
@@ -328,8 +337,9 @@ pub enum AtRestError {
 
 /// `data.code` of a payment whose spend the node's word refuses: a script
 /// fails, or the spend breaks the transaction's own rule (it pays a P2SH
-/// output, creates value, spends more than the money range, or, with the
-/// transactions it rests on, spends an output twice or one not there).
+/// output, creates value, spends more than the money range, spends an output
+/// that is not there, one another of the payment's own spends, or one a mined
+/// transaction of the bundle spent).
 /// Never a spend not judged.
 pub const SPEND_REFUSED_CODE: &str = "ERR_SPEND_REFUSED";
 /// `data.code` of a payment not final for the next block under the mining
@@ -340,8 +350,8 @@ pub const NOT_FINAL_CODE: &str = "ERR_NOT_FINAL";
 pub const IMMATURE_COINBASE_CODE: &str = "ERR_IMMATURE_COINBASE";
 /// `data.code` of a payment whose spend this server did not judge (a coin or
 /// a spend before Genesis, a budget passed, a check only a mining tip
-/// answers, a parent given without its bytes, an output a transaction the
-/// payment does not rest on takes); `data.cause` says which.
+/// answers, a parent given without its bytes, a transaction the payment does
+/// not rest on, a mined one without its own proof); `data.cause` says which.
 pub const NOT_JUDGED_CODE: &str = "ERR_NOT_JUDGED";
 
 /// What a refusal says (`cause` `other`) where the walk of the payment did
@@ -366,13 +376,32 @@ pub const PARENT_BY_ID_ALONE_TEXT: &str =
      same payment again with that parent's bytes, naming its proof, ahead of the transaction \
      that spends it (for a parent of 64 bytes, its own ancestry too), and do not pay a second \
      time";
-/// What a refusal says (`cause` `other`) of an output that is not there to
-/// spend where the payment is not seen to rest on every spend that takes it
-/// ([`RestsOn`]).
-pub const TAKEN_BY_A_STRANGER_TEXT: &str =
-    "a transaction in the bundle that the payment is not seen to rest on spends this output \
-     too, or names one that is not there: the payment was not judged: present the same payment \
-     again without that transaction, and do not pay a second time";
+/// What a refusal says (`cause` `other`) of a transaction beside the payment,
+/// where the payment alone is refused nothing.
+pub const BESIDE_THE_PAYMENT_TEXT: &str =
+    "the payment does not rest on this transaction, and the payment was not judged: present \
+     the same payment again with only what it rests on, each line ending at its first proven \
+     transaction, and do not pay a second time";
+/// What a refusal says (`cause` `other`) where the bundle passes
+/// [`crate::bundle::RECORD_BOUND`] and a spend of it is refused.
+pub const PAST_THE_RECORD_TEXT: &str =
+    "a spend here is refused, and the bundle carries more than this server holds of one beside \
+     its judgment, so the payment was not judged: present the same payment again with only what \
+     it rests on, each line ending at its first proven transaction, and do not pay a second time";
+/// What a refusal says (`cause` `other`) of a transaction the bundle shows is
+/// mined: the rules asked of one not mined yet are not asked of it, and only
+/// its own proof lets it be read so.
+pub const MINED_TEXT: &str =
+    "a rule for transactions not yet mined refuses this one, and the bundle's own proofs show it \
+     is mined: the payment was not judged: present the same payment again with this \
+     transaction's own proof and only what the payment rests on, and do not pay a second time";
+/// What a refusal says (`cause` `beforeGenesis`) of an unproven transaction
+/// with a pay-to-script-hash output, where the heights it can have reach
+/// before Genesis.
+pub const P2SH_BEFORE_GENESIS_TEXT: &str =
+    "this transaction is not proven and its height can lie before Genesis, where its \
+     pay-to-script-hash output is allowed: the payment was not judged: present the same payment \
+     again with this transaction's own proof, and do not pay a second time";
 /// What a refusal says of an input whose value, or the inputs' total with
 /// it, passes the money range: this server's sentence, never the library's.
 pub const INPUT_VALUE_TEXT: &str =
@@ -451,6 +480,11 @@ impl AtRestError {
             None => txid.to_string(),
         };
         match self {
+            AtRestError::Refused {
+                offset,
+                kind,
+                reason,
+            } => format!("the payment's bytes are refused at offset {offset}: {kind} ({reason})"),
             AtRestError::SpendRefused {
                 txid, input, why, ..
             } => format!("{} does not spend ({why})", at(input, txid)),
@@ -553,7 +587,7 @@ impl std::fmt::Display for AtRestError {
                 ),
                 None => write!(
                     f,
-                    "the BEEF at rest is declined at offset {offset}: not judged ({cause}); not judged invalid"
+                    "the BEEF at rest is declined at offset {offset}: {txid} is not judged ({cause}); not judged invalid"
                 ),
             },
             AtRestError::NotAtomic => {
@@ -591,6 +625,23 @@ impl AsyncByteSource for SliceSource<'_> {
         let (chunk, rest) = self.0.split_at(self.0.len().min(64 * 1024));
         self.0 = rest;
         Ok(Some(chunk.to_vec()))
+    }
+}
+
+/// A payment's bytes, as often as a judgment reads them: at most twice
+/// ([`read_at_rest`]). A closure that gives a source is one.
+pub trait Bytes {
+    type Source: AsyncByteSource;
+
+    /// The bytes from their start.
+    fn open(&mut self) -> impl std::future::Future<Output = io::Result<Self::Source>>;
+}
+
+impl<S: AsyncByteSource, F: FnMut() -> S> Bytes for F {
+    type Source = S;
+
+    async fn open(&mut self) -> io::Result<S> {
+        Ok(self())
     }
 }
 
@@ -674,89 +725,6 @@ struct Walked {
     inputs: Vec<Unsettled>,
 }
 
-/// The most transactions and inputs [`RestsOn`] holds: above every payment of
-/// [`crate::door::payment::DEFAULT_MAX_PAYMENT_BYTES`] (a transaction of one
-/// input is 61 bytes at least and counts two; each input more is 41), and
-/// little beside what the verifier holds of a payment that passes it.
-const RESTS_ON_BOUND: usize = 32_768;
-
-/// An output: its transaction and its index.
-type Outpoint = (Hash32, u32);
-
-/// How many outputs a transaction has, and what its inputs spend.
-type Spends<'a> = (usize, &'a [Outpoint]);
-
-/// What each transaction read so far spends, whatever its place or its proof:
-/// from it, what the subject rests on (itself, and each transaction of the
-/// bundle its inputs reach). An output that is not there to spend refuses a
-/// payment only for that: a transaction it does not rest on can be left out
-/// of the bundle, and the payment alone may be good.
-#[derive(Default)]
-struct RestsOn {
-    /// Each transaction, how many outputs it has, and where its inputs end in
-    /// `spends`.
-    txs: Vec<(Hash32, usize, usize)>,
-    spends: Vec<Outpoint>,
-    /// The bundle passed [`RESTS_ON_BOUND`]: nothing is held, and no payment
-    /// is seen to rest on anything.
-    past: bool,
-}
-
-impl RestsOn {
-    fn note(&mut self, txid: Hash32, body: &TxBody) {
-        if self.past {
-            return;
-        }
-        if self.txs.len() + self.spends.len() + 1 + body.inputs.len() > RESTS_ON_BOUND {
-            *self = RestsOn {
-                past: true,
-                ..RestsOn::default()
-            };
-            return;
-        }
-        self.spends
-            .extend(body.inputs.iter().map(|i| (i.prev, i.vout)));
-        self.txs.push((txid, body.outputs.len(), self.spends.len()));
-    }
-
-    /// Whether `subject` can never be mined for the output input `vin` of
-    /// `txid` names: among the transactions it rests on, two spend that
-    /// output, or one does and its creator does not have it. What is read of
-    /// the bundle only adds to this: a true answer stands whatever follows.
-    fn never_mined(&self, subject: Hash32, txid: Hash32, vin: u32) -> bool {
-        let mut from = 0;
-        let mut read: HashMap<Hash32, Spends<'_>> = HashMap::new();
-        for (txid, outputs, to) in &self.txs {
-            read.insert(*txid, (*outputs, &self.spends[from..*to]));
-            from = *to;
-        }
-        let Some(output) = read
-            .get(&txid)
-            .and_then(|(_, spends)| spends.get(vin as usize))
-        else {
-            return false;
-        };
-        let there = read
-            .get(&output.0)
-            .is_none_or(|(outputs, _)| (output.1 as usize) < *outputs);
-        let mut reached = HashSet::from([subject]);
-        let mut next = vec![subject];
-        let mut takers = 0;
-        while let Some(at) = next.pop() {
-            let Some((_, spends)) = read.get(&at) else {
-                continue;
-            };
-            takers += usize::from(spends.contains(output));
-            for (prev, _) in *spends {
-                if reached.insert(*prev) {
-                    next.push(*prev);
-                }
-            }
-        }
-        takers >= if there { 2 } else { 1 }
-    }
-}
-
 /// A transaction that waits for its creators: how many of them are not yet
 /// placed.
 struct Held {
@@ -832,10 +800,13 @@ enum Claim {
 struct Tee<'s, 'h, S, H> {
     inner: &'s mut S,
     decoder: BeefDecoder,
-    watching: bool,
+    /// The first thing the decoder refused: the bytes' own fault.
+    unread: Option<AtRestError>,
+    /// The walk goes on: the decoder reads, and no entry's claim was false.
+    walking: bool,
     subject: Option<(Hash32, TxBody)>,
-    /// What each transaction read spends.
-    rests_on: RestsOn,
+    /// Every entry read, for what the whole bundle says ([`Facts`]).
+    record: Record,
     /// Each BUMP's offset, height and root.
     bumps: Vec<(u64, u64, Hash32)>,
     /// The height of the first BUMP that carries each txid.
@@ -881,6 +852,8 @@ struct Tee<'s, 'h, S, H> {
     named: u64,
     /// The source has said it has no more bytes.
     ended: bool,
+    /// An entry has been read: every BUMP has.
+    entries_begun: bool,
     /// The walk has placed the subject.
     reached: bool,
     /// The first transaction the walk came to and could not place, and the
@@ -900,9 +873,10 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         Tee {
             inner,
             decoder: BeefDecoder::new(),
-            watching: true,
+            unread: None,
+            walking: true,
             subject: None,
-            rests_on: RestsOn::default(),
+            record: Record::default(),
             bumps: Vec::new(),
             proofs: HashMap::new(),
             carried: HashSet::new(),
@@ -927,13 +901,14 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             read: 0,
             named,
             ended: false,
+            entries_begun: false,
             reached: false,
             unplaced: None,
         }
     }
 
     fn watch(&mut self, mut input: &[u8]) {
-        while self.watching {
+        while self.unread.is_none() {
             match self.decoder.next(&mut input) {
                 Ok(Step::Element(Element::Tx {
                     offset,
@@ -941,14 +916,20 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     bump_index,
                     body,
                 })) => {
+                    self.entries_begun = true;
                     // The first copy of the subject is the one kept, as the
                     // library keeps it; whether it is proven is the BUMPs'
                     // word on its txid, whichever copy names one.
                     if self.decoder.subject() == Some(txid) && self.subject.is_none() {
                         self.subject = Some((txid, body.clone()));
                     }
-                    self.rests_on.note(txid, &body);
-                    self.decoded.push((offset, txid, body, bump_index));
+                    let proven = self.claim(&txid, bump_index) == Claim::Proven;
+                    let height = self.proven_at(&txid, &body);
+                    let place = (offset, self.decoder.offset());
+                    self.record.transaction(txid, &body, place, proven, height);
+                    if self.walking {
+                        self.decoded.push((offset, txid, body, bump_index));
+                    }
                 }
                 Ok(Step::Element(Element::Bump(bump))) => {
                     let at = self.bumps.len();
@@ -956,18 +937,38 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                         self.proofs.entry(*txid).or_insert(bump.block_height);
                         self.carried.insert((*txid, at));
                     }
+                    self.record.bump(self.decoder.offset());
                     self.bumps.push((bump.offset, bump.block_height, bump.root));
                 }
-                Ok(Step::Element(Element::TxidOnly { .. })) => {}
+                Ok(Step::Element(Element::TxidOnly { offset, txid, .. })) => {
+                    self.entries_begun = true;
+                    let place = (offset, self.decoder.offset());
+                    let height = self
+                        .proofs
+                        .get(&txid)
+                        .map(|h| u32::try_from(*h).unwrap_or(0));
+                    self.record.id_alone(txid, place, height);
+                }
                 Ok(Step::NeedMore) | Ok(Step::Done) => break,
-                // The verifier reads the same bytes and names the refusal.
-                Err(_) => self.watching = false,
+                Err(e) => {
+                    self.unread = Some(refused_bytes(e.offset, &e.reason));
+                    self.walking = false;
+                }
             }
         }
     }
 
-    /// Ask the header service each root not yet asked.
+    /// Ask the header service each root not yet asked, their heights in one
+    /// question; the answer is the first root in the bytes' order that is not
+    /// confirmed.
     async fn check_roots(&mut self) -> Result<(), AtRestError> {
+        if let (Roots::Checked, Some(headers)) = (self.roots, self.headers) {
+            let heights: Vec<u32> = self.bumps[self.asked..]
+                .iter()
+                .filter_map(|(_, height, _)| u32::try_from(*height).ok())
+                .collect();
+            headers.gather(&heights).await;
+        }
         while self.asked < self.bumps.len() {
             let (offset, height, root) = self.bumps[self.asked];
             self.asked += 1;
@@ -1046,7 +1047,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     fn place_decoded(&mut self) {
         let (_, spend, _) = self.spend();
         for (offset, txid, body, bump_index) in std::mem::take(&mut self.decoded) {
-            if !self.watching {
+            if !self.walking {
                 break;
             }
             self.admit(offset, txid, body, bump_index, spend);
@@ -1109,7 +1110,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     ) {
         let claim = self.claim(&txid, bump_index);
         if claim == Claim::False {
-            self.watching = false;
+            self.walking = false;
             return;
         }
         if self.live.contains_key(&txid) || self.spent.contains(&txid) {
@@ -1201,19 +1202,20 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         if self.decoder.subject() == Some(txid) {
             self.reached = true;
         }
+        // The heights it can have itself reach from the greatest its creators
+        // give.
+        let floor = match self.roots {
+            Roots::Checked => coin_era::floor_of(
+                body.inputs
+                    .iter()
+                    .map(|i| self.live.get(&i.prev).map(|l| l.creator)),
+            ),
+            // No checked height feeds a floor.
+            Roots::Unchecked => None,
+        };
         let creator = match self.proven_at(&txid, &body) {
             Some(h) => coin_era::Creator::Proven(h),
-            None => coin_era::Creator::Unproven {
-                floor: match self.roots {
-                    Roots::Checked => coin_era::floor_of(
-                        body.inputs
-                            .iter()
-                            .map(|i| self.live.get(&i.prev).map(|l| l.creator)),
-                    ),
-                    // No checked height feeds a floor.
-                    Roots::Unchecked => None,
-                },
-            },
+            None => coin_era::Creator::Unproven { floor },
         };
         // Each output this spends is spent once; a creator with no output
         // left leaves the live set, and is remembered where a copy of it
@@ -1330,52 +1332,37 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         e
     }
 
-    /// The verifier's refusal of an output that is not there to spend, held
-    /// to what the payment rests on ([`RestsOn`]): the refusal where the
-    /// subject can never be mined as it is, else not judged. The verifier
-    /// stops at the first spend it cannot make, so the rest of the bundle is
-    /// read here first, for what each transaction spends alone. Each set of
-    /// `a_payment_is_refused_an_output_only_for_what_it_rests_on`
-    /// (`tests/every_form.rs`) has one answer in every order of its entries,
-    /// in chunks of 64 KiB and of 13 bytes. Where the rest cannot be read,
-    /// what was read decides, and what it does not show is not judged; past
-    /// the bound nothing is held, and the payment is not judged.
-    async fn output_not_there(&mut self, refused: AtRestError) -> AtRestError
+    /// What the verifier left unread of a bundle it refused, for the [`Record`]
+    /// alone: it stops at the first thing it refuses, and what the bundle says
+    /// of that is read from the whole of it. An error is one of the object or
+    /// of the bytes, which no word on the payment stands ahead of.
+    async fn read_on(&mut self) -> Result<(), AtRestError>
     where
         S: AsyncByteSource,
     {
-        while self.watching && !self.ended && !self.rests_on.past {
-            let Ok(Some(chunk)) = self.inner.next_chunk().await else {
-                break;
-            };
-            self.read += chunk.len() as u64;
-            if self.read > self.named {
-                break;
+        // The verifier takes a bundle at its end alone.
+        self.walking &= self.ended;
+        while self.unread.is_none() && !self.ended && self.read <= self.named {
+            let chunk = self.inner.next_chunk().await;
+            match chunk.map_err(|e| AtRestError::Source(e.to_string()))? {
+                Some(chunk) => {
+                    self.read += chunk.len() as u64;
+                    self.watch(&chunk);
+                }
+                None => self.ended = true,
             }
-            self.watch(&chunk);
-            self.decoded.clear();
         }
-        let never = match (self.decoder.subject(), place_of(&refused)) {
-            (Some(subject), Some((txid, _, Some(vin)))) => {
-                self.rests_on.never_mined(subject, txid, vin)
-            }
-            _ => false,
-        };
-        match refused {
-            AtRestError::SpendRefused {
-                offset,
-                txid,
-                input,
-                ..
-            } if !never => AtRestError::NotJudged {
-                offset,
-                txid,
-                input,
-                cause: TAKEN_BY_A_STRANGER_TEXT.to_string(),
-                word: node_word::OTHER,
-            },
-            refused => refused,
+        if let Some(e) = self.unread.take() {
+            return Err(e);
         }
+        if self.read != self.named {
+            return Err(AtRestError::Size {
+                named: self.named,
+                read: self.read,
+            });
+        }
+        let ended = self.decoder.finish();
+        ended.map_err(|e| refused_bytes(e.offset, &e.reason))
     }
 
     /// An answer that names no transaction, naming the subject where the
@@ -1389,6 +1376,43 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             }
         }
         e
+    }
+
+    /// What the storage is handed of a payment that is taken, `roots` those the
+    /// verifier used.
+    async fn reading(&mut self, roots: Vec<(u64, Hash32)>) -> Result<AtRestReading, AtRestError> {
+        // Every root the verifier used was asked once the BUMPs were read; one it
+        // hands back that was not (none should be) is asked now.
+        for (height, root) in roots {
+            let asked = self.bumps[..self.asked]
+                .iter()
+                .any(|(_, h, r)| *h == height && *r == root);
+            if asked || self.roots == Roots::Unchecked {
+                continue;
+            }
+            self.bumps.push((0, height, root));
+            self.asked = self.bumps.len() - 1;
+            self.check_roots().await?;
+        }
+        let Some((txid, body)) = self.subject.take() else {
+            return Err(AtRestError::SubjectWithoutBody);
+        };
+        let has_proof = self.proofs.contains_key(&txid);
+        let outputs = body
+            .outputs
+            .iter()
+            .map(|o| (o.satoshis, body.raw[o.script.clone()].to_vec()))
+            .collect();
+        Ok(AtRestReading {
+            txid: display_hex(&txid),
+            version: body.version,
+            lock_time: body.lock_time,
+            outputs,
+            has_proof: bump_proves_subject(&body.raw, has_proof),
+            carries_more: false,
+            raw_tx: body.raw,
+            bytes_read: self.read,
+        })
     }
 
     /// The stream's verdict with each coin's era settled. A payment the
@@ -1414,7 +1438,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             // judged. (A transaction still waiting for a creator at the
             // stream's end is refused by the verifier, and that refusal
             // stands.)
-            Ok(_) if !self.reached || !self.watching => {
+            Ok(_) if !self.reached || !self.walking => {
                 return Err(AtRestError::NotJudged {
                     offset: 0,
                     txid: self
@@ -1708,13 +1732,15 @@ impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H>
             }
             self.watch(chunk);
         }
-        // Every root this chunk carries is checked before the verifier reads
-        // it, and the tip is taken before the first transaction is judged.
-        if let Err(e) = self.check_roots().await {
-            self.stopped = Some(e);
-            return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
-        }
-        if !self.decoded.is_empty() || self.ended || !self.watching {
+        // Once every BUMP is read, and before the verifier reads an entry,
+        // every root is checked and then the tip is taken. An entry that is
+        // an id alone begins the entries as any other: where a chunk ends
+        // moves nothing.
+        if self.entries_begun || self.ended || !self.walking {
+            if let Err(e) = self.check_roots().await {
+                self.stopped = Some(e);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
+            }
             self.take_tip().await;
             self.place_decoded();
         }
@@ -1759,9 +1785,7 @@ impl ChainTracker for WhileStreaming {
 /// proves is not (its roots are handed back). A spend the word refuses is
 /// [`AtRestError::SpendRefused`]; one the library does not judge (a budget
 /// passed, a coin or a spend before Genesis, a parent given by its id alone,
-/// a refusal this build does not name) is [`AtRestError::NotJudged`], and so
-/// is an output that is not there to spend where the payment does not rest
-/// on every spend that takes it ([`Tee::output_not_there`]);
+/// a refusal this build does not name) is [`AtRestError::NotJudged`];
 /// a lock time the tip has not passed is [`AtRestError::NotFinal`], a
 /// coinbase not matured [`AtRestError::ImmatureCoinbase`]; a check only a
 /// mining tip answers, with none given, is [`AtRestError::Unverifiable`].
@@ -1785,15 +1809,7 @@ async fn judge_with<S: AsyncByteSource>(
             roots,
         } => Ok(roots),
         Verdict::Valid { subject: None, .. } => Err(AtRestError::NotAtomic),
-        Verdict::Invalid {
-            offset,
-            kind,
-            reason,
-        } => Err(AtRestError::Refused {
-            offset,
-            kind: format!("{kind:?}"),
-            reason: format!("{reason:?}"),
-        }),
+        Verdict::Invalid { offset, reason, .. } => Err(refused_bytes(offset, &reason)),
         Verdict::Unverifiable {
             offset,
             txid,
@@ -1882,6 +1898,7 @@ async fn judge_with<S: AsyncByteSource>(
             rule: match why {
                 SpendRefusal::Script(_) => SpendRule::Script,
                 SpendRefusal::OutputNotAvailable { .. } => SpendRule::Output,
+                SpendRefusal::P2shOutput { .. } => SpendRule::P2shOutput,
                 _ => SpendRule::Own,
             },
             why: match why {
@@ -1914,109 +1931,306 @@ async fn judge_with<S: AsyncByteSource>(
     }
 }
 
-/// Read an AtomicBEEF from `source`, `named` bytes long, and judge it: the
-/// one function both payment doors and `processAction`'s judgment of what
-/// it sends call. In this order: each BUMP's root is
-/// asked of `headers` as it is read (under [`Roots::Checked`]); once the
-/// BUMPs are read, a checked height above the held tip ends it, and the tip
-/// is taken ([`TipFrom`]), never below the highest height the payment
-/// proves; then the structure and the scripts are judged as the bytes
-/// stream ([`judge_with`]); then, from every transaction the payment carries
-/// whatever their order on the wire, each input whose coin's creator the
-/// payment does not prove is judged under every era its interval of heights
-/// touches ([`crate::coin_era`]): the stream verifier's run is the spend's
-/// era, the others are run by the library's one-input door under the same
-/// word, each reading of a transaction inside the work budget's two bounds,
-/// and only for a payment the verifier has not refused for a reason every
-/// era shares. What is handed back is the subject alone.
-pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
-    source: &mut S,
+/// The library's refusal of the bytes at `offset`.
+fn refused_bytes(offset: u64, reason: &Reason) -> AtRestError {
+    AtRestError::Refused {
+        offset,
+        kind: format!("{:?}", reason.kind()),
+        reason: format!("{reason:?}"),
+    }
+}
+
+/// A refusal's word held to what the bundle says of the transaction it names
+/// (`facts`, its heights checked as `roots` says): one the bundle shows is
+/// mined owes no rule of one not mined, and one that can be of a block before
+/// Genesis may have the output that is refused later, so neither is refused,
+/// and neither is judged. No height nobody checked is a ground to refuse.
+fn of_one_not_mined(word: AtRestError, facts: &Facts<'_>, roots: Roots) -> AtRestError {
+    let Some((named, offset, _)) = place_of(&word).filter(|_| refuses_a_spend(&word)) else {
+        return word;
+    };
+    let not_judged = |cause: &str, word| AtRestError::NotJudged {
+        offset,
+        txid: display_hex(&named),
+        input: None,
+        cause: cause.to_string(),
+        word,
+    };
+    let p2sh =
+        matches!(&word, AtRestError::SpendRefused { rule, .. } if *rule == SpendRule::P2shOutput);
+    let genesis = bsv_sdk::block::ChainParams::mainnet().genesis_height;
+    let old = || roots == Roots::Unchecked || facts.can_be_below(genesis, named);
+    if facts.is_mined(&named) {
+        not_judged(MINED_TEXT, node_word::OTHER)
+    } else if p2sh && old() {
+        not_judged(P2SH_BEFORE_GENESIS_TEXT, node_word::BEFORE_GENESIS)
+    } else {
+        word
+    }
+}
+
+/// Judge the AtomicBEEF `bytes` gives, `named` bytes long: the one function
+/// both payment doors and `processAction`'s judgment of what it sends call.
+///
+/// The bundle is read once ([`read_once`]) and to its end, and then the first
+/// of these that speaks is the answer, whatever the order its entries are
+/// written in:
+///
+/// 0. a root the header service cannot answer for, or a store that fails: no
+///    verdict; a root it denies: the bytes are refused;
+/// 1. bytes that cannot be read to their end;
+/// 2. a mined transaction of the bundle spent a coin that one of the payment's
+///    own, not mined, spends ([`Facts::spent_by_a_mined`]): asked only of
+///    checked proofs, since a claim refuses nobody;
+/// 3. two of the payment's own spend one output, or one spends an output its
+///    creator does not have ([`Facts::spends_what_is_not_there`]);
+/// 4. the reading's word, where it is of the payment's own and no other
+///    transaction of the bundle spends a coin of theirs ([`of_one_not_mined`]
+///    holds a refusal to what the bundle says of the transaction);
+/// 5. else the word on the payment ALONE: the same bytes read once more with
+///    every entry it does not rest on left out ([`Facts::kept`]), under the
+///    first reading's roots and tip. Where that is refused nothing, the payment
+///    is not judged, and the answer names what to leave out.
+///
+/// Past [`crate::bundle::RECORD_BOUND`] the bundle is not held, so none but the
+/// first two and the reading's word can be asked: a passing word stands, and no
+/// spend is refused.
+pub async fn read_at_rest<B: Bytes, H: HeaderService>(
+    bytes: B,
     headers: Option<&H>,
     named: u64,
     roots: Roots,
     tip_from: TipFrom,
 ) -> Result<AtRestReading, AtRestError> {
+    read_own(bytes, headers, named, roots, tip_from, &HashSet::new()).await
+}
+
+/// [`read_at_rest`] of a bundle cut from a larger one, `mined` the
+/// transactions the larger one shows to be mined (wire order): `processAction`
+/// judges the cut of its own stored bundle.
+pub async fn read_own<B: Bytes, H: HeaderService>(
+    mut bytes: B,
+    headers: Option<&H>,
+    named: u64,
+    roots: Roots,
+    tip_from: TipFrom,
+    mined: &HashSet<Hash32>,
+) -> Result<AtRestReading, AtRestError> {
+    let source = bytes.open().await;
+    let source = source.map_err(|e| AtRestError::Source(e.to_string()))?;
+    let whole = read_once(source, headers, named, roots, tip_from).await?;
+    let Some(subject) = whole.subject else {
+        return whole.word;
+    };
+    let Some(facts) = Facts::of(&whole.record, subject, mined) else {
+        return whole.word.map_err(past_the_record);
+    };
+    if roots == Roots::Checked {
+        if let Some((input, by)) = facts.spent_by_a_mined() {
+            let why = format!("a mined transaction, {}, spent this coin", display_hex(&by));
+            return Err(not_there(input, why));
+        }
+    }
+    if let Some((input, vout)) = facts.spends_what_is_not_there() {
+        let why = format!("{:?}", SpendRefusal::OutputNotAvailable { vout });
+        return Err(not_there(input, why));
+    }
+    let of_a_member = match &whole.word {
+        Ok(_) => true,
+        Err(e) => match (place_of(e), e) {
+            (Some((named, ..)), _) => facts.is_member(&named),
+            (None, AtRestError::Refused { offset, .. }) => facts
+                .entry_holding(*offset)
+                .is_none_or(|txid| facts.is_member(&txid)),
+            (None, _) => true,
+        },
+    };
+    if of_a_member && !facts.is_contested() {
+        return match whole.word {
+            Ok(reading) => Ok(AtRestReading {
+                carries_more: facts.carries_more(&whole.carried, whole.proofs),
+                ..reading
+            }),
+            Err(e) => Err(of_one_not_mined(e, &facts, roots)),
+        };
+    }
+    let kept = facts.kept();
+    let alone = read_alone(&mut bytes, &kept, roots, whole.tip).await?;
+    if let Err(e) = alone.word {
+        return Err(of_one_not_mined(e, &facts, roots));
+    }
+    // A word on the whole that is not the payment's own is of an outsider.
+    let (outsider, offset) = facts.outsider().unwrap_or((subject, 0));
+    Err(AtRestError::NotJudged {
+        offset,
+        txid: display_hex(&outsider),
+        input: None,
+        cause: BESIDE_THE_PAYMENT_TEXT.to_string(),
+        word: node_word::OTHER,
+    })
+}
+
+/// The payment alone read, `tip` the tip of the reading of its whole bundle.
+/// Every root was asked then and none is asked again, every offset is the
+/// whole bundle's, and a failure to read what was read a moment ago is one of
+/// the store.
+async fn read_alone<B: Bytes>(
+    bytes: &mut B,
+    kept: &Kept,
+    roots: Roots,
+    tip: Option<ChainTip>,
+) -> Result<Reading, AtRestError> {
+    let source = bytes.open().await;
+    let source = source.map_err(|e| AtRestError::Source(e.to_string()))?;
+    let tip = TipFrom::Held(tip);
+    let read = read_once(kept.of(source), Some(&AsCarried), kept.size(), roots, tip).await;
+    let mut alone = read.map_err(|e| match e {
+        AtRestError::Size { .. } => AtRestError::Source(
+            "the object at rest was not read a second time as it was read first".to_string(),
+        ),
+        e => e,
+    })?;
+    if let Some(offset) = alone.word.as_mut().err().and_then(offset_of) {
+        *offset = kept.in_the_bundle(*offset);
+    }
+    Ok(alone)
+}
+
+/// A refusal of a spend whose bundle passed the record: not judged. Any other
+/// word as it is.
+fn past_the_record(word: AtRestError) -> AtRestError {
+    if !refuses_a_spend(&word) {
+        return word;
+    }
+    match place_of(&word) {
+        Some((txid, offset, input)) => AtRestError::NotJudged {
+            offset,
+            txid: display_hex(&txid),
+            input,
+            cause: PAST_THE_RECORD_TEXT.to_string(),
+            word: node_word::OTHER,
+        },
+        None => word,
+    }
+}
+
+/// Whether a word refuses the transaction it names, under the rules of one not
+/// mined yet.
+fn refuses_a_spend(word: &AtRestError) -> bool {
+    matches!(
+        word,
+        AtRestError::SpendRefused { .. }
+            | AtRestError::NotFinal { .. }
+            | AtRestError::ImmatureCoinbase { .. }
+    )
+}
+
+/// The refusal of an input whose output is not there to spend.
+fn not_there(input: Input, why: String) -> AtRestError {
+    AtRestError::SpendRefused {
+        offset: input.offset,
+        txid: display_hex(&input.txid),
+        input: Some(input.vin),
+        why,
+        rule: SpendRule::Output,
+    }
+}
+
+/// A header service that carries every root: of a bundle whose roots were
+/// asked before, or that the wallet stored.
+pub(crate) struct AsCarried;
+
+impl HeaderService for AsCarried {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+/// One reading of a bundle to its end: its word, and what the lines of
+/// [`read_at_rest`] ask beside it.
+struct Reading {
+    word: Result<AtRestReading, AtRestError>,
+    /// The transaction the bundle is of, where its bytes name one.
+    subject: Option<Hash32>,
+    record: Record,
+    /// [`Tee::carried`], and how many BUMPs there are.
+    carried: HashSet<(Hash32, usize)>,
+    proofs: usize,
+    /// The tip it judged at.
+    tip: Option<ChainTip>,
+}
+
+/// Read a bundle from `source`, `named` bytes long. In this order: once the
+/// BUMPs are read, their roots are asked of `headers` together (under
+/// [`Roots::Checked`]); a checked height above the held tip ends it, and the tip
+/// is taken ([`TipFrom`]), never below the highest height the payment proves;
+/// then the structure and the scripts are judged as the bytes stream
+/// ([`judge_with`]); then, from every transaction the payment carries whatever
+/// their order on the wire, each input whose coin's creator the payment does
+/// not prove is judged under every era its interval of heights touches
+/// ([`crate::coin_era`]): the stream verifier's run is the spend's era, the
+/// others are run by the library's one-input door under the same word, each
+/// reading of a transaction inside the work budget's two bounds, and only for
+/// a payment the verifier has not refused for a reason every era shares; then
+/// what is left of a bundle the verifier refused is read. An error is a
+/// failure or a fault no word on the payment stands ahead of: the header
+/// service's, the object's, or the bytes' own.
+async fn read_once<S: AsyncByteSource, H: HeaderService>(
+    mut source: S,
+    headers: Option<&H>,
+    named: u64,
+    roots: Roots,
+    tip_from: TipFrom,
+) -> Result<Reading, AtRestError> {
     let tip = std::sync::Arc::new(std::sync::Mutex::new(None));
     let tracker = WhileStreaming(tip.clone());
-    let mut tee = Tee::new(source, headers, named, roots, tip_from, tip);
+    let mut tee = Tee::new(&mut source, headers, named, roots, tip_from, tip);
     // The verifier takes the chain's parameters from the word and the tip
     // from the tracker: the one the reading took.
     let judged = judge_with(&mut tee, &NodeWord::at(None), &tracker).await;
     if let Some(e) = tee.stopped.take() {
         return Err(e);
     }
-    let size = AtRestError::Size {
-        named,
-        read: tee.read,
+    // A reading that ended among the BUMPs asks for those it read: a root not
+    // confirmed stands ahead of every fault of the bytes.
+    tee.check_roots().await?;
+    // A store that failed gives no word, and nothing the bundle says stands
+    // ahead of a fault of its proofs.
+    let ends = match &judged {
+        Err(AtRestError::Source(e)) => e != OVER_NAMED,
+        Err(AtRestError::Refused { offset, .. }) => tee.record.is_ahead_of_the_entries(*offset),
+        _ => false,
     };
-    let judged = match judged {
-        Err(AtRestError::Source(e)) if e == OVER_NAMED => return Err(size),
-        // An object shorter than the reference is not the one referenced.
-        _ if tee.ended && tee.read != named => return Err(size),
-        Ok(_) if tee.read != named => return Err(size),
-        // A verdict of the scripts or the structure stands, wherever in the
-        // object the verifier came to it; each heights it used was checked.
-        judged => judged,
-    };
-    let judged = match judged {
-        Err(
-            e @ AtRestError::SpendRefused {
-                rule: SpendRule::Output,
-                ..
-            },
-        ) => Err(tee.output_not_there(e).await),
-        judged => judged,
-    };
-    let roots = tee.settle(judged)?;
-    // Every root the verifier used was asked as its BUMP was read; one it
-    // hands back that was not (none should be) is asked now.
-    if tee.roots == Roots::Checked {
-        for (height, root) in roots {
-            if tee.bumps[..tee.asked]
-                .iter()
-                .any(|(_, h, r)| *h == height && *r == root)
-            {
-                continue;
-            }
-            let not_carried = AtRestError::Refused {
-                offset: 0,
-                kind: "RootNotCarried".to_string(),
-                reason: format!(
-                    "RootNotCarried {{ height: {height}, root: {} }}",
-                    display_hex(&root)
-                ),
-            };
-            let (Ok(h), Some(headers)) = (u32::try_from(height), tee.headers) else {
-                return Err(not_carried);
-            };
-            match headers
-                .is_valid_root_for_height(&display_hex(&root), h)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => return Err(not_carried),
-                Err(e) => return Err(AtRestError::Headers(format!("height {height}: {e}"))),
-            }
-        }
+    if let (Err(e), true) = (&judged, ends) {
+        return Err(e.clone());
     }
-    let Some((txid, body)) = tee.subject.take() else {
-        return Err(AtRestError::SubjectWithoutBody);
+    tee.read_on().await?;
+    let word = match tee.settle(judged) {
+        Ok(roots) => Ok(tee.reading(roots).await?),
+        Err(e) => Err(e),
     };
-    let has_proof = tee.proofs.contains_key(&txid);
-    let outputs = body
-        .outputs
-        .iter()
-        .map(|o| (o.satoshis, body.raw[o.script.clone()].to_vec()))
-        .collect();
-    Ok(AtRestReading {
-        txid: display_hex(&txid),
-        version: body.version,
-        lock_time: body.lock_time,
-        outputs,
-        has_proof: bump_proves_subject(&body.raw, has_proof),
-        raw_tx: body.raw,
-        bytes_read: tee.read,
+    let (tip, _, _) = tee.spend();
+    Ok(Reading {
+        word,
+        subject: tee.decoder.subject(),
+        record: tee.record,
+        carried: tee.carried,
+        proofs: tee.bumps.len(),
+        tip,
     })
+}
+
+/// The place in the stream a word names.
+fn offset_of(e: &mut AtRestError) -> Option<&mut u64> {
+    match e {
+        AtRestError::Refused { offset, .. }
+        | AtRestError::SpendRefused { offset, .. }
+        | AtRestError::NotFinal { offset, .. }
+        | AtRestError::ImmatureCoinbase { offset, .. }
+        | AtRestError::Unverifiable { offset, .. }
+        | AtRestError::NotJudged { offset, .. } => Some(offset),
+        _ => None,
+    }
 }
 
 /// Where a verdict lies in the stream: the transaction it names (wire
@@ -2208,6 +2422,30 @@ pub fn body_of(object: &worker::Object) -> Result<R2Body, Error> {
         .stream()
         .map_err(|e| Error::InternalError(format!("beefAtRest: the body stream: {e}")))?;
     Ok(R2Body(stream))
+}
+
+/// The referenced object as the judgment reads it: the body already open, and
+/// the object opened again, held to its reference as the first time, for a
+/// second reading.
+pub struct AtRestBytes<'a> {
+    pub store: &'a AtRestBucket<'a>,
+    pub reference: &'a BeefAtRest,
+    pub caller: &'a str,
+    pub first: Option<R2Body>,
+}
+
+impl Bytes for AtRestBytes<'_> {
+    type Source = R2Body;
+
+    async fn open(&mut self) -> io::Result<R2Body> {
+        if let Some(body) = self.first.take() {
+            return Ok(body);
+        }
+        let object = open(self.store, self.reference, self.caller).await;
+        object
+            .and_then(|object| body_of(&object))
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
 }
 
 /// Copy the referenced object into `dest` at `key` as a stream, held to the

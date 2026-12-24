@@ -107,7 +107,7 @@ const INTERNALIZE_RESTORE_SPENDABLE_SQL: &str = "UPDATE outputs \
 /// `WERR_errors.ts:105`). Answered here for a subject that carries no proof
 /// and names an input whose parent the BEEF does not hold: a
 /// `ValidationError`, `-32602` on the wire.
-const VALID_ATOMIC_BEEF_TEXT: &str = "The tx parameter must be valid AtomicBEEF";
+pub const VALID_ATOMIC_BEEF_TEXT: &str = "The tx parameter must be valid AtomicBEEF";
 
 /// The internalizing call's own transactions row, failed on the network's
 /// refusal: never a row that is `completed` or carries a proof.
@@ -245,7 +245,7 @@ fn written_after_take<T>(txid: &str, what: &str, written: Result<T>) -> Option<T
 /// A subject with no proof of its own whose input names a parent the BEEF
 /// does not hold (no entry, or a txid alone with no BUMP): the reference's
 /// BEEF validity refuses it (`Beef.verifyValid`, missing inputs).
-fn unproven_subject_lacks_a_parent(beef: &Beef, txid: Txid, inputs: &[Txid]) -> bool {
+pub fn unproven_subject_lacks_a_parent(beef: &Beef, txid: Txid, inputs: &[Txid]) -> bool {
     if beef.find_bump(txid).is_some() {
         return false;
     }
@@ -382,6 +382,14 @@ const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
 /// Whether a broadcast request stands for the txid. Binds: txid.
 const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ? LIMIT 1";
 
+/// The row a presentation with a proof finishes from the proof stored for its
+/// txid, completed as the monitor completes one (`store_proof_result`); its
+/// held outputs are offered in the same batch.
+/// Binds: proven_tx_id, updated_at, transaction_id, user_id.
+const COMPLETE_FROM_STORED_PROOF_SQL: &str = "UPDATE transactions SET status = 'completed', \
+        proven_tx_id = ?, updated_at = ? \
+     WHERE transaction_id = ? AND user_id = ? AND status != 'failed'";
+
 /// The subject's proof request. `proven_tx_reqs.txid` is unique: when a
 /// request stands (another writer's) the statement writes nothing
 /// (`changes == 0`) and that request serves this call too. input_beef
@@ -451,6 +459,9 @@ enum BeefBlob<'b> {
         reference: &'b BeefAtRest,
         /// The signed-in caller, the one the object must name (NL-7c).
         caller: &'b str,
+        /// The bundle cut, where the object carries more than the subject
+        /// rests on: these bytes are stored in the object's place.
+        cut: Option<&'b [u8]>,
     },
 }
 
@@ -633,8 +644,8 @@ pub fn parse_inline_beef(tx: &[u8]) -> Result<Beef> {
 /// strict) none does. A spend the word refuses is refused with `data.code`
 /// `ERR_SPEND_REFUSED`; one not judged (a coin or a spend before Genesis, a
 /// coin whose era its interval does not settle, a budget passed, a check
-/// only a mining tip answers, a parent given by its id alone, an output a
-/// transaction the payment does not rest on takes) with
+/// only a mining tip answers, a parent given by its id alone, a transaction the
+/// payment does not rest on, a mined one without its own proof) with
 /// `ERR_NOT_JUDGED` and its `data.cause`.
 pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService>(
     tx: &[u8],
@@ -643,9 +654,8 @@ pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService
     roots: crate::beef_at_rest::Roots,
     tip: crate::beef_at_rest::TipFrom,
 ) -> Result<()> {
-    let mut source = crate::beef_at_rest::SliceSource(tx);
-    match crate::beef_at_rest::read_at_rest(&mut source, headers, tx.len() as u64, roots, tip).await
-    {
+    let bytes = || crate::beef_at_rest::SliceSource(tx);
+    match crate::beef_at_rest::read_at_rest(bytes, headers, tx.len() as u64, roots, tip).await {
         Ok(_) => Ok(()),
         Err(e) => {
             let message = format!(
@@ -739,6 +749,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 txid,
             }
         };
+        let more = !crate::rests_on::is_exact(&beef, &[subject_id]);
         drop(beef);
 
         // The local script check (#72, #50), before any write and any
@@ -755,7 +766,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
         .await?;
 
-        self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(&args.tx), false)
+        let cut = if more {
+            self.cut_payment(&args.tx, &subject.txid).await
+        } else {
+            None
+        };
+        let bytes = cut.as_deref().unwrap_or(&args.tx);
+        self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(bytes), false)
             .await
     }
 
@@ -790,17 +807,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             )
         })?;
         let object = crate::beef_at_rest::open(store, &reference, caller).await?;
-        let mut source = crate::beef_at_rest::body_of(&object)?;
+        let bytes = crate::beef_at_rest::AtRestBytes {
+            store,
+            reference: &reference,
+            caller,
+            first: Some(crate::beef_at_rest::body_of(&object)?),
+        };
         let reading = crate::beef_at_rest::read_at_rest(
-            &mut source,
+            bytes,
             Some(headers),
             reference.size,
             crate::beef_at_rest::Roots::Checked,
             crate::beef_at_rest::TipFrom::Headers,
         )
         .await?;
-        drop(source);
         drop(object);
+        let more = reading.carries_more;
         let subject = Subject {
             txid: reading.txid,
             raw_tx: reading.raw_tx,
@@ -813,10 +835,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // Small enough for D1: verified above, stored and broadcast the
             // inline way.
             let bytes = crate::beef_at_rest::read_small(store, &reference, caller).await?;
+            let cut = self.cut_payment(&bytes, &subject.txid).await;
+            let bytes = cut.as_deref().unwrap_or(&bytes);
             return self
-                .internalize_subject(user_id, &args, subject, BeefBlob::Inline(&bytes), false)
+                .internalize_subject(user_id, &args, subject, BeefBlob::Inline(bytes), false)
                 .await;
         }
+        // Only an object that carries more than the subject rests on is read
+        // again to be cut, where its parse is within the budget; any other is
+        // stored by the streamed copy, as it rests.
+        let cut = if more {
+            let bytes = crate::beef_at_rest::read_small(store, &reference, caller).await?;
+            self.cut_payment(&bytes, &subject.txid).await
+        } else {
+            None
+        };
         self.internalize_subject(
             user_id,
             &args,
@@ -825,10 +858,34 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 store,
                 reference: &reference,
                 caller,
+                cut: cut.as_deref(),
             },
             false,
         )
         .await
+    }
+
+    /// The payment `tx`, an AtomicBEEF of `txid` a door has taken, cut to what
+    /// it rests on, for what is stored and sent ([`crate::rests_on::cut`]).
+    /// `None` where it carries nothing more, or its parse would pass the
+    /// budget: then the caller's own bytes are stored and sent, unmoved. Where
+    /// something is dropped, a transaction the store holds a proof for is
+    /// given it, since what is dropped may have shown it to be mined.
+    async fn cut_payment(&self, tx: &[u8], txid: &str) -> Option<Vec<u8>> {
+        use crate::rests_on::{atomic_bytes, cut, with_what_the_store_holds, Cut, Store};
+        let subject = Txid::from_hex(txid).ok()?;
+        let mut beef = parse_inline_beef(tx).ok()?;
+        if cut(&mut beef, &[subject], &[]) != Cut::Dropped {
+            return None;
+        }
+        let store = Store {
+            db: self.db,
+            blobs: self.blobs,
+            headers: self.header_provider,
+        };
+        with_what_the_store_holds(&mut beef, subject, &store).await;
+        cut(&mut beef, &[subject], &[]);
+        atomic_bytes(&mut beef, subject).ok()
     }
 
     /// Steps 2 to 10 of internalizeAction: the subject, verified, into the
@@ -887,18 +944,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // wallet payment keeps its spendable, as the presentation that wrote
         // the row left it. A first presentation is decided at step 10.
         //
-        // A merge with no proof onto a row that is not `completed`, for whose
-        // txid no broadcast request stands, goes through step 10's
-        // send-or-hold as a first presentation does: the request is written
-        // and the transaction sent or queued. What it writes that the
-        // monitor frees is held, and stays held until the take offers it.
+        // A merge onto a row that is not `completed`, for whose txid no
+        // broadcast request stands, goes through step 10 as a first
+        // presentation does. With no proof, the request is written and the
+        // transaction sent or queued; with one, the proof stored for the txid
+        // completes the row, or the request is written and the monitor
+        // completes it. What the call writes that the monitor frees is held,
+        // and stays held until the take or the row's completion offers it.
         let heal = match &existing_tx {
-            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
-                Query::new(REQ_STANDS_SQL)
-                    .bind(txid.as_str())
-                    .fetch_optional::<serde_json::Value>(self.db)
-                    .await?
-                    .is_none()
+            Some(etx) if !matches!(etx.status, TransactionStatus::Completed) => {
+                !self.request_stands(&txid).await?
             }
             _ => false,
         };
@@ -1035,7 +1090,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 existing_tx.as_ref().unwrap().status,
                 TransactionStatus::NoSend
             ) {
-                let promoted = if has_proof { "completed" } else { "unproven" };
+                // Completed only where a request stands: with none, the
+                // proof stored for the txid or the monitor completes it,
+                // and a call cut before either leaves a row the next one
+                // finishes.
+                let promoted = if has_proof && !heal {
+                    "completed"
+                } else {
+                    "unproven"
+                };
                 Query::new(
                     "UPDATE transactions SET status = ?, updated_at = ? WHERE transaction_id = ? AND status = 'nosend'",
                 )
@@ -1410,11 +1473,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if has_proof {
                 // BEEF contains a merkle proof — try to link to existing proven_tx
                 if let Some(pt_id) = self.find_proven_tx_id(&txid).await? {
-                    Query::new("UPDATE transactions SET proven_tx_id = ? WHERE transaction_id = ?")
+                    if heal {
+                        self.complete_from_stored_proof(user_id, transaction_id, &txid, pt_id)
+                            .await?;
+                    } else {
+                        Query::new(
+                            "UPDATE transactions SET proven_tx_id = ? WHERE transaction_id = ?",
+                        )
                         .bind(pt_id)
                         .bind(transaction_id)
                         .execute(self.db)
                         .await?;
+                    }
                     linked = true;
                 }
             }
@@ -1473,11 +1543,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
+                // A merge with a proof is accepted once a request stands for
+                // the monitor to complete the row from; with none, the call
+                // answers an error and a later presentation finishes a row that
+                // is not completed.
+                if heal && has_proof && !self.request_stands(&txid).await? {
+                    return Err(Error::InternalError(format!(
+                        "internalize: no request stands for {txid} after its write"
+                    )));
+                }
                 // A merge that writes the broadcast request: at the take,
                 // the outputs the monitor frees are offered, as the
                 // monitor's take offers them (best-effort, as every write
-                // after a take is).
-                if heal && post == PostOutcome::Sent {
+                // after a take is). With a proof they are offered when the
+                // monitor completes the row.
+                if heal && !has_proof && post == PostOutcome::Sent {
                     let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
                         .bind(now)
                         .bind(txid.as_str())
@@ -1591,6 +1671,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
+        // A merge is answered by its row as it stands when the call ends,
+        // whatever its own send was answered: one failed, or held on a
+        // refusal, since it was read is answered that refusal. The inputs this
+        // call marked for a transaction it holds no proof of are given back; a
+        // call that sent it settled them by the send's answer.
+        let settled = existing_tx
+            .as_ref()
+            .is_none_or(|t| matches!(t.status, TransactionStatus::Completed));
+        if !settled {
+            if let Some(refusal) = self.merged_row_refusal(user_id, &txid).await? {
+                if !has_proof && !heal {
+                    self.restore_internalized_inputs(&input_transitions, now)
+                        .await?;
+                }
+                return Err(refusal);
+            }
+        }
+
         let noop = merge_noop(&merge_results);
         // btc-relay #56 fix 14, CONFORMANT form (wallet-toolbox
         // WalletStorage.interfaces.ts:272-303): a ServiceError demotion is
@@ -1647,7 +1745,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         beef: &BeefBlob<'_>,
     ) -> Result<Option<Vec<u8>>> {
         match beef {
-            BeefBlob::Inline(bytes) => {
+            BeefBlob::Inline(bytes)
+            | BeefBlob::AtRest {
+                cut: Some(bytes), ..
+            } => {
                 let store = crate::r2::BlobStore::new(self.blobs);
                 Ok(store.put(table, id, "input_beef", bytes).await?.0)
             }
@@ -1655,6 +1756,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 store,
                 reference,
                 caller,
+                cut: None,
             } => {
                 let key = crate::r2::r2_key(table, id, "input_beef");
                 crate::beef_at_rest::copy_to(store, reference, caller, self.blobs, &key).await?;
@@ -1831,6 +1933,59 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .fetch_optional(self.db)
             .await?;
         Ok(row.and_then(|r| r.proven_tx_id.map(|id| id as i64)))
+    }
+
+    /// Whether a broadcast request stands for the txid ([`REQ_STANDS_SQL`]).
+    async fn request_stands(&self, txid: &str) -> Result<bool> {
+        Ok(Query::new(REQ_STANDS_SQL)
+            .bind(txid)
+            .fetch_optional::<serde_json::Value>(self.db)
+            .await?
+            .is_some())
+    }
+
+    /// Complete the caller's row from the proof stored for its txid and offer
+    /// what it holds back, in one batch.
+    async fn complete_from_stored_proof(
+        &self,
+        user_id: i64,
+        transaction_id: i64,
+        txid: &str,
+        proven_tx_id: i64,
+    ) -> Result<()> {
+        use crate::d1::QVal;
+        let now = Utc::now().to_rfc3339();
+        let mut batch = crate::d1::batch::BatchCollector::new(self.db);
+        batch.add(
+            COMPLETE_FROM_STORED_PROOF_SQL,
+            vec![
+                QVal::Int(proven_tx_id),
+                QVal::Text(now.clone()),
+                QVal::Int(transaction_id),
+                QVal::Int(user_id),
+            ],
+        )?;
+        batch.add(
+            crate::monitor::REMARK_FREED_OUTPUTS_SQL,
+            vec![QVal::Text(now), QVal::Text(txid.to_string())],
+        )?;
+        batch.execute().await?;
+        Ok(())
+    }
+
+    /// The refusal a merged row reads now: its transaction failed, or it is
+    /// held on a refusal with nothing credited.
+    async fn merged_row_refusal(&self, user_id: i64, txid: &str) -> Result<Option<Error>> {
+        let Some(row) = self.find_existing_transaction(user_id, txid).await? else {
+            return Ok(None);
+        };
+        if matches!(row.status, TransactionStatus::Failed) {
+            return Ok(Some(self.tx_refused(txid).await));
+        }
+        Ok(self
+            .refusal_held_answer(REFUSAL_HELD_ON_MERGE_SQL, txid, row.transaction_id)
+            .await?
+            .map(|answer| held_refused(txid, &answer)))
     }
 
     /// Whether the request standing for the txid records a proof or a
@@ -4819,7 +4974,7 @@ mod tests {
     /// The re-mark's text, pinned: the one statement run at
     /// the send's take, the stored proof, the canary's SEEN and the unfail
     /// proof.
-    const REMARK_TEXT_PINNED: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL)";
+    const REMARK_TEXT_PINNED: &str = "UPDATE outputs SET spendable = 1, updated_at = ? WHERE txid = ? AND spendable = 0 AND spent_by IS NULL AND (change = 1 OR custom_instructions IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND t.status = 'failed')";
 
     /// The monitor's statement that offers a transaction's outputs again (at
     /// the send's take, at the stored proof, ...), read from its one place,

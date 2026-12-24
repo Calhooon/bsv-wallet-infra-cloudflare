@@ -351,10 +351,10 @@ fn proven_proofs_slice_past_100() {
     let one: Vec<QVal> = txids.iter().map(|t| QVal::Text(t.clone())).collect();
     refused(run(
         &limited,
-        &super::create_action::proven_proofs_sql(one.len()),
+        &crate::rests_on::proven_proofs_sql(one.len()),
         &one,
     ));
-    let rows: Vec<Vec<Value>> = chunked_queries(&txids, super::create_action::proven_proofs_sql)
+    let rows: Vec<Vec<Value>> = chunked_queries(&txids, crate::rests_on::proven_proofs_sql)
         .into_iter()
         .flat_map(|q| run_query(&limited, q).unwrap())
         .collect();

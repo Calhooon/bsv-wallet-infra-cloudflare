@@ -1,10 +1,14 @@
 //! Chain tracker implementations for BEEF verification.
 //!
 //! Provides the `HeaderService` trait for verifying merkle roots against
-//! the blockchain. Two providers:
+//! the blockchain. Two sources of roots ([`RootSource`]):
 //!
 //! - `WocChainTracker` — WhatsOnChain block header API (always available)
 //! - `ChainTracksProvider` — ChainTracks header service (requires running instance)
+//!
+//! Both are read through one ledger a request ([`RootLedger`]): a caller names
+//! every height it will check first ([`HeaderService::gather`]), the header
+//! service is asked for them in one question, and no height is asked twice.
 //!
 //! The bsv-sdk `ChainTracker` trait requires `Send + Sync`, which is incompatible
 //! with Cloudflare Workers (worker::Fetch returns non-Send futures). So we define
@@ -15,8 +19,9 @@
 //! env var. If set, ChainTracks is primary with WoC fallback. If unset, WoC only.
 
 use serde::Deserialize;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 
 // =============================================================================
 // HeaderService trait
@@ -37,6 +42,14 @@ pub trait HeaderService {
         root: &str,
         height: u32,
     ) -> impl std::future::Future<Output = std::result::Result<bool, String>>;
+
+    /// Learn what is held at `heights` ahead of the checks of their roots, in
+    /// as few questions as the service takes. It answers nothing: a height it
+    /// could not learn is answered by its check. A client with nothing to
+    /// gather does nothing.
+    fn gather(&self, _heights: &[u32]) -> impl std::future::Future<Output = ()> {
+        async {}
+    }
 
     /// The mining tip as the header service serves it: its height, its hash
     /// and the eleven headers that end at it, lowest first. Only the header
@@ -71,50 +84,178 @@ pub const MEDIAN_SPAN: u32 = 11;
 
 const WOC_BASE: &str = "https://api.whatsonchain.com/v1/bsv/main";
 
+/// The most heights one question names (`/findHeaderHexForHeights`).
+pub const HEIGHTS_A_QUESTION: usize = 1_000;
+
 // =============================================================================
-// Root cache — persists across requests in the same CF Worker isolate
+// One request's reads of roots
 // =============================================================================
 
-/// In-memory cache for verified merkle roots (height -> root hex).
-///
-/// Matches Go toolbox's `rootCache map[uint32]*chainhash.Hash` pattern.
-/// CF Workers are single-threaded, so RefCell is safe.
-pub struct RootCache {
-    inner: RefCell<HashMap<u32, String>>,
-    max_entries: usize,
+/// What a source answers to many heights asked at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManyRoots {
+    /// The root at each height it holds; a height not here is not held.
+    Held(HashMap<u32, String>),
+    /// It has no route that takes many.
+    NoRoute,
 }
 
-impl RootCache {
-    pub fn new(max_entries: usize) -> Self {
+/// Where roots are read. An `Err` is a refusal or a failed read: nothing more
+/// is asked of a source that gave one ([`RootLedger`]).
+pub trait RootSource {
+    /// The roots at `heights`, 1 to [`HEIGHTS_A_QUESTION`] of them, in one
+    /// question.
+    fn many(
+        &self,
+        _heights: &[u32],
+    ) -> impl Future<Output = std::result::Result<ManyRoots, String>> {
+        async { Ok(ManyRoots::NoRoute) }
+    }
+
+    /// The root at `height`, `None` where the source holds no header there.
+    fn one(&self, height: u32)
+        -> impl Future<Output = std::result::Result<Option<String>, String>>;
+
+    /// [`HeaderService::tip_headers`].
+    fn tip(&self) -> impl Future<Output = std::result::Result<TipHeaders, String>> {
+        async { Err("this header client serves no mining tip".to_string()) }
+    }
+}
+
+/// Every read of a root in one request, or in one pass of the monitor.
+///
+/// - Every answer is kept, and no height is asked twice: held or not held.
+/// - Heights named ahead ([`HeaderService::gather`]) are asked in one question
+///   for each [`HEIGHTS_A_QUESTION`] of them. A source with no such route is
+///   read one height at a time, as each root is checked.
+/// - At its first refusal or failed read the source is asked nothing more: the
+///   heights not answered yet are unanswered.
+/// - The explorer is asked for one height a request at most: the first one the
+///   source leaves unanswered.
+///
+/// An unanswered height is no verdict on a root: the check is an `Err`.
+/// CF Workers are single-threaded, so `RefCell` is safe; none is borrowed
+/// across an await.
+pub struct RootLedger<P, E = WocChainTracker> {
+    source: P,
+    explorer: Option<E>,
+    /// What was answered: a root in lower case, or why there is none.
+    known: RefCell<HashMap<u32, std::result::Result<String, String>>>,
+    no_route: Cell<bool>,
+    refused: RefCell<Option<String>>,
+    explorer_asked: Cell<bool>,
+}
+
+impl<P: RootSource, E: RootSource> RootLedger<P, E> {
+    pub fn new(source: P, explorer: Option<E>) -> Self {
         Self {
-            inner: RefCell::new(HashMap::new()),
-            max_entries,
+            source,
+            explorer,
+            known: RefCell::new(HashMap::new()),
+            no_route: Cell::new(false),
+            refused: RefCell::new(None),
+            explorer_asked: Cell::new(false),
         }
     }
 
-    /// Get cached merkle root for a block height.
-    pub fn get(&self, height: u32) -> Option<String> {
-        self.inner.borrow().get(&height).cloned()
+    fn keep(&self, height: u32, root: Option<String>) {
+        let answer = match root {
+            Some(root) => Ok(root.to_ascii_lowercase()),
+            None => Err(format!("no header is held at height {height}")),
+        };
+        self.known.borrow_mut().insert(height, answer);
     }
 
-    /// Cache a verified merkle root. Evicts lowest height if at capacity.
-    pub fn insert(&self, height: u32, root: String) {
-        let mut map = self.inner.borrow_mut();
-        if map.len() >= self.max_entries && !map.contains_key(&height) {
-            // Evict the lowest height (oldest blocks are least likely to be re-queried)
-            if let Some(&min_height) = map.keys().min() {
-                map.remove(&min_height);
+    async fn learn(&self, heights: &[u32]) {
+        let unknown: Vec<u32> = {
+            let known = self.known.borrow();
+            let once: BTreeSet<u32> = heights.iter().copied().collect();
+            once.into_iter()
+                .filter(|h| !known.contains_key(h))
+                .collect()
+        };
+        // One height is one read either way: its check makes it.
+        if unknown.len() < 2 {
+            return;
+        }
+        for asked in unknown.chunks(HEIGHTS_A_QUESTION) {
+            if self.no_route.get() || self.refused.borrow().is_some() {
+                return;
+            }
+            match self.source.many(asked).await {
+                Ok(ManyRoots::Held(mut held)) => {
+                    for height in asked {
+                        self.keep(*height, held.remove(height));
+                    }
+                }
+                Ok(ManyRoots::NoRoute) => self.no_route.set(true),
+                Err(e) => *self.refused.borrow_mut() = Some(e),
             }
         }
-        map.insert(height, root);
     }
 
-    pub fn len(&self) -> usize {
-        self.inner.borrow().len()
+    /// The source's own answer at `height`, asked unless it refused before.
+    async fn read(&self, height: u32) -> std::result::Result<String, String> {
+        let refused = self.refused.borrow().clone();
+        let read = match refused {
+            Some(e) => Err(e),
+            None => self.source.one(height).await,
+        };
+        match read {
+            Ok(root) => self.keep(height, root),
+            Err(e) => {
+                self.known.borrow_mut().insert(height, Err(e.clone()));
+                *self.refused.borrow_mut() = Some(e);
+            }
+        }
+        self.known.borrow()[&height].clone()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.inner.borrow().is_empty()
+    /// The root at `height`; `Err` where nothing answers it.
+    async fn root_at(&self, height: u32) -> std::result::Result<String, String> {
+        let known = self.known.borrow().get(&height).cloned();
+        let answer = match known {
+            Some(answer) => answer,
+            None => self.read(height).await,
+        };
+        // Not held is unanswered, and may be the explorer's to answer.
+        let Err(unanswered) = &answer else {
+            return answer;
+        };
+        let Some(explorer) = self
+            .explorer
+            .as_ref()
+            .filter(|_| !self.explorer_asked.replace(true))
+        else {
+            return answer;
+        };
+        let answer = match explorer.one(height).await {
+            Ok(Some(root)) => Ok(root.to_ascii_lowercase()),
+            Ok(None) => Err(format!("{unanswered}; the explorer holds none")),
+            Err(e) => Err(format!("{unanswered}; the explorer: {e}")),
+        };
+        self.known.borrow_mut().insert(height, answer.clone());
+        answer
+    }
+}
+
+impl<P: RootSource, E: RootSource> HeaderService for RootLedger<P, E> {
+    async fn is_valid_root_for_height(
+        &self,
+        root: &str,
+        height: u32,
+    ) -> std::result::Result<bool, String> {
+        let held = self.root_at(height).await?;
+        Ok(held.eq_ignore_ascii_case(root))
+    }
+
+    async fn gather(&self, heights: &[u32]) {
+        self.learn(heights).await;
+    }
+
+    /// The source's tip alone: the explorer behind it is never asked for one.
+    async fn tip_headers(&self) -> std::result::Result<TipHeaders, String> {
+        self.source.tip().await
     }
 }
 
@@ -122,7 +263,7 @@ impl RootCache {
 // Retry configuration
 // =============================================================================
 
-/// Configuration for retry behavior on transient failures (429, 5xx, etc.).
+/// Configuration for retry behavior on transient failures (5xx, a fetch cut).
 /// Matches Go toolbox's `rootForHeightRetries` pattern.
 pub struct RetryConfig {
     /// Maximum number of retry attempts (0 = no retries).
@@ -154,11 +295,11 @@ impl RetryConfig {
     /// 500 out of this set caused the error to propagate up, failing the
     /// entire x402 payment verification and killing an in-flight LLM call.
     ///
-    /// We retry on all 5xx plus 429 (rate limit). 4xx errors (other than 429)
-    /// are NOT retried because they indicate client-side issues (bad request,
-    /// not found, unauthorized) that retrying won't fix.
+    /// We retry on these 5xx. 4xx errors are NOT retried: a rate limit (429) is
+    /// a refusal, and the others indicate client-side issues (bad request, not
+    /// found, unauthorized) that retrying won't fix.
     pub fn is_retryable_status(status: u16) -> bool {
-        matches!(status, 429 | 500 | 502 | 503 | 504)
+        matches!(status, 500 | 502 | 503 | 504)
     }
 }
 
@@ -178,12 +319,12 @@ struct WocBlockHeaderByHeight {
 // WocChainTracker
 // =============================================================================
 
-/// HeaderService backed by WhatsOnChain block header API.
+/// Roots read from the WhatsOnChain block header API.
 ///
-/// Verifies merkle roots by fetching the block header at the given height
-/// and comparing the merkle root. Uses Worker Fetch API (no TCP sockets).
+/// Fetches the block header at the given height. Uses Worker Fetch API (no
+/// TCP sockets).
 ///
-/// Includes retry logic for transient failures (429 rate limits, 502/503/504).
+/// Includes retry logic for transient failures (500/502/503/504).
 /// CF Workers are single-threaded so retries are immediate (no delay) -- the
 /// value is in hitting a different WoC backend on the next attempt.
 pub struct WocChainTracker {
@@ -220,12 +361,8 @@ impl WocChainTracker {
     }
 }
 
-impl HeaderService for WocChainTracker {
-    async fn is_valid_root_for_height(
-        &self,
-        root: &str,
-        height: u32,
-    ) -> std::result::Result<bool, String> {
+impl RootSource for WocChainTracker {
+    async fn one(&self, height: u32) -> std::result::Result<Option<String>, String> {
         let url = format!("{}/block/height/{}", WOC_BASE, height);
         let mut last_err = String::new();
 
@@ -267,7 +404,7 @@ impl HeaderService for WocChainTracker {
             }
 
             if status == 404 {
-                return Err(format!("Block not found at height {}", height));
+                return Ok(None);
             }
             if status >= 400 {
                 return Err(format!(
@@ -283,7 +420,7 @@ impl HeaderService for WocChainTracker {
                 .map_err(|e| format!("Failed to parse WoC block header: {}", e))?;
 
             return match header.merkleroot {
-                Some(ref mr) => Ok(mr.eq_ignore_ascii_case(root)),
+                Some(mr) => Ok(Some(mr)),
                 None => Err(format!(
                     "WoC block header at height {} missing merkleroot",
                     height
@@ -330,14 +467,21 @@ impl ChainTracksHeaderResponse {
 // ChainTracksProvider
 // =============================================================================
 
-/// HeaderService backed by a ChainTracks instance.
+/// Roots and the tip read from a ChainTracks instance.
 ///
 /// ChainTracks is a self-hosted header verification service that maintains
 /// a complete chain of block headers. It is the preferred verification
 /// method but requires a running instance (Issue #6).
 ///
-/// API: `GET {base_url}/findHeaderHexForHeight?height={height}`
+/// One height: `GET {base_url}/findHeaderHexForHeight?height={height}`
 /// Response: `{"status":"success","value":{"merkleRoot":"...","height":...,...}}`
+///
+/// Many: `POST {base_url}/findHeaderHexForHeights`, body
+/// `{"heights":[<integer>, ...]}`, 1 to [`HEIGHTS_A_QUESTION`] of them.
+/// Response: `{"status":"success","value":[{"height":<integer>,"hex":"<the
+/// 80-byte header as 160 hex characters>"}, ...]}`, one element for each height
+/// it holds and none for a height it does not hold; `404` or `405` from a
+/// header service with no such route.
 pub struct ChainTracksProvider {
     base_url: String,
 }
@@ -350,12 +494,43 @@ impl ChainTracksProvider {
     }
 }
 
-impl HeaderService for ChainTracksProvider {
-    async fn is_valid_root_for_height(
-        &self,
-        root: &str,
-        height: u32,
-    ) -> std::result::Result<bool, String> {
+impl RootSource for ChainTracksProvider {
+    async fn many(&self, heights: &[u32]) -> std::result::Result<ManyRoots, String> {
+        let url = format!("{}/findHeaderHexForHeights", self.base_url);
+        let headers = worker::Headers::new();
+        headers
+            .set("content-type", "application/json")
+            .map_err(|e| format!("ChainTracks request error: {e}"))?;
+        let mut init = worker::RequestInit::new();
+        init.with_method(worker::Method::Post)
+            .with_headers(headers)
+            .with_body(Some(
+                serde_json::json!({ "heights": heights }).to_string().into(),
+            ));
+        let request = worker::Request::new_with_init(&url, &init)
+            .map_err(|e| format!("ChainTracks request error: {e}"))?;
+        let mut response = worker::Fetch::Request(request)
+            .send()
+            .await
+            .map_err(|e| format!("ChainTracks fetch error for {} heights: {e}", heights.len()))?;
+        match response.status_code() {
+            404 | 405 => return Ok(ManyRoots::NoRoute),
+            status if status >= 400 => {
+                return Err(format!(
+                    "ChainTracks API error {status} for {} heights",
+                    heights.len()
+                ))
+            }
+            _ => {}
+        }
+        let answer: ChainTracksApiResponse<Vec<HeaderAt>> = response
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse ChainTracks response: {e}"))?;
+        roots_of(answer).map(ManyRoots::Held)
+    }
+
+    async fn one(&self, height: u32) -> std::result::Result<Option<String>, String> {
         let url = format!("{}/findHeaderHexForHeight?height={}", self.base_url, height);
         let mut init = worker::RequestInit::new();
         init.with_method(worker::Method::Get);
@@ -369,7 +544,7 @@ impl HeaderService for ChainTracksProvider {
 
         let status = response.status_code();
         if status == 404 {
-            return Err(format!("ChainTracks: block not found at height {}", height));
+            return Ok(None);
         }
         if status >= 400 {
             return Err(format!(
@@ -390,22 +565,56 @@ impl HeaderService for ChainTracksProvider {
             ));
         }
 
-        let header = match api_resp.value {
-            Some(h) => h,
-            None => {
-                return Err(format!("ChainTracks: no header found at height {}", height));
-            }
+        let Some(header) = api_resp.value else {
+            return Ok(None);
         };
-
         match header.get_merkle_root() {
-            Some(mr) => Ok(mr.eq_ignore_ascii_case(root)),
+            Some(mr) => Ok(Some(mr.to_string())),
             None => Err("ChainTracks response missing merkleRoot field".to_string()),
         }
     }
 
-    async fn tip_headers(&self) -> std::result::Result<TipHeaders, String> {
+    async fn tip(&self) -> std::result::Result<TipHeaders, String> {
         self.read_tip().await
     }
+}
+
+/// An element of `/findHeaderHexForHeights`'s value: the header at a height.
+#[derive(Debug, Deserialize)]
+struct HeaderAt {
+    height: u32,
+    hex: String,
+}
+
+/// The root each header of a `/findHeaderHexForHeights` answer names, by its
+/// height. An answer with a header that cannot be read, or with two at one
+/// height, is a failed read.
+fn roots_of(
+    answer: ChainTracksApiResponse<Vec<HeaderAt>>,
+) -> std::result::Result<HashMap<u32, String>, String> {
+    if answer.status != "success" {
+        return Err(format!(
+            "ChainTracks API returned status '{}'",
+            answer.status
+        ));
+    }
+    let held = answer
+        .value
+        .ok_or_else(|| "ChainTracks: no value for many heights".to_string())?;
+    let mut roots = HashMap::with_capacity(held.len());
+    for HeaderAt { height, hex } in held {
+        let root = match headers_of_hex(&hex)?.as_slice() {
+            [header] => header.merkle_root_hex(),
+            _ => return Err(format!("ChainTracks: not one header at height {height}")),
+        };
+        if roots
+            .insert(height, root.clone())
+            .is_some_and(|r| r != root)
+        {
+            return Err(format!("ChainTracks: two headers at height {height}"));
+        }
+    }
+    Ok(roots)
 }
 
 /// `/findChainTipHeaderHex`'s value: the tip header's fields the tip read
@@ -506,74 +715,6 @@ impl ChainTracksProvider {
 }
 
 // =============================================================================
-// FallbackChainTracker
-// =============================================================================
-
-/// A header service that tries a primary provider first, falling back to WoC.
-///
-/// Used when ChainTracks is configured but may be unreliable. If the primary
-/// provider returns an error, the fallback (WoC) is tried. Includes an
-/// in-memory root cache to avoid redundant lookups.
-pub struct FallbackChainTracker<P: HeaderService> {
-    primary: P,
-    fallback: WocChainTracker,
-    cache: RootCache,
-}
-
-impl<P: HeaderService> FallbackChainTracker<P> {
-    pub fn new(primary: P) -> Self {
-        Self {
-            primary,
-            fallback: WocChainTracker::new(),
-            cache: RootCache::new(1000),
-        }
-    }
-
-    pub fn with_woc_api_key(mut self, api_key: Option<String>) -> Self {
-        self.fallback = self.fallback.with_api_key(api_key);
-        self
-    }
-}
-
-impl<P: HeaderService> HeaderService for FallbackChainTracker<P> {
-    async fn is_valid_root_for_height(
-        &self,
-        root: &str,
-        height: u32,
-    ) -> std::result::Result<bool, String> {
-        // Check cache first
-        if let Some(cached_root) = self.cache.get(height) {
-            return Ok(cached_root.eq_ignore_ascii_case(root));
-        }
-
-        // Try primary
-        match self.primary.is_valid_root_for_height(root, height).await {
-            Ok(valid) => {
-                if valid {
-                    self.cache.insert(height, root.to_lowercase());
-                }
-                Ok(valid)
-            }
-            Err(_primary_err) => {
-                // Primary failed, try fallback
-                let result = self.fallback.is_valid_root_for_height(root, height).await;
-                // Cache successful fallback results too
-                if let Ok(true) = &result {
-                    self.cache.insert(height, root.to_lowercase());
-                }
-                result
-            }
-        }
-    }
-
-    /// The primary's tip alone: the explorer behind it is never asked for
-    /// one.
-    async fn tip_headers(&self) -> std::result::Result<TipHeaders, String> {
-        self.primary.tip_headers().await
-    }
-}
-
-// =============================================================================
 // Enum wrapper for dynamic dispatch
 // =============================================================================
 
@@ -583,12 +724,13 @@ impl<P: HeaderService> HeaderService for FallbackChainTracker<P> {
 /// uses `impl Future` return types (not object-safe). The enum dispatches
 /// to the correct implementation at runtime.
 ///
-/// Both variants include a `RootCache` for avoiding redundant lookups.
+/// Both variants read through one [`RootLedger`], built for one request or one
+/// pass of the monitor.
 pub enum HeaderProvider {
-    /// WoC only with cache (no ChainTracks configured)
-    Woc(WocChainTracker, RootCache),
-    /// ChainTracks primary with WoC fallback and cache
-    ChainTracksWithFallback(FallbackChainTracker<ChainTracksProvider>),
+    /// WoC only (no ChainTracks configured)
+    Woc(RootLedger<WocChainTracker>),
+    /// ChainTracks, with WoC behind it
+    ChainTracksWithFallback(RootLedger<ChainTracksProvider>),
 }
 
 impl HeaderService for HeaderProvider {
@@ -598,17 +740,7 @@ impl HeaderService for HeaderProvider {
         height: u32,
     ) -> std::result::Result<bool, String> {
         let result = match self {
-            HeaderProvider::Woc(woc, cache) => {
-                // Check cache first
-                if let Some(cached_root) = cache.get(height) {
-                    return Ok(cached_root.eq_ignore_ascii_case(root));
-                }
-                let result = woc.is_valid_root_for_height(root, height).await;
-                if let Ok(true) = &result {
-                    cache.insert(height, root.to_lowercase());
-                }
-                result
-            }
+            HeaderProvider::Woc(woc) => woc.is_valid_root_for_height(root, height).await,
             HeaderProvider::ChainTracksWithFallback(ct) => {
                 ct.is_valid_root_for_height(root, height).await
             }
@@ -618,6 +750,13 @@ impl HeaderService for HeaderProvider {
             crate::node_word::saw_header_at(height);
         }
         result
+    }
+
+    async fn gather(&self, heights: &[u32]) {
+        match self {
+            HeaderProvider::Woc(woc) => woc.gather(heights).await,
+            HeaderProvider::ChainTracksWithFallback(ct) => ct.gather(heights).await,
+        }
     }
 
     /// The header service's tip; with no header service named, none (the
@@ -639,22 +778,24 @@ impl HeaderService for HeaderProvider {
 /// - If `chaintracks_url` is provided, uses ChainTracks with WoC fallback.
 /// - Otherwise, uses WoC directly.
 ///
-/// Both paths include an in-memory root cache (up to 1000 entries).
+/// One is built for each request, and one for each pass of the monitor: what it
+/// was answered is kept as long ([`RootLedger`]).
 pub fn build_header_provider(
     chaintracks_url: Option<String>,
     woc_api_key: Option<String>,
 ) -> HeaderProvider {
     match chaintracks_url {
         Some(url) if !url.is_empty() => {
-            let primary = ChainTracksProvider::new(url);
-            HeaderProvider::ChainTracksWithFallback(
-                FallbackChainTracker::new(primary).with_woc_api_key(woc_api_key),
-            )
+            let explorer = WocChainTracker::new().with_api_key(woc_api_key);
+            HeaderProvider::ChainTracksWithFallback(RootLedger::new(
+                ChainTracksProvider::new(url),
+                Some(explorer),
+            ))
         }
-        _ => HeaderProvider::Woc(
+        _ => HeaderProvider::Woc(RootLedger::new(
             WocChainTracker::new().with_api_key(woc_api_key),
-            RootCache::new(1000),
-        ),
+            None,
+        )),
     }
 }
 
@@ -665,106 +806,6 @@ pub fn build_header_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // =========================================================================
-    // RootCache tests
-    // =========================================================================
-
-    #[test]
-    fn cache_starts_empty() {
-        let cache = RootCache::new(100);
-        assert!(cache.is_empty());
-        assert_eq!(cache.len(), 0);
-    }
-
-    #[test]
-    fn cache_insert_and_get() {
-        let cache = RootCache::new(100);
-        cache.insert(942949, "abc123".to_string());
-        assert_eq!(cache.get(942949), Some("abc123".to_string()));
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[test]
-    fn cache_miss_returns_none() {
-        let cache = RootCache::new(100);
-        assert_eq!(cache.get(999999), None);
-    }
-
-    #[test]
-    fn cache_overwrites_same_height() {
-        let cache = RootCache::new(100);
-        cache.insert(100, "old".to_string());
-        cache.insert(100, "new".to_string());
-        assert_eq!(cache.get(100), Some("new".to_string()));
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[test]
-    fn cache_evicts_lowest_height_when_full() {
-        let cache = RootCache::new(3);
-        cache.insert(300, "c".to_string());
-        cache.insert(100, "a".to_string());
-        cache.insert(200, "b".to_string());
-        assert_eq!(cache.len(), 3);
-
-        // Insert 4th -- should evict height 100 (lowest)
-        cache.insert(400, "d".to_string());
-        assert_eq!(cache.len(), 3);
-        assert_eq!(cache.get(100), None); // evicted
-        assert_eq!(cache.get(200), Some("b".to_string()));
-        assert_eq!(cache.get(300), Some("c".to_string()));
-        assert_eq!(cache.get(400), Some("d".to_string()));
-    }
-
-    #[test]
-    fn cache_no_eviction_when_updating_existing() {
-        let cache = RootCache::new(2);
-        cache.insert(100, "a".to_string());
-        cache.insert(200, "b".to_string());
-        // Update existing -- should NOT evict
-        cache.insert(100, "a_updated".to_string());
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.get(100), Some("a_updated".to_string()));
-        assert_eq!(cache.get(200), Some("b".to_string()));
-    }
-
-    #[test]
-    fn cache_large_capacity() {
-        let cache = RootCache::new(10000);
-        for i in 0..5000 {
-            cache.insert(i, format!("root_{}", i));
-        }
-        assert_eq!(cache.len(), 5000);
-        assert_eq!(cache.get(0), Some("root_0".to_string()));
-        assert_eq!(cache.get(4999), Some("root_4999".to_string()));
-    }
-
-    #[test]
-    fn cache_zero_capacity_always_evicts() {
-        // Edge case: max_entries = 0 means every insert evicts immediately.
-        // Actually, with 0 capacity the insert checks len >= max_entries (0 >= 0 = true)
-        // and tries to evict, but there's nothing to evict on first insert, so it
-        // still inserts. Then on second insert it evicts the first.
-        let cache = RootCache::new(0);
-        cache.insert(100, "a".to_string());
-        // len is 1, but max is 0 -- next insert should evict
-        cache.insert(200, "b".to_string());
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(100), None);
-        assert_eq!(cache.get(200), Some("b".to_string()));
-    }
-
-    #[test]
-    fn cache_single_capacity() {
-        let cache = RootCache::new(1);
-        cache.insert(100, "a".to_string());
-        assert_eq!(cache.len(), 1);
-        cache.insert(200, "b".to_string());
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(100), None);
-        assert_eq!(cache.get(200), Some("b".to_string()));
-    }
 
     // =========================================================================
     // RetryConfig tests
@@ -791,8 +832,8 @@ mod tests {
     }
 
     #[test]
-    fn retryable_status_429() {
-        assert!(RetryConfig::is_retryable_status(429));
+    fn a_rate_limit_is_not_asked_again() {
+        assert!(!RetryConfig::is_retryable_status(429));
     }
 
     #[test]
@@ -1014,359 +1055,250 @@ mod tests {
     }
 
     // =========================================================================
-    // Cache integration with FallbackChainTracker (mock-based)
+    // One request's reads of roots (RootLedger), its calls counted by route
     // =========================================================================
 
-    /// A mock HeaderService that always succeeds with a configurable root.
-    struct MockHeaderService {
-        root: String,
-        call_count: RefCell<u32>,
+    /// The root this stub's chain has at `height`.
+    fn root(height: u32) -> String {
+        format!("{height:064x}")
     }
 
-    impl MockHeaderService {
-        fn new(root: &str) -> Self {
-            Self {
-                root: root.to_string(),
-                call_count: RefCell::new(0),
+    /// A source that counts what it is asked, by route.
+    #[derive(Default)]
+    struct Stub {
+        /// It has the route that takes many.
+        takes_many: bool,
+        /// The single read, counted from 1, that it refuses, and every later one.
+        refuses_from: Option<u32>,
+        /// The heights it does not hold.
+        absent: Vec<u32>,
+        /// Every question of many heights fails.
+        many_fails: bool,
+        many: RefCell<Vec<usize>>,
+        one: RefCell<Vec<u32>>,
+    }
+
+    impl Stub {
+        fn with_route() -> Self {
+            Stub {
+                takes_many: true,
+                ..Stub::default()
             }
         }
-
-        fn calls(&self) -> u32 {
-            *self.call_count.borrow()
+        /// (questions of many, single reads)
+        fn calls(&self) -> (usize, usize) {
+            (self.many.borrow().len(), self.one.borrow().len())
         }
     }
 
-    impl HeaderService for MockHeaderService {
-        async fn is_valid_root_for_height(
-            &self,
-            root: &str,
-            _height: u32,
-        ) -> std::result::Result<bool, String> {
-            *self.call_count.borrow_mut() += 1;
-            Ok(self.root.eq_ignore_ascii_case(root))
+    impl RootSource for Stub {
+        async fn many(&self, heights: &[u32]) -> std::result::Result<ManyRoots, String> {
+            self.many.borrow_mut().push(heights.len());
+            if !self.takes_many {
+                return Ok(ManyRoots::NoRoute);
+            }
+            if self.many_fails {
+                return Err("429".to_string());
+            }
+            let held = heights.iter().filter(|h| !self.absent.contains(h));
+            Ok(ManyRoots::Held(held.map(|h| (*h, root(*h))).collect()))
+        }
+        async fn one(&self, height: u32) -> std::result::Result<Option<String>, String> {
+            self.one.borrow_mut().push(height);
+            let nth = self.one.borrow().len() as u32;
+            if self.refuses_from.is_some_and(|n| nth >= n) {
+                return Err("429".to_string());
+            }
+            Ok((!self.absent.contains(&height)).then(|| root(height)))
         }
     }
 
-    #[tokio::test]
-    async fn fallback_cache_hit_skips_providers() {
-        let fallback = FallbackChainTracker {
-            primary: MockHeaderService::new("abc123"),
-            fallback: WocChainTracker::with_retries(0),
-            cache: RootCache::new(100),
-        };
-
-        // Pre-populate cache
-        fallback.cache.insert(800000, "abc123".to_string());
-
-        // Should hit cache, not call primary
-        let result = fallback
-            .is_valid_root_for_height("ABC123", 800000)
-            .await
-            .unwrap();
-        assert!(result);
-        assert_eq!(fallback.primary.calls(), 0);
+    fn ledger(source: Stub) -> RootLedger<Stub, Stub> {
+        RootLedger::new(source, Some(Stub::default()))
     }
 
-    #[tokio::test]
-    async fn fallback_cache_miss_calls_primary() {
-        let fallback = FallbackChainTracker {
-            primary: MockHeaderService::new("abc123"),
-            fallback: WocChainTracker::with_retries(0),
-            cache: RootCache::new(100),
-        };
-
-        let result = fallback
-            .is_valid_root_for_height("abc123", 800000)
-            .await
-            .unwrap();
-        assert!(result);
-        assert_eq!(fallback.primary.calls(), 1);
-
-        // Should now be cached
-        assert_eq!(fallback.cache.get(800000), Some("abc123".to_string()));
-    }
-
-    #[tokio::test]
-    async fn fallback_caches_on_valid_root() {
-        let fallback = FallbackChainTracker {
-            primary: MockHeaderService::new("deadbeef"),
-            fallback: WocChainTracker::with_retries(0),
-            cache: RootCache::new(100),
-        };
-
-        let result = fallback
-            .is_valid_root_for_height("DEADBEEF", 900000)
-            .await
-            .unwrap();
-        assert!(result);
-
-        // Cache stores lowercase
-        assert_eq!(fallback.cache.get(900000), Some("deadbeef".to_string()));
-    }
-
-    #[tokio::test]
-    async fn fallback_does_not_cache_invalid_root() {
-        let fallback = FallbackChainTracker {
-            primary: MockHeaderService::new("abc123"),
-            fallback: WocChainTracker::with_retries(0),
-            cache: RootCache::new(100),
-        };
-
-        let result = fallback
-            .is_valid_root_for_height("wrong_root", 800000)
-            .await
-            .unwrap();
-        assert!(!result);
-
-        // Should NOT be cached since the root didn't match
-        assert!(fallback.cache.is_empty());
-    }
-
-    #[tokio::test]
-    async fn fallback_second_lookup_uses_cache() {
-        let fallback = FallbackChainTracker {
-            primary: MockHeaderService::new("abc123"),
-            fallback: WocChainTracker::with_retries(0),
-            cache: RootCache::new(100),
-        };
-
-        // First call -- hits primary
-        let _ = fallback
-            .is_valid_root_for_height("abc123", 800000)
-            .await
-            .unwrap();
-        assert_eq!(fallback.primary.calls(), 1);
-
-        // Second call -- should hit cache
-        let result = fallback
-            .is_valid_root_for_height("ABC123", 800000)
-            .await
-            .unwrap();
-        assert!(result);
-        assert_eq!(fallback.primary.calls(), 1); // still 1, no new call
-    }
-
-    // =========================================================================
-    // BUG-005: Primary error → fallback path regression tests
-    // =========================================================================
-    //
-    // These tests cover the exact failure mode that killed the 2026-04-12
-    // two-agent handshake E2E: primary ChainTracks returned an error (the
-    // older header service was 200-OK'ing with empty `value` at recent
-    // heights), and the WoC fallback then 500'd. We need to guarantee:
-    //
-    //   1. When primary errors, the fallback is still consulted
-    //   2. The fallback's result is returned (even if primary failed)
-    //   3. Primary error does NOT cause a short-circuit failure
-    //   4. Successful fallback results ARE cached (prevents repeated WoC hits)
-
-    /// A mock that always returns an error — simulates an upstream that's
-    /// up but broken (200 success with empty value, or partial response).
-    struct ErrorHeaderService {
-        err_msg: String,
-        call_count: RefCell<u32>,
-    }
-
-    impl ErrorHeaderService {
-        fn new(err: &str) -> Self {
-            Self {
-                err_msg: err.to_string(),
-                call_count: RefCell::new(0),
+    /// Gather `heights`, then check each one's root, in order: how many were
+    /// confirmed before the first with no answer.
+    async fn confirm(ledger: &RootLedger<Stub, Stub>, heights: &[u32]) -> usize {
+        ledger.gather(heights).await;
+        for (n, h) in heights.iter().enumerate() {
+            match ledger.is_valid_root_for_height(&root(*h), *h).await {
+                Ok(held) => assert!(held, "height {h}"),
+                Err(_) => return n,
             }
         }
+        heights.len()
+    }
 
-        fn calls(&self) -> u32 {
-            *self.call_count.borrow()
+    const FROM: u32 = 900_000;
+
+    #[tokio::test]
+    async fn three_hundred_heights_are_one_question() {
+        let l = ledger(Stub::with_route());
+        let heights: Vec<u32> = (FROM..FROM + 300).collect();
+        assert_eq!(confirm(&l, &heights).await, 300);
+        assert_eq!(l.source.calls(), (1, 0));
+        // Asked again in the same request, nothing is asked of the service.
+        assert_eq!(confirm(&l, &heights).await, 300);
+        assert_eq!(l.source.calls(), (1, 0));
+        assert_eq!(l.explorer.as_ref().unwrap().calls(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn without_the_route_each_height_is_read_once() {
+        let l = ledger(Stub::default());
+        let heights: Vec<u32> = (FROM..FROM + 300).collect();
+        assert_eq!(confirm(&l, &heights).await, 300);
+        assert_eq!(confirm(&l, &heights).await, 300);
+        // The route is looked for once a request.
+        assert_eq!(l.source.calls(), (1, 300));
+        let mut read = l.source.one.borrow().clone();
+        read.dedup();
+        assert_eq!(read, heights);
+        assert_eq!(l.explorer.as_ref().unwrap().calls(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_past_a_refusal() {
+        let l = RootLedger::new(
+            Stub {
+                refuses_from: Some(10),
+                ..Stub::default()
+            },
+            Some(Stub {
+                refuses_from: Some(1),
+                ..Stub::default()
+            }),
+        );
+        let heights: Vec<u32> = (FROM..FROM + 300).collect();
+        assert_eq!(confirm(&l, &heights).await, 9);
+        // Every other height is unanswered, and is not asked for.
+        for h in &heights[9..] {
+            assert!(l.is_valid_root_for_height(&root(*h), *h).await.is_err());
         }
+        assert_eq!(l.source.calls(), (1, 10));
+        assert_eq!(l.explorer.as_ref().unwrap().calls(), (0, 1));
     }
 
-    impl HeaderService for ErrorHeaderService {
-        async fn is_valid_root_for_height(
-            &self,
-            _root: &str,
-            _height: u32,
-        ) -> std::result::Result<bool, String> {
-            *self.call_count.borrow_mut() += 1;
-            Err(self.err_msg.clone())
-        }
+    #[tokio::test]
+    async fn a_refused_question_is_the_last() {
+        let l = ledger(Stub {
+            takes_many: true,
+            many_fails: true,
+            ..Stub::default()
+        });
+        let heights: Vec<u32> = (FROM..FROM + 1_500).collect();
+        // The explorer answers the first unanswered height, and no other.
+        assert_eq!(confirm(&l, &heights).await, 1);
+        assert_eq!(l.source.calls(), (1, 0));
+        assert_eq!(l.explorer.as_ref().unwrap().calls(), (0, 1));
     }
 
-    /// A mock fallback that returns a valid result (simulates WoC being healthy).
-    /// Unlike `MockHeaderService`, this one can be wired in as the fallback slot.
-    struct HealthyFallbackService {
-        root: String,
-        call_count: RefCell<u32>,
+    #[tokio::test]
+    async fn a_question_names_a_thousand_heights_at_most_each_once() {
+        let l = ledger(Stub::with_route());
+        let twice: Vec<u32> = (FROM..FROM + 2_500).chain(FROM..FROM + 2_500).collect();
+        l.gather(&twice).await;
+        assert_eq!(*l.source.many.borrow(), [1_000, 1_000, 500]);
+        // All of them are kept: none is asked again.
+        assert_eq!(confirm(&l, &twice).await, 5_000);
+        assert_eq!(l.source.calls(), (3, 0));
     }
 
-    impl HealthyFallbackService {
-        fn new(root: &str) -> Self {
-            Self {
-                root: root.to_string(),
-                call_count: RefCell::new(0),
-            }
-        }
-
-        fn calls(&self) -> u32 {
-            *self.call_count.borrow()
-        }
+    #[tokio::test]
+    async fn one_height_is_one_read() {
+        let l = ledger(Stub::with_route());
+        assert_eq!(confirm(&l, &[FROM, FROM]).await, 2);
+        assert_eq!(l.source.calls(), (0, 1));
     }
 
-    impl HeaderService for HealthyFallbackService {
-        async fn is_valid_root_for_height(
-            &self,
-            root: &str,
-            _height: u32,
-        ) -> std::result::Result<bool, String> {
-            *self.call_count.borrow_mut() += 1;
-            Ok(self.root.eq_ignore_ascii_case(root))
-        }
-    }
-
-    /// Generic two-service fallback chain (primary + custom fallback type).
-    /// We use this instead of `FallbackChainTracker` because that type
-    /// hardcodes `WocChainTracker` as the fallback, which can't be mocked.
-    struct GenericFallback<P: HeaderService, F: HeaderService> {
-        primary: P,
-        fallback: F,
-        cache: RootCache,
-    }
-
-    impl<P: HeaderService, F: HeaderService> HeaderService for GenericFallback<P, F> {
-        async fn is_valid_root_for_height(
-            &self,
-            root: &str,
-            height: u32,
-        ) -> std::result::Result<bool, String> {
-            if let Some(cached) = self.cache.get(height) {
-                return Ok(cached.eq_ignore_ascii_case(root));
-            }
-            match self.primary.is_valid_root_for_height(root, height).await {
-                Ok(valid) => {
-                    if valid {
-                        self.cache.insert(height, root.to_lowercase());
-                    }
-                    Ok(valid)
+    #[tokio::test]
+    async fn a_height_not_held_is_no_verdict_and_is_not_asked_twice() {
+        for route in [true, false] {
+            let l = RootLedger::new(
+                Stub {
+                    takes_many: route,
+                    absent: vec![FROM, FROM + 1],
+                    ..Stub::default()
+                },
+                Some(Stub {
+                    absent: vec![FROM],
+                    ..Stub::default()
+                }),
+            );
+            l.gather(&[FROM, FROM + 1, FROM + 2]).await;
+            for _ in 0..2 {
+                for h in [FROM, FROM + 1] {
+                    assert!(l.is_valid_root_for_height(&root(h), h).await.is_err());
                 }
-                Err(_) => {
-                    let result = self.fallback.is_valid_root_for_height(root, height).await;
-                    if let Ok(true) = &result {
-                        self.cache.insert(height, root.to_lowercase());
-                    }
-                    result
-                }
+                let held = l.is_valid_root_for_height(&root(FROM + 2), FROM + 2).await;
+                assert_eq!(held, Ok(true));
             }
+            // The explorer is asked for the first of them alone.
+            assert_eq!(*l.explorer.as_ref().unwrap().one.borrow(), [FROM]);
+            assert_eq!(l.source.calls(), (1, if route { 0 } else { 3 }));
         }
     }
 
     #[tokio::test]
-    async fn bug005_primary_error_falls_through_to_fallback() {
-        // This is the exact scenario that caused the 2026-04-12 outage:
-        // ChainTracks primary returns an error, and the verification
-        // MUST continue to the fallback rather than failing hard.
-        let fb = GenericFallback {
-            primary: ErrorHeaderService::new("ChainTracks: no header found at height 944381"),
-            fallback: HealthyFallbackService::new("deadbeef"),
-            cache: RootCache::new(100),
-        };
+    async fn a_root_denied_is_an_answer_and_is_kept() {
+        let l = ledger(Stub::with_route());
+        l.gather(&[FROM, FROM + 1]).await;
+        for _ in 0..2 {
+            let denied = l.is_valid_root_for_height("ab", FROM).await;
+            assert_eq!(denied, Ok(false));
+        }
+        let upper = root(FROM).to_ascii_uppercase();
+        assert_eq!(l.is_valid_root_for_height(&upper, FROM).await, Ok(true));
+        assert_eq!(l.source.calls(), (1, 0));
+        assert_eq!(l.explorer.as_ref().unwrap().calls(), (0, 0));
+    }
 
-        let result = fb.is_valid_root_for_height("deadbeef", 944381).await;
-        assert_eq!(result, Ok(true), "fallback result must be returned");
-        assert_eq!(fb.primary.calls(), 1, "primary must be tried once");
+    /// BUG-005: a source that fails leaves its first unanswered height to the
+    /// explorer, whose answer stands and is kept.
+    #[tokio::test]
+    async fn the_explorer_answers_the_first_height_the_source_leaves() {
+        let l = ledger(Stub {
+            refuses_from: Some(1),
+            ..Stub::default()
+        });
+        for _ in 0..2 {
+            assert_eq!(l.is_valid_root_for_height(&root(7), 7).await, Ok(true));
+            assert_eq!(l.is_valid_root_for_height("ab", 7).await, Ok(false));
+        }
+        assert_eq!(l.source.calls(), (0, 1));
+        assert_eq!(l.explorer.as_ref().unwrap().calls(), (0, 1));
+    }
+
+    #[test]
+    fn an_answer_of_many_is_one_header_for_each_height_it_holds() {
+        let genesis = "0100000000000000000000000000000000000000000000000000000000000000\
+                       000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa\
+                       4b1e5e4a29ab5f49ffff001d1dac2b7c";
+        let of = |value: serde_json::Value| {
+            let answer = serde_json::json!({ "status": "success", "value": value });
+            roots_of(serde_json::from_value(answer).expect("the contract's shape"))
+        };
+        let element = |hex: &str| serde_json::json!({ "height": 0, "hex": hex });
         assert_eq!(
-            fb.fallback.calls(),
-            1,
-            "fallback must be tried after primary error"
+            of(serde_json::json!([element(genesis), element(genesis)])),
+            Ok(HashMap::from([(
+                0,
+                "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b".to_string()
+            )]))
         );
-    }
-
-    #[tokio::test]
-    async fn bug005_primary_error_fallback_mismatch_returns_false() {
-        // If primary errors AND fallback returns a mismatch, we should get
-        // Ok(false) — not an error. The verification layer will reject the
-        // BEEF as invalid, but the process doesn't crash.
-        let fb = GenericFallback {
-            primary: ErrorHeaderService::new("primary down"),
-            fallback: HealthyFallbackService::new("expected_root"),
-            cache: RootCache::new(100),
-        };
-
-        let result = fb.is_valid_root_for_height("wrong_root", 944381).await;
-        assert_eq!(result, Ok(false));
-    }
-
-    #[tokio::test]
-    async fn bug005_successful_fallback_is_cached() {
-        // After a primary-error → fallback-success, the result should be
-        // cached so subsequent calls skip both providers. This prevents
-        // repeated hammering on WoC during an outage of the primary.
-        let fb = GenericFallback {
-            primary: ErrorHeaderService::new("primary down"),
-            fallback: HealthyFallbackService::new("deadbeef"),
-            cache: RootCache::new(100),
-        };
-
-        // First call: primary errors, fallback succeeds
-        fb.is_valid_root_for_height("deadbeef", 944381)
-            .await
-            .unwrap();
-        assert_eq!(fb.primary.calls(), 1);
-        assert_eq!(fb.fallback.calls(), 1);
-
-        // Second call: should hit cache, skip BOTH providers
-        fb.is_valid_root_for_height("DEADBEEF", 944381)
-            .await
-            .unwrap();
-        assert_eq!(fb.primary.calls(), 1, "primary must not be called again");
-        assert_eq!(fb.fallback.calls(), 1, "fallback must not be called again");
-    }
-
-    #[tokio::test]
-    async fn bug005_cache_hit_before_primary_even_when_primary_is_broken() {
-        // If the cache has a valid entry, neither primary nor fallback
-        // should be consulted. This is critical during upstream outages:
-        // once we've verified a root, we should never re-verify it.
-        let fb = GenericFallback {
-            primary: ErrorHeaderService::new("primary always fails"),
-            fallback: HealthyFallbackService::new("unused"),
-            cache: RootCache::new(100),
-        };
-        fb.cache.insert(944381, "cached_root".to_string());
-
-        let result = fb
-            .is_valid_root_for_height("CACHED_ROOT", 944381)
-            .await
-            .unwrap();
-        assert!(result);
-        assert_eq!(
-            fb.primary.calls(),
-            0,
-            "primary must be skipped on cache hit"
-        );
-        assert_eq!(
-            fb.fallback.calls(),
-            0,
-            "fallback must be skipped on cache hit"
-        );
-    }
-
-    #[tokio::test]
-    async fn bug005_both_providers_error_returns_fallback_error() {
-        // Worst case: primary errors AND fallback errors. The fallback's
-        // error should be returned (it's the more recent one). The caller
-        // can then decide whether to retry at a higher level.
-        let fb = GenericFallback {
-            primary: ErrorHeaderService::new("primary error"),
-            fallback: ErrorHeaderService::new("fallback error too"),
-            cache: RootCache::new(100),
-        };
-
-        let result = fb.is_valid_root_for_height("root", 944381).await;
-        assert!(result.is_err());
-        assert!(
-            result.as_ref().unwrap_err().contains("fallback error"),
-            "should return the fallback's error message"
-        );
-        assert_eq!(fb.primary.calls(), 1);
-        assert_eq!(fb.fallback.calls(), 1);
+        assert_eq!(of(serde_json::json!([])), Ok(HashMap::new()));
+        let other = genesis
+            .replace("29ab5f49", "29ab5f48")
+            .replace("3ba3", "3ba4");
+        for broken in [
+            serde_json::json!([element(&genesis[2..])]),
+            serde_json::json!([element("")]),
+            serde_json::json!([element(&genesis.repeat(2))]),
+            serde_json::json!([element(genesis), element(&other)]),
+            serde_json::Value::Null,
+        ] {
+            assert!(of(broken.clone()).is_err(), "{broken}");
+        }
     }
 }

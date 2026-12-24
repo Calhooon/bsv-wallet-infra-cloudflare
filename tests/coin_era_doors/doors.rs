@@ -28,7 +28,7 @@ pub fn inline(b: &Built, tip: Option<u32>, checked: bool) -> V {
 /// The at-rest door at the door's held tip `tip`.
 pub fn at_rest(b: &Built, tip: Option<u32>) -> V {
     match block_on(read_at_rest(
-        &mut chunked(&b.bytes),
+        || chunked(&b.bytes),
         Some(&EveryRoot),
         b.bytes.len() as u64,
         Roots::Checked,
@@ -43,7 +43,7 @@ pub fn at_rest(b: &Built, tip: Option<u32>) -> V {
 /// bytes at a time.
 pub fn at_rest_in(b: &Built, tip: Option<u32>, size: usize) -> V {
     match block_on(read_at_rest(
-        &mut support::beef_chain::Chunked {
+        || support::beef_chain::Chunked {
             inner: &b.bytes[..],
             size,
         },
@@ -67,6 +67,7 @@ pub fn signer(b: &Built, tip: Option<u32>) -> V {
         &b.input_beef,
         &b.subject,
         &NodeWord::at(tip_at(tip)),
+        Some(&super::EveryRoot),
     )) {
         Some(SendJudgment::Taken) => V::Taken,
         Some(SendJudgment::Refused(e)) => V::of_error(&e),

@@ -17,20 +17,23 @@
 //!   payments, each against its usual form at both doors;
 //! - `every_form_answers_as_its_usual_form`: the property. For each form:
 //!   each door's typed answer (code, cause, the transaction and the input
-//!   it names) equals that door's answer on the usual form; a form the
-//!   library refuses as a form is refused so at both doors; a transaction's
-//!   other readings run at most once; nothing is taken that the usual form
-//!   does not take; both doors agree; no answer is the walk's own
-//!   `other`; the signer, over the form as its stored input BEEF, answers
+//!   it names) equals that door's answer on the usual form, where the two
+//!   hold one payment; a word on a transaction the payment does not rest on
+//!   is never the answer, which is then the one on the payment alone, and
+//!   where that is taken, not judged; nothing is taken that the library's
+//!   verifier refuses; a transaction's other readings run at most once in a
+//!   reading; both doors agree; the signer, over the form as its stored input BEEF, answers
 //!   as a payment door does on that bundle cut to the subject's ancestry at
 //!   a tip never below any proof the bundle carries. The tip is drawn on
 //!   both sides of each activation, and below the newest proof carried by
 //!   one block and by two. `EVERY_FORM_COUNT` sets how many forms are drawn (20,000 by
 //!   default), `EVERY_FORM_SEED` the seed.
+//! - `the_cut_is_taken_wherever_the_whole_was`: the cut every bundle this
+//!   server writes passes through, over the same drawn forms;
 //! - `the_spend_height_is_one_value_for_a_payment`: proofs on both sides of
 //!   Chronicle in each order, with no tip and a tip below them: one answer;
-//! - `two_spenders_of_one_coin`: the library's answer, at both doors in
-//!   each order;
+//! - `two_spenders_of_one_coin`: refused, naming one, at both doors in each
+//!   order;
 //! - `a_payment_is_refused_an_output_only_for_what_it_rests_on`: an output
 //!   not there to spend, in every order of each payment: refused where the
 //!   payment rests on every spend that takes it, not judged where one is a
@@ -45,6 +48,7 @@ use rust_wallet_infra::beef_at_rest::{
 };
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::{NodeWord, SCRIPT_WORK_FIGURE};
+use rust_wallet_infra::rests_on::{atomic_bytes, cut, Cut};
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
 use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
@@ -179,7 +183,7 @@ fn at_rest(bytes: &[u8], tip: impl Into<Option<u32>>, size: usize) -> (A, u64, R
     let before = other_readings_run();
     take_readings_spent();
     let a = match block_on(read_at_rest(
-        &mut Chunked { inner: bytes, size },
+        || Chunked { inner: bytes, size },
         Some(&EveryRoot),
         bytes.len() as u64,
         Roots::Checked,
@@ -523,6 +527,165 @@ impl Form<'_> {
     }
 }
 
+/// What a form says of its payment, read off the set and its copies alone.
+struct Shape {
+    ids: Vec<[u8; 32]>,
+    /// The copy that stands for each transaction written: one naming its proof,
+    /// else one with its bytes, else its txid alone; the first of a kind.
+    stands: HashMap<usize, usize>,
+    /// The subject and what it rests on, each line ending at a transaction
+    /// whose standing copy names its proof.
+    members: HashSet<usize>,
+    /// Those whose standing copy names its proof, and are not of 64 bytes.
+    proven: HashSet<usize>,
+    /// Each transaction a carried proof is of, written with its bytes and not
+    /// of 64 bytes, and each such a one spends, at any depth.
+    mined: HashSet<usize>,
+    /// Those not members that spend an output a member spends.
+    contests: HashSet<usize>,
+    /// Those an entry of the bundle spends.
+    spent: HashSet<usize>,
+}
+
+impl Shape {
+    fn of(form: &Form) -> Self {
+        let raws = raws(form.set, form.salt);
+        let carried =
+            |k: usize| form.set[k].mined.is_some() && form.set[k].carried && raws[k].len() != 64;
+        let rank = |(k, name): (usize, Name)| match name {
+            Name::Named if carried(k) => 2,
+            Name::TxidOnly => 0,
+            _ => 1,
+        };
+        let mut stands: HashMap<usize, usize> = HashMap::new();
+        for (at, copy) in form.copies.iter().enumerate() {
+            let held = stands.entry(copy.0).or_insert(at);
+            if rank(*copy) > rank(form.copies[*held]) {
+                *held = at;
+            }
+        }
+        let walk = |from: Vec<usize>, ends: &dyn Fn(usize) -> bool| {
+            let (mut met, mut next) = (HashSet::new(), from);
+            while let Some(k) = next.pop() {
+                let Some(copy) = stands.get(&k).map(|at| form.copies[*at]) else {
+                    continue;
+                };
+                if met.insert(k) && copy.1 != Name::TxidOnly && !ends(rank(copy)) {
+                    next.extend(form.set[k].spends.iter().map(|(p, _)| *p));
+                }
+            }
+            met
+        };
+        let with_bytes = |k: &usize| {
+            let at = stands.get(k);
+            at.is_some_and(|at| form.copies[*at].1 != Name::TxidOnly)
+        };
+        let proofs: Vec<usize> = (0..form.set.len())
+            .filter(|k| carried(*k) && with_bytes(k))
+            .collect();
+        let members = walk(vec![form.set.len() - 1], &|rank| rank == 2);
+        let whole: Vec<usize> = (0..form.set.len()).filter(with_bytes).collect();
+        let coins = |of: &dyn Fn(&usize) -> bool| -> HashSet<_> {
+            let of = whole.iter().filter(|k| of(k));
+            of.flat_map(|k| form.set[*k].spends.iter().copied())
+                .collect()
+        };
+        let own = coins(&|k| members.contains(k));
+        let contests = |k: &usize| form.set[*k].spends.iter().any(|coin| own.contains(coin));
+        Shape {
+            contests: whole
+                .iter()
+                .copied()
+                .filter(|k| !members.contains(k) && contests(k))
+                .collect(),
+            spent: coins(&|_| true).into_iter().map(|(p, _)| p).collect(),
+            members,
+            mined: walk(proofs, &|_| false),
+            proven: stands
+                .iter()
+                .filter(|(_, at)| rank(form.copies[**at]) == 2)
+                .map(|(k, _)| *k)
+                .collect(),
+            ids: raws.iter().map(|raw| id(raw)).collect(),
+            stands,
+        }
+    }
+
+    fn display(&self, k: usize) -> String {
+        display(&self.ids[k])
+    }
+
+    /// The payment alone: the standing copy of each member, every proof.
+    fn alone<'f>(&self, form: &Form<'f>) -> Form<'f> {
+        let mut kept: Vec<usize> = self.members.iter().map(|k| self.stands[k]).collect();
+        kept.sort_unstable();
+        Form {
+            copies: kept.into_iter().map(|at| form.copies[at]).collect(),
+            ..*form
+        }
+    }
+
+    /// The answer on a payment that alone is taken: not judged, naming one of
+    /// the others: one that spends a coin the payment spends, else one that no
+    /// entry spends, else any; of these one whose standing copy names no proof,
+    /// else any; the least by its txid.
+    fn beside(&self) -> Option<A> {
+        let outsiders = self.stands.keys().filter(|k| !self.members.contains(k));
+        let named = outsiders.min_by_key(|k| {
+            let spent = self.spent.contains(k);
+            let proven = self.proven.contains(k);
+            (!self.contests.contains(k), spent, proven, self.ids[**k])
+        })?;
+        Some(A::Typed {
+            code: "ERR_NOT_JUDGED".to_string(),
+            cause: "other".to_string(),
+            txid: self.display(*named),
+            input: None,
+        })
+    }
+
+    /// The transaction a verdict of the library is of: the one it names, or for
+    /// a refusal of the form the one whose entry holds its offset.
+    fn named_by(&self, form: &Form, verdict: &Verdict) -> Option<usize> {
+        let txid = match verdict {
+            Verdict::Invalid { offset, .. } => return holding(form, *offset),
+            Verdict::SpendRefused { txid, .. }
+            | Verdict::NotJudged { txid, .. }
+            | Verdict::Unverifiable { txid, .. } => txid,
+            _ => return None,
+        };
+        self.ids.iter().position(|id| id == txid)
+    }
+}
+
+/// The transaction of the entry whose bytes hold `offset`.
+fn holding(form: &Form, offset: u64) -> Option<usize> {
+    let (_, bumps, _, entries) = form.parts();
+    let ends = |n: usize| 36 + beef(form.version, &bumps, &entries[..n]).len() as u64;
+    let holds = (0..entries.len()).find(|n| (ends(*n)..ends(n + 1)).contains(&offset));
+    holds.map(|n| form.copies[n].0)
+}
+
+/// Whether `a`, the answer on `form`, is `alone`, the one on `payment`, the same
+/// payment written another way:
+/// the same words, and a refusal of the form at the same transaction's bytes.
+fn as_alone(a: &A, form: &Form, alone: &A, payment: &Form) -> bool {
+    let (A::Form(a), A::Form(alone)) = (a, alone) else {
+        return a == alone;
+    };
+    let read = |words: &str| {
+        let after = words.strip_prefix("refused at offset ")?;
+        let (offset, why) = after.split_once(": ")?;
+        Some((offset.parse::<u64>().ok()?, why.to_string()))
+    };
+    match (read(a), read(alone)) {
+        (Some((at, why)), Some((alone_at, alone_why))) => {
+            why == alone_why && holding(form, at) == holding(payment, alone_at)
+        }
+        _ => a == alone,
+    }
+}
+
 /// Each door on a form and on its usual form; what differs, in words.
 struct Judged {
     form: (A, A),
@@ -542,6 +705,7 @@ fn signer(stored: &[u8], subject: &[u8], tip: Option<u32>) -> Option<SendJudgmen
         stored,
         subject,
         &NodeWord::at(tip_at(tip)),
+        Some(&EveryRoot),
     ))
 }
 
@@ -577,11 +741,17 @@ fn judge_signer(
         b.to_binary_atomic(txid)
     });
     let door = cut.as_ref().ok().map(|c| at_rest(c, lifted, 1 << 16).0);
+    // The cut can drop what shows a transaction to be mined; the signer has it
+    // from the whole.
+    let shape = Shape::of(form);
+    let mined: HashSet<String> = shape.mined.iter().map(|k| shape.display(*k)).collect();
     let same = match (&judged, &door) {
         (None, None) | (Some(SendJudgment::Taken), Some(A::Taken)) => true,
         (Some(SendJudgment::Refused(e)), Some(a)) => A::of(e) == *a,
         (Some(SendJudgment::NotJudged(_)), Some(A::Form(_))) => true,
-        (Some(SendJudgment::NotJudged(_)), Some(A::Typed { code, .. })) => code == "ERR_NOT_JUDGED",
+        (Some(SendJudgment::NotJudged(_)), Some(A::Typed { code, txid, .. })) => {
+            code == "ERR_NOT_JUDGED" || mined.contains(txid)
+        }
         _ => false,
     };
     if !same {
@@ -670,34 +840,99 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
     if fi != fa {
         wrong.push(format!("the doors differ: inline {fi:?}, at rest {fa:?}"));
     }
-    // (ii) No transaction's other readings run twice.
-    if ri > distinct || ra > distinct {
+    // (ii) No transaction's other readings run twice in one reading, and only a
+    // payment with more beside it is read a second time.
+    let shape = Shape::of(form);
+    let more = shape.members.len() < shape.stands.len();
+    let most = distinct * if more { 2 } else { 1 };
+    if ri > most || ra > most {
         wrong.push(format!(
             "readings run {ri} inline, {ra} at rest, of {distinct} transactions"
         ));
     }
-    // (v) A parent the payment gives by its id alone is `other` at both
-    // doors, and there alone (a set spends no output twice): the walk places every transaction it comes to
-    // and reads every input it owes a reading, so no answer is its own.
-    let by_id_alone = |v: &Verdict| verdict_kind(v) == "spend refused ParentIsTxidOnly";
-    let walk_short = |a: &A| matches!(a, A::Typed { code, cause, .. } if code == "ERR_NOT_JUDGED" && cause == "other");
-    for (door, a) in [("inline", &fi), ("at rest", &fa)] {
-        if by_id_alone(&verdict) != walk_short(a) {
-            wrong.push(format!("{door} {a:?}; the library alone: {verdict:?}"));
+    // (v) The word is the payment's own. Where the library's word is of one the
+    // payment does not rest on, the answer is the one on the payment alone, and
+    // where that is taken, not judged, naming what is beside it; the whole says
+    // which of the payment's own are mined. Where it is of
+    // the payment's own, the answer is of that transaction: a refusal of the
+    // form is that refusal, one of a mined transaction is not judged, a parent
+    // given by its id alone is not judged there. Where the library takes the
+    // form, so does the door, or it reads a coin of the payment's own under
+    // another era.
+    let payment = shape.alone(form);
+    let alone = payment.write();
+    let alone = [
+        inline(&alone.bytes, w.lifted(tip)).0,
+        at_rest(&alone.bytes, w.lifted(tip), size).0,
+    ];
+    let beside = shape.beside();
+    let named = shape.named_by(form, &verdict);
+    let own = |k: usize| shape.members.contains(&k);
+    let mut spent = HashSet::new();
+    let mut spends = form.set.iter().flat_map(|t| &t.spends);
+    let twice = spends.any(|output| !spent.insert(output));
+    for ((door, a), alone) in [("inline", &fi), ("at rest", &fa)].into_iter().zip(alone) {
+        let typed = |code: &str, cause: &str, k: usize, whole: bool| {
+            matches!(a, A::Typed { code: c, cause: w, txid, input }
+                if c == code && w == cause && *txid == shape.display(k)
+                    && input.is_none() == whole)
+        };
+        let instead = match &alone {
+            A::Taken => Some(a) == beside.as_ref(),
+            // The payment alone can lack what shows its own to be mined.
+            A::Typed { code, txid, .. } if code != "ERR_NOT_JUDGED" && !twice => {
+                match shape.mined.iter().find(|k| shape.display(**k) == *txid) {
+                    Some(k) => typed("ERR_NOT_JUDGED", "other", *k, true),
+                    None => a == &alone,
+                }
+            }
+            word => as_alone(a, form, word, &payment),
+        };
+        let unsettled = |k: usize| {
+            ["coinEraUnsettled", "beforeGenesis"]
+                .iter()
+                .any(|cause| typed("ERR_NOT_JUDGED", cause, k, false))
+        };
+        let right = match (&verdict, named) {
+            // Two of the payment's own spend one output: refused however read.
+            _ if twice => instead,
+            (_, Some(k)) if !own(k) => instead,
+            (Verdict::Invalid { kind, .. }, _) => {
+                matches!(a, A::Form(m) if m.contains(&format!("{kind:?}")))
+            }
+            (Verdict::SpendRefused { why, .. }, Some(k)) => {
+                let by_id = format!("{why:?}") == "ParentIsTxidOnly";
+                if by_id {
+                    typed("ERR_NOT_JUDGED", "other", k, false)
+                } else if shape.mined.contains(&k) {
+                    typed("ERR_NOT_JUDGED", "other", k, true) || unsettled(k)
+                } else {
+                    matches!(a, A::Typed { code, txid, .. }
+                        if code == "ERR_SPEND_REFUSED" && *txid == shape.display(k))
+                        || unsettled(k)
+                }
+            }
+            (Verdict::Valid { .. }, _) => {
+                let of_its_own = (0..form.set.len()).filter(|k| own(*k));
+                *a == A::Taken && alone == A::Taken
+                    || instead
+                    || of_its_own.into_iter().any(unsettled)
+            }
+            (_, Some(k)) => {
+                matches!(a, A::Typed { code, txid, .. }
+                    if code == "ERR_NOT_JUDGED" && *txid == shape.display(k))
+            }
+            (_, None) => false,
+        };
+        if !right {
+            wrong.push(format!(
+                "{door} {a:?}; the payment alone {alone:?}; beside it {beside:?}; the library \
+                 {verdict:?}, of {named:?}"
+            ));
         }
     }
     let usual = match library_refuses_form(&verdict) {
-        // A form the library refuses as a form: that refusal at both doors.
-        Some(kind) => {
-            for (door, a) in [("inline", &fi), ("at rest", &fa)] {
-                if !matches!(a, A::Form(m) if m.contains(&kind)) {
-                    wrong.push(format!(
-                        "the library refuses the form ({kind}); {door} {a:?}"
-                    ));
-                }
-            }
-            None
-        }
+        Some(_) => None,
         None => {
             let usual = form.usual();
             let u = usual.write();
@@ -729,8 +964,21 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
                 }
             }
             // (i) Each door answers as on the usual form; (iii) so takes
-            // nothing the usual form does not.
-            if fi != ui || fa != ua {
+            // nothing the usual form does not. The usual form keeps the copy
+            // the library folded, and it can leave out a later one that names
+            // its proof, or one never folded: only where the payment alone is
+            // the same copies and the same are mined is it the same payment.
+            let as_usual = Shape::of(&usual);
+            let copies_of = |payment: &Form| {
+                let mut copies = payment.copies.clone();
+                copies.sort_unstable_by_key(|(k, _)| *k);
+                copies
+            };
+            let same = copies_of(&as_usual.alone(&usual)) == copies_of(&payment)
+                && as_usual.mined == shape.mined
+                && as_usual.beside() == beside;
+            let as_it = as_alone(&fi, form, &ui, &usual) && as_alone(&fa, form, &ua, &usual);
+            if !as_it && same {
                 wrong.push(format!(
                     "inline {}, at rest {}; the usual form: inline {}, at rest {}",
                     fi.short(),
@@ -739,17 +987,9 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
                     ua.short()
                 ));
             }
-            if (walk_short(&ui) || walk_short(&ua))
-                && !by_id_alone(&library_verdict(&u.bytes, u.lifted(tip)))
-            {
-                wrong.push("the usual form: the walk did not read the payment".to_string());
-            }
-            if (fi == A::Taken && ui != A::Taken) || (fa == A::Taken && ua != A::Taken) {
-                wrong.push("taken where the usual form is not".to_string());
-            }
             // A form the verifier takes reads each transaction's other
             // readings as its usual form does.
-            if fi == A::Taken && (ri != rui || ra != rua) {
+            if fi == A::Taken && ui == A::Taken && (ri != rui || ra != rua) {
                 wrong.push(format!("readings {ri}/{ra}; the usual form's {rui}/{rua}"));
             }
             Some((ui, ua))
@@ -840,7 +1080,7 @@ fn the_named_forms_answer_as_their_usual_form() {
         t(&[(2, 0)], &[ANY_ERA], None),
     ];
     // C. Q proven; X proven spending Q; Y unproven spending the same
-    // output; U over X, its output passing for a newer coin only; the
+    // output, which is refused of it; U over X, its output passing for a newer coin only; the
     // subject spending U and Y. Written Y, X unnamed, X named, U, S, Q.
     let sc = vec![
         t(&[], &[ANY_ERA], Some(699_999)),
@@ -873,7 +1113,7 @@ fn the_named_forms_answer_as_their_usual_form() {
             "C",
             &sc,
             vec![(2, U), (1, U), (1, N), (3, U), (4, U), (0, N)],
-            "ERR_NOT_JUDGED coinEraUnsettled",
+            "ERR_SPEND_REFUSED ",
         ),
     ];
     let mut wrong = Vec::new();
@@ -1284,13 +1524,10 @@ fn every_form_answers_as_its_usual_form() {
             }
         }
         let j = judge(&form, tip, size);
-        let key = match (&j.usual, &j.form.1) {
-            (None, _) => "a refusal of the form".to_string(),
-            (Some(_), a) => match a {
-                A::Taken => "taken".to_string(),
-                A::Typed { code, cause, .. } => format!("{code} {cause}"),
-                A::Form(_) => "a refusal of the form at the finish".to_string(),
-            },
+        let key = match &j.form.1 {
+            A::Taken => "taken".to_string(),
+            A::Typed { code, cause, .. } => format!("{code} {cause}"),
+            A::Form(_) => "a refusal of the form".to_string(),
         };
         *tally.entry(key.clone()).or_default() += 1;
         *library.entry(verdict_kind(&j.verdict)).or_default() += 1;
@@ -1360,6 +1597,116 @@ fn every_form_answers_as_its_usual_form() {
     );
 }
 
+/// The cut every bundle this server writes passes through
+/// (`rests_on::cut`), over the drawn forms: where the library's verifier
+/// takes the whole it takes the cut, and where a door takes the whole that
+/// door takes the cut; the transactions kept keep their bytes, each written
+/// once; the subject stays, under its id; and a second cut changes nothing.
+/// The tip is never below a proof the whole carries: a header service that
+/// confirms a root has a tip at or past its height.
+#[test]
+fn the_cut_is_taken_wherever_the_whole_was() {
+    let (count, seed) = (forms_count(), form_seed());
+    let mut r = Rng(seed);
+    let mut wrong: Vec<(usize, String)> = Vec::new();
+    let mut tally: BTreeMap<&str, u64> = BTreeMap::new();
+    for n in 0..count {
+        let set = draw_set(&mut r);
+        let form = draw_form(&set, &mut r, n as u32);
+        let tip = draw_tip(&set, &mut r);
+        let written = form.write();
+        let tip = written.lifted(tip);
+        let whole = &written.bytes;
+        let Ok(mut beef) = bsv_sdk::transaction::Beef::from_binary(whole) else {
+            *tally.entry("not read").or_default() += 1;
+            continue;
+        };
+        let before = beef.clone();
+        let subject = beef.atomic_txid.expect("an AtomicBEEF");
+        let did = cut(&mut beef, &[subject], &[]);
+        *tally
+            .entry(match did {
+                Cut::Exact => "exact",
+                Cut::Dropped => "cut",
+                Cut::Contested => "cut, a mined conflict kept",
+            })
+            .or_default() += 1;
+        let short = atomic_bytes(&mut beef, subject).expect("written");
+        let mut say = |what: String| {
+            wrong.push((
+                form.copies.len(),
+                format!("form {n} (tip {tip:?}), {did:?}: {what}"),
+            ))
+        };
+        if did == Cut::Exact
+            && short != atomic_bytes(&mut before.clone(), subject).expect("written")
+        {
+            say("its bytes moved".into());
+        }
+        if did != Cut::Exact {
+            let mut seen = HashSet::new();
+            for entry in beef.txs() {
+                if !seen.insert(entry.txid()) {
+                    say(format!("{} is written twice", entry.txid()));
+                }
+                let held = before
+                    .txs()
+                    .iter()
+                    .any(|e| e.txid() == entry.txid() && e.raw_tx() == entry.raw_tx());
+                if !held {
+                    say(format!("the bytes of {} moved", entry.txid()));
+                }
+            }
+            if !seen.contains(&subject) {
+                say("the subject is gone".into());
+            }
+        }
+        let mut again = bsv_sdk::transaction::Beef::from_binary(&short).expect("read back");
+        cut(&mut again, &[subject], &[]);
+        if atomic_bytes(&mut again, subject).expect("written") != short {
+            say("a second cut moved it".into());
+        }
+        if matches!(library_verdict(whole, tip), Verdict::Valid { .. }) {
+            *tally.entry("taken by the verifier").or_default() += 1;
+            let v = library_verdict(&short, tip);
+            if !matches!(v, Verdict::Valid { .. }) {
+                say(format!("the verifier takes the whole, of the cut {v:?}"));
+            }
+        }
+        for (door, a, b) in [
+            ("inline", inline(whole, tip).0, inline(&short, tip).0),
+            (
+                "at rest",
+                at_rest(whole, tip, 1 << 16).0,
+                at_rest(&short, tip, 1 << 16).0,
+            ),
+        ] {
+            if a == A::Taken {
+                *tally.entry("taken by a door").or_default() += 1;
+                if b != A::Taken {
+                    say(format!("{door} takes the whole, of the cut {b:?}"));
+                }
+            }
+        }
+    }
+    println!(
+        "{count} forms, seed {seed:#x}: {tally:?}; {} wrong",
+        wrong.len()
+    );
+    wrong.sort();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong; the first ten by size:\n{}",
+        wrong.len(),
+        wrong
+            .iter()
+            .take(10)
+            .map(|(_, w)| w.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// The spend's height is one value for a payment: every proof is checked
 /// before the tip is taken and any transaction placed. P proven before
 /// Chronicle; M proven at Chronicle; Q unproven over P, its output passing
@@ -1395,7 +1742,7 @@ fn the_spend_height_is_one_value_for_a_payment() {
             Err(e) => A::of(&e),
         };
         let at_rest = match block_on(read_at_rest(
-            &mut Chunked { inner: bytes, size },
+            || Chunked { inner: bytes, size },
             Some(&EveryRoot),
             bytes.len() as u64,
             Roots::Checked,
@@ -1443,8 +1790,15 @@ fn the_spend_height_is_one_value_for_a_payment() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Two spenders of one coin in one payment: the library's answer, which
-/// each door passes on, in each order (kept out of the property's sets).
+/// A transaction's txid as its bytes stand on the wire.
+fn id_of(w: &Written, k: usize) -> Vec<u8> {
+    let mut wire = hex::decode(&w.txids[k]).unwrap();
+    wire.reverse();
+    wire
+}
+
+/// Two spenders of one coin in one payment: refused, naming one of them, the
+/// same in each order (kept out of the property's sets).
 #[test]
 fn two_spenders_of_one_coin() {
     use Name::{Named as N, Unnamed as U};
@@ -1477,21 +1831,17 @@ fn two_spenders_of_one_coin() {
             let w = form.write();
             let (i, _, _) = inline(&w.bytes, NOW);
             let (a, _, _) = at_rest(&w.bytes, NOW, 1 << 16);
-            let named = |x: &A| match x {
-                A::Typed { txid, .. } => w
-                    .txids
-                    .iter()
-                    .position(|t| t == txid)
-                    .map_or("?".to_string(), |p| ["Q", "A", "B", "S"][p].to_string()),
-                _ => String::new(),
+            // Of two not mined, the first by its txid; beside a mined one, the
+            // other.
+            let least = if id_of(&w, 1) < id_of(&w, 2) { 1 } else { 2 };
+            let named = if set[1].mined.is_some() { 2 } else { least };
+            let want = A::Typed {
+                code: "ERR_SPEND_REFUSED".to_string(),
+                cause: String::new(),
+                txid: w.txids[named].clone(),
+                input: Some(0),
             };
-            println!(
-                "two spenders, {name}, order {order:?}: inline {} {}, at rest {} {}",
-                i.short(),
-                named(&i),
-                a.short(),
-                named(&a)
-            );
+            assert_eq!(i, want, "{name} {order:?}");
             assert_eq!(i, a, "{name} {order:?}");
         }
     }
@@ -1633,28 +1983,38 @@ fn a_payment_is_refused_an_output_only_for_what_it_rests_on() {
 }
 
 /// What a payment rests on is read of a bundle up to a bound, above every
-/// bundle the default payment figure admits; past it an output not there to
-/// spend is not judged, never refused, and never taken. A chain over a
-/// proven root, and a subject that spends its last output and the root's,
-/// which the chain's first link spends.
+/// bundle the default payment figure admits; past it no spend is refused: it is
+/// not judged (`other`), at the input it would be refused at, and a payment
+/// that is refused nothing is taken. A chain over a proven root, and a subject
+/// that spends its last output and, in the first rows, the root's, which the
+/// chain's first link spends; in the next its last script fails; in the last
+/// it is sound.
 #[test]
-fn past_the_bound_of_what_is_read_a_double_spend_is_not_judged() {
+fn past_the_bound_of_what_is_read_no_spend_is_refused() {
     let mut wrong = Vec::new();
-    for (links, want) in [
-        (100, "ERR_SPEND_REFUSED"),
-        (9_900, "ERR_SPEND_REFUSED"),
-        (17_000, "ERR_NOT_JUDGED"),
+    for (name, links, want) in [
+        ("two spends of one output", 100, "ERR_SPEND_REFUSED"),
+        ("two spends of one output", 9_900, "ERR_SPEND_REFUSED"),
+        ("two spends of one output", 17_000, "ERR_NOT_JUDGED"),
+        ("a script that fails", 100, "ERR_SPEND_REFUSED"),
+        ("a script that fails", 17_000, "ERR_NOT_JUDGED"),
+        ("a sound payment", 17_000, "taken"),
     ] {
         let root = paying(&[([0xA7; 32], 0, &[])], SATS, ANY_ERA);
         let first = id(&root);
         let mut last = first;
         let mut entries = vec![Entry::Proven(0, root)];
-        for _ in 0..links {
-            let link = paying(&[(last, 0, &[])], SATS, ANY_ERA);
+        for n in 1..=links {
+            let fails = name == "a script that fails" && n == links;
+            let lock = if fails { NO_ERA } else { ANY_ERA };
+            let link = paying(&[(last, 0, &[])], SATS, lock);
             last = id(&link);
             entries.push(Entry::Raw(link));
         }
-        let subject = paying(&[(last, 0, &[]), (first, 0, &[])], SATS, ANY_ERA);
+        let twice = name == "two spends of one output";
+        let mut spends: Vec<([u8; 32], u32, &[u8])> = vec![(last, 0, &[])];
+        spends.extend(twice.then_some((first, 0, &[][..])));
+        let subject = paying(&spends, SATS, ANY_ERA);
         entries.push(Entry::Raw(subject.clone()));
         let bumps = [bump_of(950_000, first)];
         let bytes = atomic(id(&subject), &beef(V2, &bumps, &entries));
@@ -1663,16 +2023,67 @@ fn past_the_bound_of_what_is_read_a_double_spend_is_not_judged() {
             ("at rest", at_rest(&bytes, NOW, 1 << 16).0),
         ] {
             println!(
-                "{links} links, {} bytes, {door}: {}",
+                "{name}, {links} links, {} bytes, {door}: {}",
                 bytes.len(),
                 a.short()
             );
-            if !matches!(&a, A::Typed { code, input: Some(1), .. } if code == want) {
-                wrong.push(format!("{links} links, {door}: {}, not {want}", a.short()));
+            let right = match &a {
+                A::Taken => want == "taken",
+                A::Typed {
+                    code, txid, input, ..
+                } => {
+                    code == want
+                        && *txid == display(&id(&subject))
+                        && *input == Some(u64::from(twice))
+                }
+                A::Form(_) => false,
+            };
+            if !right {
+                wrong.push(format!("{name}, {links} links, {door}: {a:?}, not {want}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A payment whose script fails, beside another transaction whose script fails
+/// and over 6,090 more of the smallest entries: refused of its own, in either
+/// order of the two.
+#[test]
+fn a_large_bundle_answers_of_the_payment_alone() {
+    let coin = |n: u8, lock: &[u8]| paying(&[([n; 32], 0, &[])], SATS, lock);
+    let (own, other) = (coin(0xB1, NO_ERA), coin(0xB2, NO_ERA));
+    let subject = paying(&[(id(&own), 0, &[])], SATS, ANY_ERA);
+    let beside = paying(&[(id(&other), 0, &[])], SATS - 1, ANY_ERA);
+    let mut entries = vec![
+        Entry::Proven(0, own.clone()),
+        Entry::Proven(1, other.clone()),
+    ];
+    let mut last = id(&coin(0xB3, ANY_ERA));
+    entries.push(Entry::Proven(2, coin(0xB3, ANY_ERA)));
+    for _ in 0..6_090 {
+        let link = paying(&[(last, 0, &[])], SATS, ANY_ERA);
+        last = id(&link);
+        entries.push(Entry::Raw(link));
+    }
+    let bumps: Vec<Vec<u8>> = [id(&own), id(&other), id(&coin(0xB3, ANY_ERA))]
+        .into_iter()
+        .zip(950_000u64..)
+        .map(|(txid, height)| bump_of(height, txid))
+        .collect();
+    let want = A::Typed {
+        code: "ERR_SPEND_REFUSED".to_string(),
+        cause: String::new(),
+        txid: display(&id(&subject)),
+        input: Some(0),
+    };
+    for two in [[&subject, &beside], [&beside, &subject]] {
+        let mut entries = entries.clone();
+        entries.extend(two.map(|raw| Entry::Raw(raw.clone())));
+        let bytes = atomic(id(&subject), &beef(V2, &bumps, &entries));
+        assert_eq!(inline(&bytes, NOW).0, want);
+        assert_eq!(at_rest(&bytes, NOW, 1 << 16).0, want);
+    }
 }
 
 /// A transaction's other readings stop at its first input that is not
@@ -1733,10 +2144,10 @@ fn a_transactions_other_readings_stop_at_its_first_input_not_taken() {
 /// The subject spends a proven X, and the payment carries X's parent Q,
 /// unproven, with what Q rests on: C unproven over G proven at 700,000,
 /// and Q spending C's output under a lock the eras read differently.
-/// Each door answers not judged (`coinEraUnsettled`) naming Q, its input
-/// 0: half one, the lock passes for a coin after Chronicle only; half two,
-/// for a coin before it only. The same payment without what lies above X
-/// is taken at both doors.
+/// Half one, the lock passes for a coin after Chronicle only; half two, for a
+/// coin before it only. The payment does not rest on what lies above X, and
+/// without it is taken at both doors: so each door answers not judged
+/// (`other`), naming the first by its txid of C and Q, and no input.
 #[test]
 fn a_payment_carrying_an_unproven_transaction_above_a_proven_one_is_not_judged() {
     use Name::{Named as N, Unnamed as U};
@@ -1769,9 +2180,7 @@ fn a_payment_carrying_an_unproven_transaction_above_a_proven_one_is_not_judged()
                     a.short(),
                     w.txids[2]
                 );
-                let right = matches!(&a, A::Typed { code, cause, txid, input }
-                    if code == "ERR_NOT_JUDGED" && cause == "coinEraUnsettled"
-                        && *txid == w.txids[2] && *input == Some(0));
+                let right = Some(&a) == Shape::of(&form).beside().as_ref();
                 if !right {
                     wrong.push(format!("half {half} {copies:?} {door}: {}", a.short()));
                 }
@@ -1838,7 +2247,7 @@ impl HeaderService for TheseRoots {
 /// Each door's answer on `bytes` with `headers` confirming the roots.
 fn doors_of<H: HeaderService>(bytes: &[u8], headers: &H, tip: Option<u32>) -> [(String, A); 3] {
     let at_rest = |size: usize| match block_on(read_at_rest(
-        &mut Chunked { inner: bytes, size },
+        || Chunked { inner: bytes, size },
         Some(headers),
         bytes.len() as u64,
         Roots::Checked,
@@ -1948,6 +2357,9 @@ fn paying(inputs: &[([u8; 32], u32, &[u8])], sats: u64, lock: &[u8]) -> Vec<u8> 
 /// the parent read by its txid, not judged. The signer judges it where the
 /// entry it keeps is the bytes naming their proof. (The parent's lock is `OP_2 OP_EQUAL`; `OP_2`
 /// unlocks it, `OP_3` does not.)
+/// The signer here has the bundle alone: over a parent the server's store
+/// holds with its proof, `processAction` judges the input
+/// (`tests/worker_tracker_rule.mjs`).
 #[test]
 fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_parent_by_id_alone() {
     let lock: &[u8] = &[0x52, 0x87];

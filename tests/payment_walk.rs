@@ -93,7 +93,7 @@ fn inline(bytes: &[u8]) -> String {
 
 fn reading(bytes: &[u8]) -> Result<AtRestReading, Error> {
     block_on(read_at_rest(
-        &mut Chunked {
+        || Chunked {
             inner: bytes,
             size: 64 * 1024,
         },
@@ -333,7 +333,7 @@ const OLDER_ONLY: &[u8] = &[0x00, 0x63, 0x65, 0x68, 0x51];
 fn at_rest_in(bytes: &[u8], size: usize) -> String {
     answer(
         block_on(read_at_rest(
-            &mut Chunked { inner: bytes, size },
+            || Chunked { inner: bytes, size },
             Some(&EveryRoot),
             bytes.len() as u64,
             Roots::Checked,

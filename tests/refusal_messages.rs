@@ -4,10 +4,12 @@
 //! A message is part of the wire: a caller on the reference's client is given
 //! it and nothing else. One in this table changes only with it and a
 //! changelog line. `{t}` stands for the transaction the refusal names
-//! (`data.txid`).
+//! (`data.txid`), `{mined}` for another. A refusal of the bytes has no code: it
+//! says what the bytes are not, and never that a new payment may be asked for.
 
 use bsv_sdk::transaction::beef_stream::ChainTip;
 use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
+use rust_wallet_infra::door::bounds::{bound_response, MAX_RESPONSE_BYTES};
 use rust_wallet_infra::door::errors::rpc_error;
 use rust_wallet_infra::door::payment;
 use rust_wallet_infra::error::Error;
@@ -175,6 +177,96 @@ fn beside_a_stranger() -> Vec<u8> {
     atomic_of((bumps, entries, subject))
 }
 
+/// The ordinary payment, and a mined transaction that spends its coin too.
+fn beside_a_mined_spender() -> Vec<u8> {
+    let (mut bumps, mut entries, subject) = parts_of(&ordinary());
+    let spender = raw_tx(&[(txid_of(&entries[0]), 0)], FINAL, &[(800, OP_TRUE)], 0);
+    bumps.push(bump_of(u64::from(NOW - 400), id(&spender)));
+    entries.push(Entry::Proven(1, spender));
+    atomic_of((bumps, entries, subject))
+}
+
+/// A payment over a transaction whose script fails, which a proven one also
+/// paid from spends.
+fn over_a_mined_one() -> Vec<u8> {
+    let creator = raw_tx(&[([0xAB; 32], 0)], FINAL, &[(1_000, OP_FALSE)], 0);
+    let two = [(400, OP_TRUE), (400, OP_TRUE)];
+    let parent = raw_tx(&[(id(&creator), 0)], FINAL, &two, 0);
+    let above = raw_tx(&[(id(&parent), 0)], FINAL, &[(300, OP_TRUE)], 0);
+    let coins = [(id(&parent), 1), (id(&above), 0)];
+    let subject = raw_tx(&coins, FINAL, &[(500, OP_TRUE)], 0);
+    let bumps = vec![
+        bump_of(u64::from(NOW - 500), id(&creator)),
+        bump_of(u64::from(NOW - 400), id(&above)),
+    ];
+    let entries = vec![
+        Entry::Proven(0, creator),
+        Entry::Raw(parent),
+        Entry::Proven(1, above),
+    ];
+    atomic_of((bumps, entries, subject))
+}
+
+/// The ordinary payment, its creator left out of what it carries, and
+/// `beside` in its place: a proof of another transaction, and that one or the
+/// creator's id alone.
+fn without_its_parent(by_id: bool, a_proof: bool) -> Vec<u8> {
+    let (_, entries, subject) = parts_of(&ordinary());
+    let other = raw_tx(&[([0xAC; 32], 0)], FINAL, &[(700, OP_TRUE)], 0);
+    let bumps = a_proof.then(|| bump_of(u64::from(NOW - 300), id(&other)));
+    let parent = by_id.then(|| Entry::TxidOnly(txid_of(&entries[0])));
+    atomic_of((
+        bumps.into_iter().collect(),
+        parent.into_iter().collect(),
+        subject,
+    ))
+}
+
+/// The inline door's refusals of a payment that is not whole, given ahead of
+/// its judgment: where some proof is carried and roots are checked, and else.
+fn not_whole_inline(strict: &[u8], other: &[u8]) -> [(&'static str, Error); 2] {
+    use bsv_sdk::transaction::{Beef, Transaction};
+    use rust_wallet_infra::storage::beef_verification::verify_beef;
+    use rust_wallet_infra::storage::internalize_action::{
+        unproven_subject_lacks_a_parent, VALID_ATOMIC_BEEF_TEXT,
+    };
+    use rust_wallet_infra::types::BeefVerificationMode::Strict;
+    let mut beef = Beef::from_binary(strict).unwrap();
+    let first = block_on(verify_beef(&mut beef, None, Strict, &Default::default()));
+    let mut beef = Beef::from_binary(other).unwrap();
+    block_on(verify_beef(&mut beef, None, Strict, &Default::default())).expect("no proof to check");
+    let subject = beef.atomic_txid.unwrap();
+    let parents: Vec<_> = {
+        let entry = beef.find_txid(subject).unwrap();
+        let subject: &Transaction = entry.tx().unwrap();
+        let spends = subject.inputs().iter();
+        spends.map(|i| i.get_source_txid().unwrap()).collect()
+    };
+    assert!(unproven_subject_lacks_a_parent(&beef, subject, &parents));
+    [
+        ("inline", first.expect_err("its structure is refused")),
+        (
+            "inline",
+            Error::ValidationError(VALID_ATOMIC_BEEF_TEXT.to_string()),
+        ),
+    ]
+}
+
+/// A payment of more transactions than a judgment holds a record of, whose
+/// last script fails.
+fn past_the_record() -> Vec<u8> {
+    let (bumps, mut entries, _) = parts_of(&ordinary());
+    let mut last = txid_of(&entries[0]);
+    for n in 1..=17_000 {
+        let lock = if n == 17_000 { OP_FALSE } else { OP_TRUE };
+        let link = raw_tx(&[(last, 0)], FINAL, &[(1_000, lock)], 0);
+        last = id(&link);
+        entries.push(Entry::Raw(link));
+    }
+    let subject = raw_tx(&[(last, 0)], FINAL, &[(900, OP_TRUE)], 0);
+    atomic_of((bumps, entries, subject))
+}
+
 /// The txid of an entry written with its bytes.
 fn txid_of(entry: &Entry) -> [u8; 32] {
     match entry {
@@ -189,10 +281,28 @@ fn before_a_send(p: &Payment) -> (&'static str, Error) {
     let (bumps, entries, subject) = parts_of(p);
     let word = NodeWord::at(Some(ChainTip::new(NOW, MTP)));
     let stored = beef(V2, &bumps, &entries);
-    match block_on(judgment_before_send(&stored, &subject, &word)) {
+    match block_on(judgment_before_send(
+        &stored,
+        &subject,
+        &word,
+        Some(&EveryRoot),
+    )) {
         Some(SendJudgment::Refused(e)) => ("processAction", e),
         other => panic!("processAction: {other:?}"),
     }
+}
+
+/// The words of `method`'s refusal where its answer passes the response bound:
+/// `413`, `-32005`.
+fn past_the_response_bound(method: &str) -> Error {
+    let past = "x".repeat(MAX_RESPONSE_BYTES as usize + 1);
+    let (status, text) = bound_response(past, &serde_json::json!(1), method);
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (status, &answer["error"]["code"]),
+        (413, &serde_json::json!(-32005))
+    );
+    Error::ValidationError(answer["error"]["message"].as_str().unwrap().to_string())
 }
 
 /// The refusal of `p` at each door, the tip held at `tip`.
@@ -212,7 +322,7 @@ fn refusals_of(bytes: &[u8], tip: Option<u32>) -> [(&'static str, Error); 2] {
     ))
     .expect_err("the inline door refuses it");
     let rest = block_on(read_at_rest(
-        &mut SliceSource(bytes),
+        || SliceSource(bytes),
         Some(&EveryRoot),
         bytes.len() as u64,
         Roots::Checked,
@@ -257,10 +367,17 @@ fn read(e: &Error) -> (String, String, String) {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let code = text(&error["data"]["code"]);
     let mut message = text(&error["message"]);
-    if code != payment::CODE {
+    if code.is_empty() {
+        assert!(error.get("data").is_none(), "{wire}");
+        assert!(!message.contains("new payment"), "{wire}");
+    } else if code != payment::CODE {
         let t = text(&error["data"]["txid"]);
         assert_eq!(t.len(), 64, "{wire}");
         message = message.replace(&t, "{t}");
+    }
+    if let Some((before, after)) = message.split_once("a mined transaction, ") {
+        assert_eq!(after.find(','), Some(64), "{wire}");
+        message = format!("{before}a mined transaction, {{mined}}{}", &after[64..]);
     }
     (code, text(&error["data"]["cause"]), message)
 }
@@ -302,7 +419,7 @@ fn the_messages_in_this_table_are_pinned() {
         ),
         (
             Payment {
-                pays: (900, p2sh),
+                pays: (900, p2sh.clone()),
                 ..ordinary()
             },
             tip,
@@ -450,6 +567,30 @@ fn the_messages_in_this_table_are_pinned() {
         coin: NEWER_ONLY.to_vec(),
         ..ordinary()
     }));
+    met.extend(refusals_of(&beside_a_mined_spender(), tip));
+    met.extend(refusals_of(&over_a_mined_one(), tip));
+    met.extend(refusals(
+        &Payment {
+            proven: 600_000,
+            pays: (900, p2sh),
+            ..ordinary()
+        },
+        tip,
+    ));
+    met.extend(refusals_of(&past_the_record(), tip));
+    // A payment that is not whole: a parent not carried, and one given by its
+    // id alone that no proof carries.
+    met.extend(refusals_of(&without_its_parent(false, false), tip));
+    let [_, at_rest] = refusals_of(&without_its_parent(true, true), tip);
+    met.push(at_rest);
+    met.extend(not_whole_inline(
+        &without_its_parent(true, true),
+        &without_its_parent(true, false),
+    ));
+    // An answer past the response bound, whose text a listing completes.
+    for method in ["listOutputs", "listActions", "getBeefForTxid"] {
+        met.push((method, past_the_response_bound(method)));
+    }
     let table: &[(&str, &str, &str, &str)] = &[
         ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
         ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 162: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
@@ -478,7 +619,7 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_NOT_JUDGED", "needsTip", "inline", "internalize: the local script check refuses the subject: input 0 of {t} cannot be judged without the mining tip (CoinbaseMaturity); not judged"),
         ("ERR_NOT_JUDGED", "needsTip", "at rest", "the BEEF at rest is declined at offset 166: input 0 of {t} cannot be judged without the mining tip (CoinbaseMaturity); not judged invalid"),
         ("ERR_NOT_JUDGED", "beforeGenesis", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and its height can lie before Genesis: present the creator's proof)"),
-        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: not judged (the walk of the payment's transactions did not place the subject the verifier took); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: {t} is not judged (the walk of the payment's transactions did not place the subject the verifier took); not judged invalid"),
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: input 1 of {t} is not judged (the walk of the payment's transactions could not place this transaction: the creator this input names has no output left); not judged invalid"),
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: input 1 of {t} is not judged (the coin's output is not in the payment); not judged invalid"),
         ("ERR_TX_REFUSED", "", "both", "Transaction {t} was refused at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
@@ -498,9 +639,25 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_IMMATURE_COINBASE", "", "processAction", "processAction: input 0 of {t} spends a coinbase of height 967798 not matured for the next block"),
         ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work)"),
         ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1133: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work); not judged invalid"),
-        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time)"),
-        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 224: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: {t} is not judged (the payment does not rest on this transaction, and the payment was not judged: present the same payment again with only what it rests on, each line ending at its first proven transaction, and do not pay a second time)"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 157: {t} is not judged (the payment does not rest on this transaction, and the payment was not judged: present the same payment again with only what it rests on, each line ending at its first proven transaction, and do not pay a second time); not judged invalid"),
         ("ERR_NOT_JUDGED", "coinEraUnsettled", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined)"),
+        ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 0 of {t} does not spend (a mined transaction, {mined}, spent this coin)"),
+        ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 266: input 0 of {t} does not spend (a mined transaction, {mined}, spent this coin)"),
+        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: {t} is not judged (a rule for transactions not yet mined refuses this one, and the bundle's own proofs show it is mined: the payment was not judged: present the same payment again with this transaction's own proof and only what the payment rests on, and do not pay a second time)"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 193: {t} is not judged (a rule for transactions not yet mined refuses this one, and the bundle's own proofs show it is mined: the payment was not judged: present the same payment again with this transaction's own proof and only what the payment rests on, and do not pay a second time); not judged invalid"),
+        ("ERR_NOT_JUDGED", "beforeGenesis", "inline", "internalize: the local script check refuses the subject: {t} is not judged (this transaction is not proven and its height can lie before Genesis, where its pay-to-script-hash output is allowed: the payment was not judged: present the same payment again with this transaction's own proof, and do not pay a second time)"),
+        ("ERR_NOT_JUDGED", "beforeGenesis", "at rest", "the BEEF at rest is declined at offset 204: {t} is not judged (this transaction is not proven and its height can lie before Genesis, where its pay-to-script-hash output is allowed: the payment was not judged: present the same payment again with this transaction's own proof, and do not pay a second time); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (a spend here is refused, and the bundle carries more than this server holds of one beside its judgment, so the payment was not judged: present the same payment again with only what it rests on, each line ending at its first proven transaction, and do not pay a second time)"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 1054164: input 0 of {t} is not judged (a spend here is refused, and the bundle carries more than this server holds of one beside its judgment, so the payment was not judged: present the same payment again with only what it rests on, each line ending at its first proven transaction, and do not pay a second time); not judged invalid"),
+        ("", "", "inline", "internalize: the local script check refuses the subject: the payment's bytes are refused at offset 48: InputNamesNoElement (InputNamesNoElement { txid: [142, 230, 255, 208, 138, 255, 114, 152, 203, 198, 226, 22, 247, 183, 48, 238, 74, 175, 34, 138, 53, 114, 230, 65, 83, 107, 143, 89, 243, 213, 179, 89] })"),
+        ("", "", "at rest", "the BEEF at rest is refused at offset 48: InputNamesNoElement (InputNamesNoElement { txid: [142, 230, 255, 208, 138, 255, 114, 152, 203, 198, 226, 22, 247, 183, 48, 238, 74, 175, 34, 138, 53, 114, 230, 65, 83, 107, 143, 89, 243, 213, 179, 89] })"),
+        ("", "", "at rest", "the BEEF at rest is refused at offset 84: StubNotProven (StubNotProven { txid: [142, 230, 255, 208, 138, 255, 114, 152, 203, 198, 226, 22, 247, 183, 48, 238, 74, 175, 34, 138, 53, 114, 230, 65, 83, 107, 143, 89, 243, 213, 179, 89] })"),
+        ("", "", "inline", "BEEF structure is invalid: missing inputs or broken proof chain"),
+        ("", "", "inline", "The tx parameter must be valid AtomicBEEF"),
+        ("", "", "listOutputs", "The requested response exceeds the configured service limit. Ask for fewer outputs a call, by limit and offset."),
+        ("", "", "listActions", "The requested response exceeds the configured service limit. Ask for fewer actions a call, by limit and offset."),
+        ("", "", "getBeefForTxid", "The requested response exceeds the configured service limit."),
     ];
     let met: Vec<(String, String, &str, String)> = met
         .iter()

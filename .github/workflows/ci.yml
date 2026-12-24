@@ -113,7 +113,13 @@ jobs:
 
         node tests/worker_answers.mjs
 
-        node tests/worker_coin_era.mjs'
+        node tests/worker_coin_era.mjs
+
+        node tests/worker_wire_shapes.mjs
+
+        node tests/worker_rests_on.mjs
+
+        node tests/worker_header_reads.mjs'
   reference-client:
     name: reference-client
     runs-on: ubuntu-latest

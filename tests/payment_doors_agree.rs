@@ -507,12 +507,12 @@ fn tip_at(height: Option<u32>) -> Option<ChainTip> {
 
 /// The at-rest door, with the chain's tip at `tip` (`None`: no tip).
 fn at_rest(b: &Built, tip: Option<u32>) -> (V, String) {
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: &b.bytes[..],
         size: 64 * 1024,
     };
     match block_on(read_at_rest(
-        &mut source,
+        source,
         Some(&EveryRoot),
         b.bytes.len() as u64,
         Roots::Checked,
@@ -1042,6 +1042,7 @@ fn process_words(b: &Built) -> (V, String) {
         &b.input_beef,
         &b.subject,
         &NodeWord::at(None),
+        Some(&EveryRoot),
     )) {
         Some(SendJudgment::Taken) => (V::Taken, String::new()),
         Some(SendJudgment::Refused(Error::Refused { data, message })) => {
@@ -1281,12 +1282,7 @@ fn templates() -> Vec<Template> {
             b(&push(&[0x51])),
             one.clone(),
         ),
-        (
-            "paying a P2SH output",
-            vec![0x51],
-            b(&[]),
-            vec![p2sh_of_zero()],
-        ),
+        (PAYS_SCRIPT_HASH, vec![0x51], b(&[]), vec![p2sh_of_zero()]),
         (
             "OP_RETURN after a true",
             vec![0x51, 0x6a],
@@ -1402,6 +1398,11 @@ fn tips() -> Vec<Option<u32>> {
     ]
 }
 
+/// The rule whose output only a block before Genesis may hold: a payment over
+/// a coin proven there can itself be of such a block, so the doors do not judge
+/// it.
+const PAYS_SCRIPT_HASH: &str = "paying a P2SH output";
+
 /// The cases where a payment door's verdict is not the node's word. Empty:
 /// a case added here fails the property.
 const DOORS_DIFFER: &[&str] = &[];
@@ -1441,7 +1442,10 @@ fn both_payment_doors_say_the_nodes_word() {
                         sequence: u32::MAX,
                     };
                     let b = build(&c);
-                    let n = node(&b, tip);
+                    let n = match coin {
+                        Some(h) if rule == PAYS_SCRIPT_HASH && h < GENESIS => V::NotJudged,
+                        _ => node(&b, tip),
+                    };
                     let (r, _) = at_rest(&b, tip);
                     let i = inline(&b, tip);
                     let e = per_rule.entry(rule).or_default();
@@ -1564,7 +1568,12 @@ fn the_worker_fixtures_are_these_payments() {
 fn process(b: &Built, tip: Option<u32>) -> V {
     use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
     let word = NodeWord::at(tip_at(tip));
-    match block_on(judgment_before_send(&b.input_beef, &b.subject, &word)) {
+    match block_on(judgment_before_send(
+        &b.input_beef,
+        &b.subject,
+        &word,
+        Some(&EveryRoot),
+    )) {
         Some(SendJudgment::Taken) => V::Taken,
         Some(SendJudgment::Refused(Error::Refused { data, .. })) => V::of_data(Some(&data)),
         Some(SendJudgment::NotJudged(_)) => V::NotJudged,
@@ -1761,12 +1770,12 @@ fn the_three_refusals_are_told_apart_by_a_member() {
             TipFrom::Held(tip_at(tip)),
         ))
         .unwrap_err();
-        let mut source = Chunked {
+        let source = || Chunked {
             inner: &b.bytes[..],
             size: 64 * 1024,
         };
         let rest_err: Error = block_on(read_at_rest(
-            &mut source,
+            source,
             Some(&EveryRoot),
             b.bytes.len() as u64,
             Roots::Checked,
@@ -1781,6 +1790,7 @@ fn the_three_refusals_are_told_apart_by_a_member() {
             &b.input_beef,
             &b.subject,
             &NodeWord::at(tip_at(tip)),
+            Some(&EveryRoot),
         )) {
             Some(SendJudgment::Refused(e)) => refusals.push(("processAction", e)),
             Some(SendJudgment::NotJudged(_)) if code == "ERR_NOT_JUDGED" => {}
@@ -2018,7 +2028,12 @@ fn process_actions_one_judgment_keeps_every_answer() {
         ),
         ("a coin before Genesis", &old, None),
     ] {
-        let got = block_on(judgment_before_send(&b.input_beef, &b.subject, &word));
+        let got = block_on(judgment_before_send(
+            &b.input_beef,
+            &b.subject,
+            &word,
+            Some(&EveryRoot),
+        ));
         println!("SIGNER {name}: {got:?}");
         match (got, want) {
             (Some(SendJudgment::Refused(Error::Refused { data, .. })), Some(code)) => {
@@ -2035,7 +2050,12 @@ fn process_actions_one_judgment_keeps_every_answer() {
         pays: vec![vec![0x51]],
         ..signer_cases()[0].1.clone()
     });
-    match block_on(judgment_before_send(&late.input_beef, &late.subject, &word)) {
+    match block_on(judgment_before_send(
+        &late.input_beef,
+        &late.subject,
+        &word,
+        Some(&EveryRoot),
+    )) {
         Some(SendJudgment::Refused(Error::Refused { data, .. })) => {
             assert_eq!(data["code"], "ERR_NOT_FINAL")
         }

@@ -24,7 +24,7 @@ use bsv_sdk::primitives::from_var_int;
 use chrono::Utc;
 use serde::Deserialize;
 
-use super::tracker_rule::{ScriptRefusal, SendJudgment};
+use super::tracker_rule::{SendJudgment, STORED_PARENTS_A_CALL};
 use super::StorageD1;
 
 // =============================================================================
@@ -401,8 +401,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // delayed transaction is judged for finality and maturity when it is
         // sent, never before.
         let sends_now = tx_status == "sending" && !args.is_delayed;
+        let mut parents = STORED_PARENTS_A_CALL;
         let judged = match input_beef_bytes.as_deref() {
-            Some(input_beef) if sends_now => self.judgment_before_send(input_beef, raw_tx).await,
+            Some(input_beef) if sends_now => {
+                self.judgment_before_send(user_id, input_beef, raw_tx, &mut parents)
+                    .await
+            }
             _ => None,
         };
         let judged_here = judged.is_some();
@@ -414,7 +418,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
         if !args.is_no_send || args.is_send_with {
             for sw_txid in &args.send_with {
-                match self.judge_held(user_id, sw_txid).await? {
+                match self.judge_held(user_id, sw_txid, &mut parents).await? {
                     Some(SendJudgment::Refused(e)) => return Err(e),
                     Some(SendJudgment::NotJudged(words)) => not_judged.push(words),
                     Some(SendJudgment::Taken) | None => {}
@@ -671,18 +675,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         bench.lap("write_batch_and_req");
 
         // With no judgment above (a held or delayed transaction, or no input
-        // BEEF), the one-input check against the caller's stored parents and
-        // their stored proofs: a script that fails under the node's word, for
-        // a coin proven at or after Genesis, ends the action here. Missing
-        // local parent bytes, a coin with no stored proof, and any other
-        // spend not judged, are no verdict.
+        // BEEF), each input against the caller's stored parent and its stored
+        // proof, confirmed by the header service: a script that fails under
+        // the node's word ends the action here. Any spend not judged is no
+        // verdict.
         let fails = if judged_here {
             None
         } else {
-            match self.local_script_refusal(user_id, raw_tx).await? {
-                Some(ScriptRefusal::Fails(reason)) => Some(reason),
-                Some(ScriptRefusal::NotJudged { .. }) | None => None,
-            }
+            self.local_script_refusal(user_id, raw_tx, &mut parents)
+                .await
         };
         if let Some(reason) = fails {
             self.fail_local_script(user_id, provided_txid, &reason, "processAction")
@@ -720,12 +721,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // `None` when the call sent nothing.
         let mut sent_word: Option<ReviewActionResultStatus> = None;
         if tx_status == "sending" && !args.is_delayed {
-            let beef_hex_opt: Option<String> = input_beef_bytes.as_ref().and_then(|ib| {
-                use bsv_sdk::transaction::Beef;
-                match Beef::from_binary(ib).and_then(|mut beef| {
-                    beef.merge_raw_tx(raw_tx.to_vec(), None)?;
-                    beef.to_binary()
-                }) {
+            // What was judged, with the proofs and the bytes the store holds
+            // for what it carries without them.
+            let store = crate::rests_on::Store {
+                db: self.db,
+                blobs: self.blobs,
+                headers: self.header_provider,
+            };
+            let beef_hex_opt: Option<String> = match input_beef_bytes.as_deref() {
+                Some(ib) => match crate::rests_on::to_send(ib, raw_tx, &store).await {
                     Ok(bytes) => Some(hex::encode(bytes)),
                     Err(e) => {
                         worker::console_error!(
@@ -735,8 +739,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         );
                         None
                     }
-                }
-            });
+                },
+                None => None,
+            };
 
             let broadcast_result = match &beef_hex_opt {
                 Some(beef_hex) => self.broadcast.broadcast_beef(beef_hex).await,
@@ -904,7 +909,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// sends it ([`SendJudgment`]): its stored request's bytes and input
     /// BEEF. `None` when nothing of the caller's is held under `txid`, or
     /// the request keeps no input BEEF.
-    async fn judge_held(&self, user_id: i64, txid: &str) -> Result<Option<SendJudgment>> {
+    async fn judge_held(
+        &self,
+        user_id: i64,
+        txid: &str,
+        parents: &mut usize,
+    ) -> Result<Option<SendJudgment>> {
         #[derive(Deserialize)]
         struct Held {
             proven_tx_req_id: f64,
@@ -936,7 +946,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         };
         Ok(match input_beef {
-            Some(input_beef) => self.judgment_before_send(&input_beef, &raw_tx).await,
+            Some(input_beef) => {
+                self.judgment_before_send(user_id, &input_beef, &raw_tx, parents)
+                    .await
+            }
             None => None,
         })
     }
@@ -994,8 +1007,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             };
             if let Some(bytes) = bytes {
                 if compute_txid(&bytes) == txid {
-                    if let Some(ScriptRefusal::Fails(reason)) =
-                        self.local_script_refusal(user_id, &bytes).await?
+                    let mut parents = STORED_PARENTS_A_CALL;
+                    if let Some(reason) = self
+                        .local_script_refusal(user_id, &bytes, &mut parents)
+                        .await
                     {
                         self.fail_local_script(
                             user_id,

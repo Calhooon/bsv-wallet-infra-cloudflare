@@ -115,7 +115,7 @@ impl HeaderService for Carry {
 }
 
 fn at_rest_verdict(bytes: &[u8], root: [u8; 32]) -> Result<(), AtRestError> {
-    let mut source = Chunked {
+    let source = || Chunked {
         inner: bytes,
         size: 64 * 1024,
     };
@@ -123,7 +123,7 @@ fn at_rest_verdict(bytes: &[u8], root: [u8; 32]) -> Result<(), AtRestError> {
         .build()
         .unwrap()
         .block_on(read_at_rest(
-            &mut source,
+            source,
             Some(&Carry(root)),
             bytes.len() as u64,
             Roots::Checked,

@@ -6,7 +6,7 @@ identity authentication.
 
 ## Version and architecture
 
-The crate is `bsv-wallet-infra-cloudflare` 0.8.5 in [Cargo.toml](Cargo.toml),
+The crate is `bsv-wallet-infra-cloudflare` 0.8.6 in [Cargo.toml](Cargo.toml),
 with **bsv-rs 0.9.15** (the caret) and **bsv-middleware-cloudflare =0.8.1**
 (core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. A version
 is released when its tag is pushed (see Releases below).
@@ -146,12 +146,12 @@ credited, the caller keeps it.
 
 | `data.code` | Stored when it is answered | What the caller does |
 |---|---|---|
-| `ERR_SPEND_REFUSED` | nothing | `data.txid` names the transaction refused: it was judged under the network's relay rules, which refuse it as presented. Where it is the payment or one the payment rests on, a new payment may be asked for; keep the refused one's record. Where it is another transaction of the bundle (at rest), present the same payment again without it, never a new one. |
+| `ERR_SPEND_REFUSED` | nothing | `data.txid` names the transaction refused, the payment or one it rests on: the network's relay rules refuse it as presented, or a mined transaction spent its coin. A new payment may be asked for; keep the refused one's record. |
 | `ERR_NOT_FINAL` | nothing | Present the same payment again, never a new one. |
 | `ERR_IMMATURE_COINBASE` | nothing | Present the same payment again, never a new one. |
-| `ERR_NOT_JUDGED` | nothing | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a creator since mined, its proof now carried; the missing bytes now carried, ahead of the transaction that spends them; a transaction the payment does not rest on now left out; a mining tip now served. |
+| `ERR_NOT_JUDGED` | nothing | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a creator since mined, its proof now carried; a transaction the bundle shows is mined, now carried with its own proof; the missing bytes now carried, ahead of the transaction that spends them; a transaction the payment does not rest on now left out; a mining tip now served. |
 | `ERR_TX_REFUSED` | the payment may be | The transaction was refused, ended or not taken at this time. Treat it as no answer: present the same payment again, and do not pay a second time. |
-| none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, or it carries one the payment does not rest on: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
+| none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, or, inline, it carries one the payment does not rest on: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
 
 A payment past the byte figure is `ERR_PAYMENT_SIZE`, told above. The messages
@@ -159,7 +159,8 @@ in the table of [tests/refusal_messages.rs](tests/refusal_messages.rs) are
 pinned: each is part of the wire, and changes only with that table and a
 changelog line. The middle column is held by
 [tests/worker_coin_era.mjs](tests/worker_coin_era.mjs) (section 14, and section
-13 for a transaction the bundle does not carry) and
+13 for a transaction the bundle does not carry; section 16 for a root the
+header source cannot answer) and
 [tests/worker_answers.mjs](tests/worker_answers.mjs) (`v1`).
 
 ## Bindings and settings

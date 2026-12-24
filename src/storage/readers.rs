@@ -3,7 +3,7 @@
 //! Ported from rust-wallet-toolbox/src/storage/sqlx/storage_sqlx.rs.
 //! Adapted from sqlx to D1 query patterns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::d1::chunks::{fetch_all_chunked, json_in, placeholders};
 use crate::error::{Error, Result};
@@ -11,6 +11,7 @@ use crate::{
     d1::{QVal, Query},
     door::bounds::MAX_LIST_LIMIT,
 };
+use bsv_sdk::transaction::Txid;
 use serde::{Deserialize, Serialize};
 
 use super::StorageD1;
@@ -112,8 +113,10 @@ pub struct ListOutputsResult {
     pub outputs: Vec<OutputItem>,
     /// One aggregate BEEF covering every returned output's transaction plus
     /// its full ancestry (mirrors wallet-toolbox `listOutputsKnex`). Present
-    /// only when `include: "entire transactions"` was requested. BRC-100
-    /// serializes this under the uppercase `BEEF` key as a number array.
+    /// only when the transactions were requested. BRC-100 serializes this
+    /// under the uppercase `BEEF` key as a number array; a request by
+    /// `include` alone is answered a hex text beside it
+    /// (`crate::dispatch::list_outputs_answer`).
     #[serde(rename = "BEEF", skip_serializing_if = "Option::is_none")]
     pub beef: Option<Vec<u8>>,
 }
@@ -233,12 +236,85 @@ pub struct ListOutputsArgs {
     pub basket: String,
     pub tags: Option<Vec<String>>,
     pub tag_query_mode: Option<String>,
+    /// `"locking scripts"` or `"entire transactions"`.
     pub include: Option<String>,
     pub include_custom_instructions: Option<bool>,
     pub include_tags: Option<bool>,
     pub include_labels: Option<bool>,
     pub limit: Option<u32>,
     pub offset: Option<i32>,
+    // The members below come last, so a positional request keeps its places.
+    /// The reference's switch for `include: "locking scripts"`.
+    #[serde(default)]
+    pub include_locking_scripts: Option<bool>,
+    /// The reference's switch for `include: "entire transactions"`.
+    #[serde(default)]
+    pub include_transactions: Option<bool>,
+    /// Transactions the caller holds: where one is an ancestor in the
+    /// answer's bundle it is written by its id alone.
+    #[serde(default)]
+    pub known_txids: Option<Vec<String>>,
+}
+
+/// The form a `listOutputs` answer's transactions are written in, by the
+/// member that asked for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleForm {
+    /// `BEEF`, an array of byte numbers: the reference's client, which sends
+    /// `includeTransactions`.
+    Numbers,
+    /// `BEEF`, and the same bundle as `beef`, one hex text:
+    /// `include: "entire transactions"` alone. `beef` serves the clients on
+    /// bsv-rs 0.8, and goes when the last of them is gone.
+    NumbersAndHexText,
+}
+
+impl ListOutputsArgs {
+    /// `include` is one of its two words or absent, as the reference's
+    /// validator has it (`validationHelpers.ts:1638-1644` at ts-stack 57c5f13).
+    fn check_include(&self) -> Result<()> {
+        match self.include.as_deref() {
+            None | Some("locking scripts" | "entire transactions") => Ok(()),
+            Some(_) => Err(Error::ValidationError(
+                "The include parameter must be undefined, 'locking scripts', or 'entire transactions'"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Whether each output's locking script is asked for, in either form.
+    pub fn wants_locking_scripts(&self) -> bool {
+        self.include_locking_scripts == Some(true)
+            || self.include.as_deref() == Some("locking scripts")
+    }
+
+    /// The form the outputs' transactions are asked for in, if they are. A
+    /// request that carries both members is the reference's.
+    pub fn bundle_form(&self) -> Option<BundleForm> {
+        if self.include_transactions == Some(true) {
+            Some(BundleForm::Numbers)
+        } else if self.include.as_deref() == Some("entire transactions") {
+            Some(BundleForm::NumbersAndHexText)
+        } else {
+            None
+        }
+    }
+
+    /// `knownTxids` read; one that is no transaction id is refused by name.
+    fn known(&self) -> Result<HashSet<Txid>> {
+        self.known_txids
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(n, txid)| {
+                Txid::from_hex(txid).map_err(|_| {
+                    Error::ValidationError(format!(
+                        "The knownTxids[{n}] parameter must be a transaction id of 64 hex digits"
+                    ))
+                })
+            })
+            .collect()
+    }
 }
 
 fn default_basket() -> String {
@@ -308,8 +384,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let include_custom_instructions = args.include_custom_instructions.unwrap_or(false);
         let include_tags = args.include_tags.unwrap_or(false);
         let include_labels = args.include_labels.unwrap_or(false);
-        let include_locking_scripts = args.include.as_deref() == Some("locking scripts");
-        let include_transactions = args.include.as_deref() == Some("entire transactions");
+        args.check_include()?;
+        let include_locking_scripts = args.wants_locking_scripts();
+        let include_transactions = args.bundle_form().is_some();
+        let known_txids = args.known()?;
 
         // Find basket ID
         let basket_id: Option<i64> = if !args.basket.is_empty() {
@@ -357,7 +435,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
 
         // Build main query
-        let (output_rows, total_count) = if tag_ids.is_empty() {
+        let (mut output_rows, total_count) = if tag_ids.is_empty() {
             self.query_outputs_no_tags(
                 user_id,
                 basket_id,
@@ -385,6 +463,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             )
             .await?
         };
+
+        if include_locking_scripts {
+            let scripts = output_rows
+                .iter_mut()
+                .map(|r| (r.output_id.unwrap_or(0.0) as i64, r.locking_script.take()))
+                .collect();
+            let scripts = self.whole_scripts(scripts).await?;
+            for (row, script) in output_rows.iter_mut().zip(scripts) {
+                row.locking_script = script;
+            }
+        }
 
         // Batch-fetch tags and labels to avoid N+1 queries
         let output_ids: Vec<i64> = output_rows
@@ -458,26 +547,33 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             total_count
         };
 
-        // `include: "entire transactions"` — build ONE aggregate BEEF covering
+        // The transactions asked for: build ONE aggregate BEEF covering
         // every distinct subject txid in the returned page plus full ancestry
         // (mirrors wallet-toolbox `listOutputsKnex`). Subject txids enter the
         // BFS walk at depth 0, so an unresolvable wallet-owned output txid is
         // a hard error (strict — same semantics as createAction's input BEEF).
-        let beef = if include_transactions {
-            let mut distinct_txids: Vec<String> = Vec::new();
-            for output in &outputs {
-                let txid = &output.outpoint.txid;
-                // Defensive: a NULL txid row is already tolerated above (it
-                // serializes with an empty outpoint.txid); there is no tx for
-                // the BEEF to cover, so skip it rather than hard-error.
-                if !txid.is_empty() && !distinct_txids.iter().any(|t| t == txid) {
-                    distinct_txids.push(txid.clone());
+        let beef =
+            if include_transactions {
+                let mut distinct_txids: Vec<String> = Vec::new();
+                for output in &outputs {
+                    let txid = &output.outpoint.txid;
+                    // Defensive: a NULL txid row is already tolerated above (it
+                    // serializes with an empty outpoint.txid); there is no tx for
+                    // the BEEF to cover, so skip it rather than hard-error.
+                    if !txid.is_empty() && !distinct_txids.iter().any(|t| t == txid) {
+                        distinct_txids.push(txid.clone());
+                    }
                 }
-            }
-            self.build_input_beef(&distinct_txids).await?
-        } else {
-            None
-        };
+                let whole = self.build_input_beef(&distinct_txids, &[]).await?;
+                match whole {
+                    Some(whole) if !known_txids.is_empty() => Some(
+                        super::known_txids::by_id_alone(&whole, &distinct_txids, &known_txids)?,
+                    ),
+                    whole => whole,
+                }
+            } else {
+                None
+            };
 
         Ok(ListOutputsResult {
             total_outputs,
@@ -1114,10 +1210,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         if transaction_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows: Vec<ActionOutputRow> = fetch_all_chunked(self.db, transaction_ids, |n| {
+        let mut rows: Vec<ActionOutputRow> = fetch_all_chunked(self.db, transaction_ids, |n| {
             action_outputs_sql(n, include_locking_scripts)
         })
         .await?;
+        if include_locking_scripts {
+            let scripts = rows
+                .iter_mut()
+                .map(|r| (r.output_id.unwrap_or(0.0) as i64, r.locking_script.take()))
+                .collect();
+            let scripts = self.whole_scripts(scripts).await?;
+            for (row, script) in rows.iter_mut().zip(scripts) {
+                row.locking_script = script;
+            }
+        }
         let output_ids: Vec<i64> = rows
             .iter()
             .map(|r| r.output_id.map(|v| v as i64).unwrap_or(0))

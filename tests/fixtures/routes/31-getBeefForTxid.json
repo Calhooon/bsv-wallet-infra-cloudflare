@@ -23,14 +23,19 @@
     "contentType": null,
     "allowOrigin": null,
     "body": {
+      "error": {
+        "code": -32602,
+        "data": {
+          "code": "ERR_BEEF_UNVERIFIED",
+          "txid": "bba637f5b05332d7279c0cb69e9daec3c3a7954dbd3018696274a15331d27db4"
+        },
+        "isError": true,
+        "message": "getBeefForTxid: the transactions bba637f5b05332d7279c0cb69e9daec3c3a7954dbd3018696274a15331d27db4 rests on do not verify back to proofs here (InputNamesNoElement)",
+        "name": "WERR_INVALID_PARAMETER",
+        "parameter": "txid"
+      },
       "id": 13,
-      "jsonrpc": "2.0",
-      "result": {
-        "merklePath": null,
-        "proven": false,
-        "rawTx": "0100000001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0000000000ffffffff01e803000000000000015100000000",
-        "txid": "bba637f5b05332d7279c0cb69e9daec3c3a7954dbd3018696274a15331d27db4"
-      }
+      "jsonrpc": "2.0"
     }
   }
 }

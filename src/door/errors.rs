@@ -32,11 +32,15 @@ pub fn public_parts(e: &Error) -> (i32, String) {
 /// The JSON-RPC error answer of the call `id` failing with `e`; a collapsed
 /// fault is logged with its own text. A payment over the budget carries
 /// `data`: the code `ERR_PAYMENT_SIZE`, the `budget` and the `size` where known;
-/// a `Refused` refusal carries its own `data`.
+/// a `Refused` refusal carries its own `data`. An answer known to pass the
+/// response bound is the bound's own refusal.
 pub fn rpc_error(id: Value, e: &Error) -> Value {
     #[cfg(target_arch = "wasm32")]
     if matches!(e, Error::DatabaseError(_) | Error::InternalError(_)) {
         worker::console_error!("rpc fault (collapsed on the wire): {e}");
+    }
+    if super::bounds::is_response_size(e) {
+        return super::bounds::response_size_refusal(&id);
     }
     let (code, message) = public_parts(e);
     let mut answer = JsonRpcError::new(id, code, message);
@@ -52,7 +56,9 @@ pub fn rpc_error(id: Value, e: &Error) -> Value {
 
 /// The argument a refusal names, as the reference names it in
 /// `WERR_INVALID_PARAMETER`: the outpoint of an unavailable input
-/// (`createAction.ts:1062-1065` at ts-stack 57c5f13), `tx` for a payment the
+/// (`createAction.ts:1062-1065` at ts-stack 57c5f13), `noSendChange outpoint`
+/// for a coin named there (`:1140, 1145`), `txid` for a held transaction whose
+/// bundle does not verify here, `tx` for a payment the
 /// network refused, one over the payment figure, or one whose spend the node's
 /// word refuses (a script, a lock time not passed, a coinbase not matured) or
 /// this server did not judge.
@@ -61,6 +67,8 @@ fn parameter_of(e: &Error) -> Option<String> {
         Error::PaymentSize { .. } => Some("tx".to_string()),
         Error::Refused { data, .. } => match data["code"].as_str() {
             Some("ERR_INPUT_UNAVAILABLE") => data["outpoint"].as_str().map(str::to_string),
+            Some("ERR_BEEF_UNVERIFIED") => Some("txid".to_string()),
+            Some("ERR_NO_SEND_CHANGE") => Some("noSendChange outpoint".to_string()),
             Some(
                 "ERR_TX_REFUSED"
                 | "ERR_SPEND_REFUSED"

@@ -5,12 +5,14 @@ pub mod beef_verification;
 pub mod certificates;
 pub mod create_action;
 pub mod internalize_action;
+mod known_txids;
 pub mod process_action;
 pub mod proven_tx_reqs;
 pub mod readers;
 pub mod relinquish_output;
 pub mod reserve_outputs;
 pub mod tracker_rule;
+mod whole_scripts;
 pub mod writers;
 
 #[cfg(test)]

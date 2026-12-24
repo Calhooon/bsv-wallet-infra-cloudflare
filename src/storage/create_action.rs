@@ -13,21 +13,24 @@
 
 use crate::d1::Query;
 use crate::error::{Error, Result};
+use crate::rests_on::{proven_proofs_sql, Cut, ProvenTxProofRow};
 use crate::storage::internalize_action::generate_reference;
 use crate::types::{
     StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
     StorageProvidedBy,
 };
 use bsv_sdk::transaction::{Beef, MerklePath, Txid};
-use bsv_sdk::wallet::CreateActionArgs;
+use bsv_sdk::wallet::{CreateActionArgs, CreateActionInput, Outpoint};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::StorageD1;
 
 /// `getBeefForTxid`'s answer: the transaction and its BRC-74 merkle path as
-/// stored, each a hex text, and whether it is proven.
+/// stored, each a hex text, and whether it is proven. For a transaction with
+/// no proof, `beef` is the bundle it rests on, itself among it, back to
+/// proofs: a BEEF as one hex text. Absent for a proven one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BeefForTxid {
@@ -35,7 +38,13 @@ pub struct BeefForTxid {
     pub raw_tx: String,
     pub merkle_path: Option<String>,
     pub proven: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beef: Option<String>,
 }
+
+/// The `data.code` of a held transaction whose bundle does not reach proofs
+/// here, or does not verify.
+pub(crate) const BEEF_UNVERIFIED_CODE: &str = "ERR_BEEF_UNVERIFIED";
 
 // =============================================================================
 // Constants
@@ -115,23 +124,6 @@ struct ProvenTxReqInputBeefRow {
     input_beef_hex: Option<String>,
 }
 
-/// The proofs `proven_txs` holds for `n` txids, a slice of a stored BEEF's
-/// unproven transactions.
-pub(crate) fn proven_proofs_sql(n: usize) -> String {
-    format!(
-        "SELECT proven_tx_id, txid, hex(merkle_path) as merkle_path_hex \
-         FROM proven_txs WHERE txid IN ({})",
-        crate::d1::chunks::placeholders(n)
-    )
-}
-
-#[derive(Debug, Deserialize)]
-struct ProvenTxProofRow {
-    proven_tx_id: Option<f64>,
-    txid: Option<String>,
-    merkle_path_hex: Option<String>,
-}
-
 /// Shared tx+proof data returned by `get_tx_with_proof`.
 ///
 /// Matches the reference `BeefTxData` struct — a raw tx and an optional
@@ -149,7 +141,6 @@ struct BeefTxData {
 
 #[derive(Debug, Clone)]
 struct AllocatedInput {
-    #[allow(dead_code)]
     output_id: i64,
     satoshis: u64,
     txid: String,
@@ -158,6 +149,23 @@ struct AllocatedInput {
     derivation_prefix: Option<String>,
     derivation_suffix: Option<String>,
     sender_identity_key: Option<String>,
+}
+
+impl AllocatedInput {
+    /// The input a locked row makes, its locking script as the row gives it:
+    /// empty for one the bucket keeps, until `whole_input_scripts`.
+    fn of(row: UtxoRow) -> Self {
+        Self {
+            output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
+            satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
+            txid: row.txid.unwrap_or_default(),
+            vout: row.vout.map(|v| v as u32).unwrap_or(0),
+            locking_script_hex: row.locking_script.unwrap_or_default(),
+            derivation_prefix: row.derivation_prefix,
+            derivation_suffix: row.derivation_suffix,
+            sender_identity_key: row.sender_identity_key,
+        }
+    }
 }
 
 // =============================================================================
@@ -185,6 +193,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let version = args.version.unwrap_or(1);
         let lock_time = args.lock_time.unwrap_or(0);
         let is_no_send = options.no_send.unwrap_or(false);
+        // The unlocking script length counted, and answered, for each input:
+        // a named input's as given, `P2PKH_UNLOCK_LEN` for one given none and
+        // for each coin added below.
+        let named_unlocks: Vec<u64> = user_inputs
+            .iter()
+            .map(|i| {
+                i.unlocking_script_length
+                    .map_or(P2PKH_UNLOCK_LEN, u64::from)
+            })
+            .collect();
 
         if outputs.is_empty() {
             return Err(Error::ValidationError(
@@ -220,7 +238,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
             if all_found {
                 let total_output_sats: u64 = outputs.iter().map(|o| o.satoshis).sum();
-                let est_size = estimate_tx_size(user_inputs.len(), outputs.len() + 1, &outputs);
+                let est_size = estimated_size(&named_unlocks, outputs.len() + 1, &outputs);
                 let est_fee = ceiling_div(est_size * FEE_RATE, 1000);
                 if named_sats < total_output_sats + est_fee {
                     return Err(named_inputs_short(named_sats, total_output_sats, est_fee));
@@ -233,6 +251,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // =====================================================================
         let basket = self.find_or_create_default_basket(user_id).await?;
         let basket_id = basket.basket_id;
+
+        // `options.noSendChange`, read of an action that is not sent, as the
+        // reference reads it (`createAction.ts:1118-1156` at ts-stack
+        // 57c5f13); refused before the action's record is written.
+        let mut no_send_change = match &options.no_send_change {
+            Some(named) if is_no_send && !named.is_empty() => {
+                self.no_send_change_coins(user_id, basket_id, named, &user_inputs)
+                    .await?
+            }
+            _ => Vec::new(),
+        };
 
         // =====================================================================
         // Step 3: Generate reference and derivation prefix
@@ -310,7 +339,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 let vout_val: i64 = txid_hex[dot + 1..].parse().unwrap_or(0);
 
                 let rows: Vec<UtxoRow> = Query::new(
-                    r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?
+                    r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?,
+                                          spending_description = ?
                        WHERE output_id = (
                            SELECT o.output_id FROM outputs o
                            JOIN transactions t ON o.transaction_id = t.transaction_id
@@ -325,6 +355,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 )
                 .bind(tx_id)
                 .bind(now)
+                .bind(ui.input_description.as_str())
                 .bind(user_id)
                 .bind(txid_str)
                 .bind(vout_val)
@@ -333,16 +364,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
                 match rows.into_iter().next() {
                     Some(row) => {
-                        let ci = AllocatedInput {
-                            output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
-                            satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
-                            txid: row.txid.unwrap_or_default(),
-                            vout: row.vout.map(|v| v as u32).unwrap_or(0),
-                            locking_script_hex: row.locking_script.unwrap_or_default(),
-                            derivation_prefix: row.derivation_prefix,
-                            derivation_suffix: row.derivation_suffix,
-                            sender_identity_key: row.sender_identity_key,
-                        };
+                        let ci = AllocatedInput::of(row);
                         input_txids.push(ci.txid.clone());
                         allocated_inputs.push(ci);
                     }
@@ -374,12 +396,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
 
             // =====================================================================
-            // Step 7b: Auto-select more inputs if needed to cover outputs + fees
+            // Step 7b: Add inputs while the outputs + fees are not covered: the
+            // coins `options.noSendChange` names, the last named first (the
+            // reference's order, `createAction.ts:1346-1355` at ts-stack
+            // 57c5f13), then the server's own selection
             // =====================================================================
+            let mut unlocks = named_unlocks;
             loop {
-                let n_inputs = allocated_inputs.len();
                 let n_outputs = outputs.len() + 1; // +1 for change output
-                let est_size = estimate_tx_size(n_inputs, n_outputs, &outputs);
+                let est_size = estimated_size(&unlocks, n_outputs, &outputs);
                 let est_fee = ceiling_div(est_size * FEE_RATE, 1000);
 
                 let total_available: u64 = allocated_inputs.iter().map(|i| i.satoshis).sum();
@@ -400,14 +425,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
                 // Need more — select the best-fit change UTXO
                 let target = total_output_sats + est_fee - total_available;
-                let allocated = self
-                    .allocate_change_input(user_id, basket_id, tx_id, target)
-                    .await?;
+                let allocated = match no_send_change.pop() {
+                    Some(coin) => Some(self.claim_no_send_change(user_id, tx_id, coin).await?),
+                    None => {
+                        self.allocate_change_input(user_id, basket_id, tx_id, target)
+                            .await?
+                    }
+                };
 
                 match allocated {
                     Some(ci) => {
                         input_txids.push(ci.txid.clone());
                         allocated_inputs.push(ci);
+                        unlocks.push(P2PKH_UNLOCK_LEN);
                     }
                     None => {
                         // No more UTXOs available — fail (abort handled by outer match)
@@ -418,6 +448,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     }
                 }
             }
+            self.whole_input_scripts(&mut allocated_inputs).await?;
             bench
                 .borrow_mut()
                 .lap_with("allocate_inputs", allocated_inputs.len());
@@ -425,9 +456,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // =====================================================================
             // Step 8: Final fee and change calculation
             // =====================================================================
-            let n_inputs = allocated_inputs.len();
             let n_outputs = outputs.len() + 1; // +1 for change
-            let final_size = estimate_tx_size(n_inputs, n_outputs, &outputs);
+            let final_size = estimated_size(&unlocks, n_outputs, &outputs);
             let final_fee = ceiling_div(final_size * FEE_RATE, 1000);
 
             let total_available: u64 = allocated_inputs.iter().map(|i| i.satoshis).sum();
@@ -639,7 +669,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // =====================================================================
             let mut result_inputs: Vec<StorageCreateTransactionInput> = Vec::new();
 
-            for (i, ci) in allocated_inputs.iter().enumerate() {
+            // The named inputs come first, in the caller's order.
+            for (i, (ci, unlock)) in allocated_inputs.iter().zip(&unlocks).enumerate() {
                 result_inputs.push(StorageCreateTransactionInput {
                     vin: i as u32,
                     source_txid: ci.txid.clone(),
@@ -647,10 +678,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     source_satoshis: ci.satoshis,
                     source_locking_script: ci.locking_script_hex.clone(),
                     source_transaction: None,
-                    unlocking_script_length: P2PKH_UNLOCK_LEN as u32,
+                    unlocking_script_length: *unlock as u32,
                     provided_by: StorageProvidedBy::Storage,
                     input_type: "P2PKH".to_string(),
-                    spending_description: None,
+                    spending_description: user_inputs
+                        .get(i)
+                        .map(|named| named.input_description.clone())
+                        .filter(|description| !description.is_empty()),
                     derivation_prefix: ci.derivation_prefix.clone(),
                     derivation_suffix: ci.derivation_suffix.clone(),
                     sender_identity_key: ci.sender_identity_key.clone(),
@@ -661,7 +695,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // =====================================================================
             // Step 12: Build input BEEF (ancestor proof chain)
             // =====================================================================
-            let input_beef = self.build_input_beef(&input_txids).await?;
+            let spends: Vec<crate::rests_on::Outpoint> = allocated_inputs
+                .iter()
+                .filter_map(|ci| Some((Txid::from_hex(&ci.txid).ok()?, ci.vout)))
+                .collect();
+            let input_beef = self.build_input_beef(&input_txids, &spends).await?;
             bench.borrow_mut().lap_with("build_beef", input_txids.len());
 
             // Store input BEEF on the transaction record.
@@ -764,7 +802,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // automatic release path; no cron needed). Explicitly-named inputs
         // (step 7a) bypass this gate — see the comment there.
         let rows: Vec<UtxoRow> = Query::new(
-            r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?
+            r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?,
+                                  spending_description = NULL
                WHERE output_id = (
                    SELECT o.output_id
                    FROM outputs o
@@ -793,18 +832,71 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         .fetch_all(self.db)
         .await?;
 
+        // None: no available UTXOs.
+        Ok(rows.into_iter().next().map(AllocatedInput::of))
+    }
+
+    /// The locking script of every input of the action, whole: those the
+    /// bucket keeps are read from there, all of them held to the response
+    /// bound together before the first is read ([`Self::whole_scripts`]).
+    async fn whole_input_scripts(&self, inputs: &mut [AllocatedInput]) -> Result<()> {
+        let scripts = inputs
+            .iter_mut()
+            .map(|i| (i.output_id, Some(std::mem::take(&mut i.locking_script_hex))))
+            .collect();
+        for (input, script) in inputs.iter_mut().zip(self.whole_scripts(scripts).await?) {
+            input.locking_script_hex = script.unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// The coins `options.noSendChange` names, in its order, each held to the
+    /// reference's conditions ([`NO_SEND_CHANGE_SQL`]) and named once: not
+    /// twice there, nor there and in `inputs`. Nothing is written.
+    async fn no_send_change_coins(
+        &self,
+        user_id: i64,
+        basket_id: i64,
+        named: &[Outpoint],
+        inputs: &[CreateActionInput],
+    ) -> Result<Vec<NoSendCoin>> {
+        let txids: Vec<serde_json::Value> =
+            named.iter().map(|o| o.txid.to_string().into()).collect();
+        let rows: Vec<NoSendChangeRow> = Query::new(NO_SEND_CHANGE_SQL)
+            .bind(user_id)
+            .bind(basket_id)
+            .bind(serde_json::Value::Array(txids).to_string())
+            .fetch_all(self.db)
+            .await?;
+        let inputs: Vec<String> = inputs.iter().map(|i| i.outpoint.to_string()).collect();
+        let named: Vec<String> = named.iter().map(Outpoint::to_string).collect();
+        judge_no_send_change(&named, &inputs, rows)
+    }
+
+    /// Lock one coin of `options.noSendChange` for the action, its conditions
+    /// held again by the statement that locks it. One taken since it was
+    /// judged is refused as the reference refuses it
+    /// (`createAction.ts:1699-1701` at ts-stack 57c5f13).
+    async fn claim_no_send_change(
+        &self,
+        user_id: i64,
+        tx_id: i64,
+        coin: NoSendCoin,
+    ) -> Result<AllocatedInput> {
+        let rows: Vec<UtxoRow> = Query::new(CLAIM_NO_SEND_CHANGE_SQL)
+            .bind(tx_id)
+            .bind(Utc::now())
+            .bind(coin.output_id)
+            .bind(user_id)
+            .fetch_all(self.db)
+            .await?;
         match rows.into_iter().next() {
-            Some(row) => Ok(Some(AllocatedInput {
-                output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
-                satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
-                txid: row.txid.unwrap_or_default(),
-                vout: row.vout.map(|v| v as u32).unwrap_or(0),
-                locking_script_hex: row.locking_script.unwrap_or_default(),
-                derivation_prefix: row.derivation_prefix,
-                derivation_suffix: row.derivation_suffix,
-                sender_identity_key: row.sender_identity_key,
-            })),
-            None => Ok(None), // No available UTXOs
+            Some(row) => Ok(AllocatedInput::of(row)),
+            None => Err(no_send_change_refused(
+                &coin.outpoint,
+                "taken",
+                "outputs that remain spendable during action planning",
+            )),
         }
     }
 
@@ -911,8 +1003,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// R2 blob fallback), so a consumer can anchor a minimal Atomic BEEF
     /// without rebuilding ancestry from an overlay. A transaction with its
     /// proof is public chain data, answered to every user; one with no proof
-    /// is answered only to a user who holds it. No network fallback: this
-    /// reports what the wallet KNOWS; absence is an honest answer, not a
+    /// is answered only to a user who holds it, with the bundle it rests on
+    /// ([`Self::bundle_of_held`]). The transaction itself is what the wallet
+    /// KNOWS, never asked of the network: absence is an honest answer, not a
     /// trigger for side effects.
     pub(crate) async fn get_beef_for_txid(
         &self,
@@ -936,17 +1029,72 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 return Ok(None);
             }
         }
+        let beef = match data.merkle_path {
+            Some(_) => None,
+            None => Some(self.bundle_of_held(txid, data.raw_tx.len()).await?),
+        };
         Ok(Some(BeefForTxid {
             txid: txid.to_string(),
             raw_tx: hex::encode(&data.raw_tx),
             merkle_path: data.merkle_path.as_ref().map(hex::encode),
             proven: data.merkle_path.is_some(),
+            beef: beef.map(hex::encode),
         }))
     }
 
-    pub(crate) async fn build_input_beef(&self, input_txids: &[String]) -> Result<Option<Vec<u8>>> {
+    /// The bundle a held transaction with no proof rests on, as the walk of
+    /// `createAction`'s input BEEF builds it ([`Self::build_input_beef`]) from
+    /// the transaction itself. Answered only when the library's own check of
+    /// the whole passes; where the walk does not reach proofs (an ancestor
+    /// neither held here nor found on the network, or deeper than
+    /// `MAX_BEEF_DEPTH`), the call is refused by name, and where a root on the
+    /// way had no answer it is no verdict; as the reference's
+    /// `getBeefForTransaction` throws (`getBeefForTransaction.ts:447-448,
+    /// 472-473` at ts-stack 57c5f13). One whose answer would pass the
+    /// response bound is that bound's own refusal.
+    async fn bundle_of_held(&self, txid: &str, raw_len: usize) -> Result<Vec<u8>> {
+        let (whole, unanswered) = match self.bundle_of(&[txid.to_string()], &[]).await {
+            Ok((Some(whole), unanswered)) => (whole, unanswered),
+            Ok((None, _)) => return Err(beef_unverified(txid, "the bundle is empty")),
+            Err(Error::ValidationError(why)) => return Err(beef_unverified(txid, &why)),
+            // No answer from the header service among them: no verdict.
+            Err(e) => return Err(e),
+        };
+        Beef::from_binary(&whole)
+            .map_err(|e| Error::InternalError(format!("BEEF: could not be read back: {e}")))?
+            .verify_structure()
+            .map_err(|kind| match &unanswered {
+                Some(silence) => no_answer(silence),
+                None => beef_unverified(txid, &format!("{kind:?}")),
+            })?;
+        if (whole.len() + raw_len) as u64 * 2 > crate::door::bounds::MAX_RESPONSE_BYTES {
+            return Err(crate::door::bounds::response_size_error());
+        }
+        Ok(whole)
+    }
+
+    /// The BEEF of what `input_txids` rest on, each of them by its bytes: what
+    /// `createAction` answers and stores for an action that will spend the
+    /// outputs `spends` of them, and the bundle a list or a held transaction
+    /// is answered with. Cut before it is checked ([`crate::rests_on::cut`]).
+    pub(crate) async fn build_input_beef(
+        &self,
+        input_txids: &[String],
+        spends: &[crate::rests_on::Outpoint],
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(self.bundle_of(input_txids, spends).await?.0)
+    }
+
+    /// [`Self::build_input_beef`], and beside it why a stored BEEF was left
+    /// out of the walk with no answer on its roots, where one was: a bundle
+    /// that lacks something for that is no verdict on it.
+    async fn bundle_of(
+        &self,
+        input_txids: &[String],
+        spends: &[crate::rests_on::Outpoint],
+    ) -> Result<(Option<Vec<u8>>, Option<String>)> {
         if input_txids.is_empty() {
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let mut pending_txids: Vec<(String, usize)> = Vec::new();
@@ -961,7 +1109,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let mut beef = Beef::new();
 
         let mut bench = crate::bench::BenchTimer::new("build_input_beef");
-        self.beef_bfs_walk(&mut beef, &mut pending_txids, &mut processed_txids)
+        let unanswered = self
+            .beef_bfs_walk(&mut beef, &mut pending_txids, &mut processed_txids)
             .await?;
         bench.lap_with("bfs_walk", beef.txs().len());
 
@@ -1015,6 +1164,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             beef.bumps().len()
         );
         bench.lap("bump_repair");
+
+        // Only what the inputs rest on is checked, answered and stored.
+        let subjects: Vec<Txid> = input_txids
+            .iter()
+            .filter_map(|txid| Txid::from_hex(txid).ok())
+            .collect();
+        let whole = beef.txs().len();
+        let cut = crate::rests_on::cut(&mut beef, &subjects, spends);
+        if cut != Cut::Exact {
+            worker::console_log!("BEEF: {:?}: {} of {} txs", cut, beef.txs().len(), whole);
+        }
+        bench.lap("cut");
 
         // ChainTracker verification — match reference lines 2012-2053, but gated
         // on `beef_verification_mode` so operators can relax in degraded chain
@@ -1163,6 +1324,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             "BEEF (log_only): invalid — {} — returning anyway",
                             summary
                         );
+                    } else if let Some(silence) = &unanswered {
+                        return Err(no_answer(silence));
                     } else {
                         return Err(Error::ValidationError(format!(
                             "inputBEEF: BEEF structure is invalid ({})",
@@ -1176,6 +1339,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 use crate::services::chaintracker::HeaderService;
                 let ct_loop_start = js_sys::Date::now();
                 let ct_root_count = validation.roots.len();
+                let heights: Vec<u32> = beef.bumps().iter().map(|b| b.block_height).collect();
+                provider.gather(&heights).await;
                 for (height, root) in &validation.roots {
                     let _root_t0 = js_sys::Date::now();
                     let r = provider.is_valid_root_for_height(root, *height).await;
@@ -1206,10 +1371,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                                     height, e
                                 );
                             } else {
-                                return Err(Error::ValidationError(format!(
-                                    "inputBEEF: failed to verify merkle root at height {}: {}",
-                                    height, e
-                                )));
+                                return Err(no_answer(&format!("height {height}: {e}")));
                             }
                         }
                     }
@@ -1238,11 +1400,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             beef_bytes.len()
         );
         bench.done();
-        if beef_bytes.len() <= 4 {
-            Ok(None)
-        } else {
-            Ok(Some(beef_bytes))
-        }
+        let built = (beef_bytes.len() > 4).then_some(beef_bytes);
+        Ok((built, unanswered))
     }
 
     /// Shared BFS ancestor walk for BEEF construction.
@@ -1254,12 +1413,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// 3. If still no hit, try network fallback
     /// 4. Merge tx + bump. If no bump, enqueue input source txids at depth+1.
     /// 5. Direct input (depth 0) miss → hard error. Ancestor miss → warn.
+    ///
+    /// Answers why a stored BEEF was left out with no answer on its roots, the
+    /// last time one was.
     async fn beef_bfs_walk(
         &self,
         beef: &mut Beef,
         pending_txids: &mut Vec<(String, usize)>,
         processed_txids: &mut HashSet<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
+        let mut unanswered = None;
         while let Some((txid, depth)) = pending_txids.first().cloned() {
             pending_txids.remove(0);
 
@@ -1281,6 +1444,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if held(beef, &txid) {
                 continue;
             }
+            // Given by its id alone so far: the store's bytes take the id's
+            // place, and where the store has none the id stays.
+            let by_id = named(beef, &txid);
 
             // Tier 1-3: unified local lookup (proven_txs → transactions → proven_tx_reqs)
             let tx_data_opt = self.get_tx_with_proof(&txid).await?;
@@ -1297,9 +1463,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 if let Some(mut stored_beef) = self.get_stored_beef(&txid).await? {
                     self.compact_stored_beef(&mut stored_beef).await?;
 
-                    let stored_valid = self
+                    let stored_valid = match self
                         .validate_stored_beef_against_tracker(&mut stored_beef, &txid)
-                        .await;
+                        .await
+                    {
+                        Ok(valid) => valid,
+                        Err(silence) => {
+                            unanswered = Some(silence);
+                            false
+                        }
+                    };
 
                     if stored_valid {
                         // A stored BEEF the library will not merge is left
@@ -1307,7 +1480,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         // lookup below goes on as if none were stored.
                         match beef.merge_beef(&stored_beef) {
                             Ok(()) => {
-                                for beef_tx in stored_beef.txs() {
+                                // One the stored BEEF gives by its id alone
+                                // is still looked up in its turn.
+                                for beef_tx in
+                                    stored_beef.txs().iter().filter(|t| !t.is_txid_only())
+                                {
                                     processed_txids.insert(beef_tx.txid().to_string());
                                 }
                             }
@@ -1325,7 +1502,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
 
             // Network fallback — only when local returned nothing.
-            let tx_data_opt = if tx_data_opt.is_none() {
+            let tx_data_opt = if tx_data_opt.is_none() && by_id {
+                continue;
+            } else if tx_data_opt.is_none() {
                 self.try_network_fallback(&txid).await?
             } else {
                 tx_data_opt
@@ -1368,7 +1547,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     continue;
                 }
 
-                if bump_index.is_none() {
+                let proven = Txid::from_hex(&txid)
+                    .ok()
+                    .and_then(|t| beef.find_txid(t))
+                    .is_some_and(|t| t.has_proof());
+                if !proven {
                     // No proof — recurse into input ancestors.
                     for input_txid in parse_input_txids(&tx_data.raw_tx) {
                         if !processed_txids.contains(&input_txid)
@@ -1393,7 +1576,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
-        Ok(())
+        Ok(unanswered)
     }
 
     /// Unified tx+proof lookup across the three local tables.
@@ -1405,6 +1588,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// ancestors >4KB were previously dropped silently.
     async fn get_tx_with_proof(&self, txid: &str) -> Result<Option<BeefTxData>> {
         let store = crate::r2::BlobStore::new(self.blobs);
+        // The proof of a proven row whose bytes are not there: it goes with
+        // the bytes a later tier holds.
+        let mut held_proof: Option<Vec<u8>> = None;
 
         // -- Tier 1: proven_txs --
         let row: Option<ProvenTxLookupRow> = Query::new(
@@ -1438,6 +1624,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }));
             }
             // raw_tx unexpectedly missing — fall through to next tier.
+            held_proof = merkle_path;
         }
 
         // -- Tier 2: transactions --
@@ -1472,14 +1659,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
             if let Some(beef_bytes) = &input_beef {
                 if let Some(found) = entry_of_stored_beef(beef_bytes, txid) {
-                    return Ok(Some(found));
+                    return Ok(Some(BeefTxData {
+                        merkle_path: held_proof.or(found.merkle_path),
+                        ..found
+                    }));
                 }
             }
 
             if let Some(raw_tx_bytes) = raw_tx {
                 return Ok(Some(BeefTxData {
                     raw_tx: raw_tx_bytes,
-                    merkle_path: None,
+                    merkle_path: held_proof,
                 }));
             }
         }
@@ -1516,14 +1706,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
             if let Some(beef_bytes) = &input_beef {
                 if let Some(found) = entry_of_stored_beef(beef_bytes, txid) {
-                    return Ok(Some(found));
+                    return Ok(Some(BeefTxData {
+                        merkle_path: held_proof.or(found.merkle_path),
+                        ..found
+                    }));
                 }
             }
 
             if let Some(raw_tx_bytes) = raw_tx {
                 return Ok(Some(BeefTxData {
                     raw_tx: raw_tx_bytes,
-                    merkle_path: None,
+                    merkle_path: held_proof,
                 }));
             }
         }
@@ -1647,10 +1840,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// `true` if safe to merge (no bumps, no tracker, or all roots validated);
     /// `false` on any structural or root-mismatch failure (caller falls through
     /// to individual lookup + network fallback). Never hard-errors — stored BEEFs
-    /// can be stale across reorgs and we want graceful degradation.
-    async fn validate_stored_beef_against_tracker(&self, beef: &mut Beef, txid: &str) -> bool {
+    /// can be stale across reorgs and we want graceful degradation. `Err` is why
+    /// no root was denied and one had no answer: the caller falls through too,
+    /// and knows what it lacks for that is not the bundle's fault.
+    async fn validate_stored_beef_against_tracker(
+        &self,
+        beef: &mut Beef,
+        txid: &str,
+    ) -> std::result::Result<bool, String> {
         if beef.bumps().is_empty() {
-            return true;
+            return Ok(true);
         }
 
         // Skip mode → never discard stored BEEFs due to tracker mismatch.
@@ -1658,12 +1857,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             self.beef_verification_mode,
             crate::types::BeefVerificationMode::Skip
         ) {
-            return true;
+            return Ok(true);
         }
 
         let provider = match self.header_provider {
             Some(p) => p,
-            None => return true,
+            None => return Ok(true),
         };
 
         let validation = beef.verify_valid(true);
@@ -1672,10 +1871,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 "BEEF: stored BEEF for {} is structurally invalid — discarding, falling through",
                 txid
             );
-            return false;
+            return Ok(false);
         }
 
         use crate::services::chaintracker::HeaderService;
+        let heights: Vec<u32> = beef.bumps().iter().map(|b| b.block_height).collect();
+        provider.gather(&heights).await;
         for (height, root) in &validation.roots {
             match provider.is_valid_root_for_height(root, *height).await {
                 Ok(true) => {}
@@ -1685,7 +1886,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid,
                         height
                     );
-                    return false;
+                    return Ok(false);
                 }
                 Err(e) => {
                     worker::console_log!(
@@ -1694,12 +1895,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         height,
                         e
                     );
-                    return false;
+                    return Err(format!("height {height}: {e}"));
                 }
             }
         }
 
-        true
+        Ok(true)
     }
 
     /// Fetch a missing tx from the network and cache it locally.
@@ -1789,9 +1990,6 @@ async fn decode_blob_with_r2(
     Ok(None)
 }
 
-/// Parse input source txids directly from raw transaction binary.
-/// This avoids Transaction::from_binary which doesn't populate source_txid.
-/// Format: version(4) + varint(vin_count) + [prev_txid(32) + prev_vout(4) + varint(script_len) + script + sequence(4)] ...
 /// The `data.code` of a named input that cannot be used.
 pub(crate) const INPUT_UNAVAILABLE_CODE: &str = "ERR_INPUT_UNAVAILABLE";
 
@@ -1856,6 +2054,121 @@ struct SatsRow {
     satoshis: Option<f64>,
 }
 
+/// The coins an action that is not sent may be given in
+/// `options.noSendChange`: the user's own, spendable and spent by nothing, of
+/// the change basket, worth something, and change the wallet signs for by
+/// BRC-29, as the reference's `isAutoSpendableChangeOutput`
+/// (`managedChange.ts:29-47`) and `validateNoSendChange`
+/// (`createAction.ts:1135-1141` at ts-stack 57c5f13) have it. A payment the
+/// wallet took in is the reference's `purpose: 'change'` and this server's
+/// `receive`. Its transaction is one this server spends from.
+/// Binds: user_id, basket_id, the txids as a JSON array.
+const NO_SEND_CHANGE_SQL: &str = "SELECT o.output_id, o.txid, o.vout FROM outputs o \
+     JOIN transactions t ON o.transaction_id = t.transaction_id \
+     WHERE o.user_id = ? AND o.basket_id = ? \
+       AND o.txid IN (SELECT value FROM json_each(?)) \
+       AND o.spendable = 1 AND o.spent_by IS NULL AND o.satoshis > 0 \
+       AND o.type = 'P2PKH' AND o.change = 1 AND o.provided_by = 'storage' \
+       AND o.purpose IN ('change', 'receive') \
+       AND o.derivation_prefix <> '' AND o.derivation_suffix <> '' \
+       AND t.status IN ('completed', 'unproven', 'nosend', 'sending')";
+
+/// Locks a coin [`NO_SEND_CHANGE_SQL`] gave, while it is still free and its
+/// transaction still one to spend from.
+/// Binds: transaction_id, updated_at, output_id, user_id.
+const CLAIM_NO_SEND_CHANGE_SQL: &str = "UPDATE outputs \
+     SET spendable = 0, spent_by = ?, updated_at = ?, spending_description = NULL \
+     WHERE output_id = ? AND user_id = ? AND spendable = 1 AND spent_by IS NULL \
+       AND transaction_id IN (SELECT transaction_id FROM transactions \
+         WHERE status IN ('completed', 'unproven', 'nosend', 'sending')) \
+     RETURNING output_id, satoshis, txid, vout, hex(locking_script) as locking_script, \
+               derivation_prefix, derivation_suffix, sender_identity_key";
+
+#[derive(Debug, Deserialize)]
+struct NoSendChangeRow {
+    output_id: Option<f64>,
+    txid: Option<String>,
+    vout: Option<f64>,
+}
+
+/// A coin of `options.noSendChange` that holds the conditions.
+#[derive(Debug, PartialEq, Eq)]
+struct NoSendCoin {
+    output_id: i64,
+    outpoint: String,
+}
+
+/// The coins `named`, in its order, from the `rows` that hold the conditions;
+/// the first that does not, or is named again, there or in `inputs`, refused.
+fn judge_no_send_change(
+    named: &[String],
+    inputs: &[String],
+    rows: Vec<NoSendChangeRow>,
+) -> Result<Vec<NoSendCoin>> {
+    let held: HashMap<String, i64> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let outpoint = format!("{}.{}", r.txid?, r.vout? as u32);
+            Some((outpoint, r.output_id? as i64))
+        })
+        .collect();
+    let mut seen: HashSet<&str> = inputs.iter().map(String::as_str).collect();
+    named
+        .iter()
+        .map(|outpoint| {
+            let Some(&output_id) = held.get(outpoint) else {
+                return Err(no_send_change_refused(
+                    outpoint,
+                    "notManagedChange",
+                    "wallet-managed BRC-29 change",
+                ));
+            };
+            if !seen.insert(outpoint) {
+                return Err(no_send_change_refused(
+                    outpoint,
+                    "duplicate",
+                    "unique. Duplicates are not allowed.",
+                ));
+            }
+            Ok(NoSendCoin {
+                output_id,
+                outpoint: outpoint.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The refusal of a coin of `options.noSendChange`: the reference's text, and
+/// the coin and why in `data`.
+fn no_send_change_refused(outpoint: &str, reason: &str, must_be: &str) -> Error {
+    Error::Refused {
+        message: format!("The noSendChange outpoint parameter must be {must_be}"),
+        data: serde_json::json!({
+            "code": "ERR_NO_SEND_CHANGE",
+            "outpoint": outpoint,
+            "reason": reason,
+        }),
+    }
+}
+
+/// The refusal of `getBeefForTxid` for a held transaction whose bundle does
+/// not verify here.
+fn beef_unverified(txid: &str, why: &str) -> Error {
+    Error::Refused {
+        message: format!(
+            "getBeefForTxid: the transactions {txid} rests on do not verify back to proofs here ({why})"
+        ),
+        data: serde_json::json!({ "code": BEEF_UNVERIFIED_CODE, "txid": txid }),
+    }
+}
+
+/// A bundle's root had no answer: no verdict on it.
+fn no_answer(silence: &str) -> Error {
+    Error::InternalError(format!(
+        "inputBEEF: the header service gave no answer ({silence}); present the call again"
+    ))
+}
+
 /// `"<txid>.<vout>"` as step 7a reads it.
 fn split_outpoint(outpoint: &str) -> (String, i64) {
     let dot = outpoint.rfind('.').unwrap_or(0);
@@ -1879,8 +2192,17 @@ fn first_three(ids: &[Txid]) -> Vec<String> {
     ids.iter().take(3).map(|t| t.to_string()).collect()
 }
 
-/// Whether the BEEF holds an entry under `txid`; a text that is no txid names none.
+/// Whether the BEEF holds the bytes of `txid`; a text that is no txid names
+/// none, and an entry of an id alone holds none.
 fn held(beef: &Beef, txid: &str) -> bool {
+    Txid::from_hex(txid)
+        .ok()
+        .and_then(|t| beef.find_txid(t))
+        .is_some_and(|entry| !entry.is_txid_only())
+}
+
+/// Whether the BEEF has an entry under `txid`, its bytes or its id alone.
+fn named(beef: &Beef, txid: &str) -> bool {
     Txid::from_hex(txid)
         .ok()
         .and_then(|t| beef.find_txid(t))
@@ -1900,111 +2222,33 @@ fn entry_of_stored_beef(beef_bytes: &[u8], txid: &str) -> Option<BeefTxData> {
     })
 }
 
+/// The txids of the transactions `raw_tx` spends, one an input.
 fn parse_input_txids(raw_tx: &[u8]) -> Vec<String> {
-    let mut result = Vec::new();
-    if raw_tx.len() < 5 {
-        return result;
-    }
-
-    let mut pos = 4; // skip version
-
-    // Read vin count (varint)
-    let (vin_count, new_pos) = match read_varint_at(raw_tx, pos) {
-        Some(v) => v,
-        None => return result,
-    };
-    pos = new_pos;
-
-    for _ in 0..vin_count {
-        if pos + 36 > raw_tx.len() {
-            break;
-        }
-        // Read 32-byte prev_txid (internal byte order → reverse for display)
-        let mut txid_bytes = [0u8; 32];
-        txid_bytes.copy_from_slice(&raw_tx[pos..pos + 32]);
-        txid_bytes.reverse();
-        let txid_hex = hex::encode(txid_bytes);
-        pos += 32;
-
-        // Skip prev_vout (4 bytes)
-        pos += 4;
-
-        // Skip script (varint length + script bytes)
-        let (script_len, new_pos) = match read_varint_at(raw_tx, pos) {
-            Some(v) => v,
-            None => break,
-        };
-        pos = new_pos + script_len as usize;
-
-        // Skip sequence (4 bytes)
-        pos += 4;
-
-        // Skip coinbase inputs (txid all zeros)
-        if txid_hex != "0000000000000000000000000000000000000000000000000000000000000000" {
-            result.push(txid_hex);
-        }
-    }
-
-    result
-}
-
-/// Read a Bitcoin varint from a byte slice at the given position.
-/// Returns (value, new_position) or None on out-of-bounds.
-fn read_varint_at(data: &[u8], pos: usize) -> Option<(u64, usize)> {
-    if pos >= data.len() {
-        return None;
-    }
-    let first = data[pos];
-    match first {
-        0..=0xfc => Some((first as u64, pos + 1)),
-        0xfd => {
-            if pos + 3 > data.len() {
-                return None;
-            }
-            let val = u16::from_le_bytes([data[pos + 1], data[pos + 2]]);
-            Some((val as u64, pos + 3))
-        }
-        0xfe => {
-            if pos + 5 > data.len() {
-                return None;
-            }
-            let val =
-                u32::from_le_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]]);
-            Some((val as u64, pos + 5))
-        }
-        0xff => {
-            if pos + 9 > data.len() {
-                return None;
-            }
-            let val = u64::from_le_bytes([
-                data[pos + 1],
-                data[pos + 2],
-                data[pos + 3],
-                data[pos + 4],
-                data[pos + 5],
-                data[pos + 6],
-                data[pos + 7],
-                data[pos + 8],
-            ]);
-            Some((val, pos + 9))
-        }
-    }
+    crate::rests_on::outpoints(raw_tx)
+        .into_iter()
+        // A coinbase input spends nothing.
+        .filter(|(prev, _)| !prev.is_null())
+        .map(|(prev, _)| prev.to_string())
+        .collect()
 }
 
 /// Estimate transaction size in bytes.
 ///
-/// Assumes P2PKH inputs (106-byte unlocking scripts) and variable-length outputs.
-fn estimate_tx_size(
-    n_inputs: usize,
+/// An input for each of `unlocks`, the length of its unlocking script, and
+/// variable-length outputs.
+fn estimated_size(
+    unlocks: &[u64],
     n_outputs: usize,
     user_outputs: &[bsv_sdk::wallet::CreateActionOutput],
 ) -> u64 {
     // Fixed: 4 (version) + varint(n_inputs) + varint(n_outputs) + 4 (locktime)
-    let fixed: u64 = 4 + varint_size(n_inputs as u64) + varint_size(n_outputs as u64) + 4;
+    let fixed: u64 = 4 + varint_size(unlocks.len() as u64) + varint_size(n_outputs as u64) + 4;
 
     // Inputs: 32 (txid) + 4 (vout) + varint(script_len) + script_len + 4 (sequence)
-    let input_size: u64 = 32 + 4 + varint_size(P2PKH_UNLOCK_LEN) + P2PKH_UNLOCK_LEN + 4;
-    let inputs_total: u64 = n_inputs as u64 * input_size;
+    let inputs_total: u64 = unlocks
+        .iter()
+        .map(|len| 32 + 4 + varint_size(*len) + len + 4)
+        .sum();
 
     // User outputs: 8 (satoshis) + varint(script_len) + script_len
     let user_outputs_total: u64 = user_outputs
@@ -2023,6 +2267,16 @@ fn estimate_tx_size(
     let change_total = n_change * change_output_size;
 
     fixed + inputs_total + user_outputs_total + change_total
+}
+
+/// [`estimated_size`] of `n_inputs` P2PKH inputs.
+#[cfg(test)]
+fn estimate_tx_size(
+    n_inputs: usize,
+    n_outputs: usize,
+    user_outputs: &[bsv_sdk::wallet::CreateActionOutput],
+) -> u64 {
+    estimated_size(&vec![P2PKH_UNLOCK_LEN; n_inputs], n_outputs, user_outputs)
 }
 
 /// VarInt encoding size.
@@ -2522,96 +2776,6 @@ mod tests {
         // Matches bsv-wallet-toolbox-rs MAX_BEEF_RECURSION_DEPTH (and the TS
         // toolbox). If this ever changes, sync with the reference.
         assert_eq!(MAX_BEEF_DEPTH, 12);
-    }
-
-    // =========================================================================
-    // read_varint_at
-    // =========================================================================
-
-    #[test]
-    fn test_read_varint_at_single_byte() {
-        let data = [42u8];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 42);
-        assert_eq!(new_pos, 1);
-    }
-
-    #[test]
-    fn test_read_varint_at_zero() {
-        let data = [0u8];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 0);
-        assert_eq!(new_pos, 1);
-    }
-
-    #[test]
-    fn test_read_varint_at_max_single_byte() {
-        let data = [0xfcu8];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 0xfc);
-        assert_eq!(new_pos, 1);
-    }
-
-    #[test]
-    fn test_read_varint_at_two_byte() {
-        let data = [0xfdu8, 0x00, 0x01]; // 256
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 256);
-        assert_eq!(new_pos, 3);
-    }
-
-    #[test]
-    fn test_read_varint_at_four_byte() {
-        let data = [0xfeu8, 0x00, 0x00, 0x01, 0x00]; // 65536
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 65536);
-        assert_eq!(new_pos, 5);
-    }
-
-    #[test]
-    fn test_read_varint_at_eight_byte() {
-        let data = [0xffu8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 0x100000000);
-        assert_eq!(new_pos, 9);
-    }
-
-    #[test]
-    fn test_read_varint_at_with_offset() {
-        let data = [0x00, 0x00, 42u8];
-        let (val, new_pos) = read_varint_at(&data, 2).unwrap();
-        assert_eq!(val, 42);
-        assert_eq!(new_pos, 3);
-    }
-
-    #[test]
-    fn test_read_varint_at_out_of_bounds() {
-        let data = [42u8];
-        assert!(read_varint_at(&data, 5).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_empty() {
-        let data: [u8; 0] = [];
-        assert!(read_varint_at(&data, 0).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_truncated_two_byte() {
-        let data = [0xfdu8, 0x00]; // needs 3 bytes, only 2
-        assert!(read_varint_at(&data, 0).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_truncated_four_byte() {
-        let data = [0xfeu8, 0x00, 0x00, 0x01]; // needs 5, only 4
-        assert!(read_varint_at(&data, 0).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_truncated_eight_byte() {
-        let data = [0xffu8, 0x00, 0x00, 0x00, 0x00]; // needs 9, only 5
-        assert!(read_varint_at(&data, 0).is_none());
     }
 
     // =========================================================================

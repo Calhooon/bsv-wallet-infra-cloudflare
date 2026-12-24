@@ -98,7 +98,7 @@ pub(crate) fn parse_spent_response(text: &str) -> std::result::Result<SpentStatu
 /// txs typically span ~10–50 unique blocks, so cache hit rate ≈ 90%+ during
 /// `check_for_proofs`. The cache is cleared via `reset_run_cache()` at the start
 /// of each monitor run (to avoid staleness across reorgs). CF Workers are
-/// single-threaded so `RefCell` is safe — mirrors the `RootCache` pattern in
+/// single-threaded so `RefCell` is safe — mirrors the `RootLedger` pattern in
 /// `chaintracker.rs`.
 pub struct WocProvider {
     /// Per-run cache mapping WoC block hash → full header (height + merkleroot).

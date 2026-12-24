@@ -16,7 +16,8 @@ use crate::error::Error;
 use crate::json_rpc::JsonRpcError;
 use crate::storage::certificates::{InsertCertificateArgs, RelinquishCertificateArgs};
 use crate::storage::readers::{
-    GetAnalyticsSummaryArgs, GetBalanceArgs, ListActionsArgs, ListOutputsArgs,
+    BundleForm, GetAnalyticsSummaryArgs, GetBalanceArgs, ListActionsArgs, ListOutputsArgs,
+    ListOutputsResult, OutputItem,
 };
 use crate::storage::relinquish_output::RelinquishOutputArgs;
 use crate::storage::reserve_outputs::{ReserveOutputsArgs, UnreserveOutputsArgs};
@@ -240,6 +241,48 @@ pub fn user_answer(
 /// integer. Before 0.8.0 it was `{"relinquished": bool}`.
 pub fn relinquish_answer(relinquished: bool) -> Value {
     Value::from(u8::from(relinquished))
+}
+
+/// `listOutputs`'s response. The transactions are `BEEF`, an array of byte
+/// numbers, as the result writes itself; a request that asks for them by
+/// `include` alone is answered the same bundle under `beef` too, one hex text
+/// ([`BundleForm`]).
+pub fn list_outputs_answer(
+    result: &ListOutputsResult,
+    form: Option<BundleForm>,
+    id: &Value,
+) -> Result<String, Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InBothForms<'a> {
+        total_outputs: u32,
+        outputs: &'a [OutputItem],
+        #[serde(rename = "BEEF", skip_serializing_if = "Option::is_none")]
+        numbers: &'a Option<Vec<u8>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        beef: Option<String>,
+    }
+    match form {
+        Some(BundleForm::NumbersAndHexText) => {
+            // Every member named: a member added to the result does not build
+            // until it is answered here too.
+            let ListOutputsResult {
+                total_outputs,
+                outputs,
+                beef,
+            } = result;
+            answer(
+                id,
+                &InBothForms {
+                    total_outputs: *total_outputs,
+                    outputs,
+                    numbers: beef,
+                    beef: beef.as_ref().map(hex::encode),
+                },
+            )
+        }
+        Some(BundleForm::Numbers) | None => answer(id, result),
+    }
 }
 
 /// `createAction`'s answer: the storage's result with each input's script
@@ -514,8 +557,9 @@ async fn handle_list_outputs<
     let (user_id, _auth) = storage.resolve_auth(auth).await?;
     let args_val = extract_args(&params, true);
     let args: ListOutputsArgs = serde_json::from_value(args_val)?;
+    let form = args.bundle_form();
     let result = storage.list_outputs(user_id, args).await?;
-    answer(&id, &result)
+    list_outputs_answer(&result, form, &id)
 }
 
 async fn handle_list_actions<
@@ -685,6 +729,10 @@ pub fn create_action_args(mut args_val: Value) -> Result<CreateActionArgs, Error
         }
         _ => {}
     }
+    let inputs = member_mut(&mut args_val, "inputs", 2).and_then(Value::as_array_mut);
+    for (at, input) in inputs.into_iter().flatten().enumerate() {
+        check_unlocking_script_length(at, input)?;
+    }
     if let Some(options) = member_mut(&mut args_val, "options", 7) {
         for (at_member, member) in [(3, "knownTxids"), (7, "sendWith")] {
             let ids = member_mut(options, member, at_member).and_then(Value::as_array_mut);
@@ -697,6 +745,33 @@ pub fn create_action_args(mut args_val: Value) -> Result<CreateActionArgs, Error
         }
     }
     Ok(serde_json::from_value(args_val)?)
+}
+
+/// A named input's `unlockingScriptLength` as the reference's validator admits
+/// it (`validationHelpers.ts:600-618` at ts-stack 57c5f13): absent, or an
+/// integer from 0, equal to the length of an `unlockingScript` sent beside it.
+/// The type holds 32 bits, more than any transaction's bytes here.
+fn check_unlocking_script_length(at: usize, input: &mut Value) -> Result<(), Error> {
+    use crate::beef_at_rest::member_mut;
+    let refused = |must_be: &str| {
+        Err(Error::ValidationError(format!(
+            "The inputs[{at}].unlockingScriptLength parameter must be {must_be}"
+        )))
+    };
+    let script = member_mut(input, "unlockingScript", 2)
+        .and_then(|s| s.as_str())
+        .map(|s| s.len() as u64 / 2);
+    let length = match member_mut(input, "unlockingScriptLength", 3) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(length) => length.as_u64().filter(|n| *n <= u64::from(u32::MAX)),
+    };
+    let Some(length) = length else {
+        return refused("an integer from 0 to 4294967295");
+    };
+    match script {
+        Some(script) if script != length => refused("the length of unlockingScript if both valid"),
+        _ => Ok(()),
+    }
 }
 
 /// `options.namedInputsOnly` of a `createAction` request: absent or `null`
@@ -1094,6 +1169,164 @@ mod tests {
     // =========================================================================
     // updateTransactionStatusAfterBroadcast's arguments, in each wire form
     // =========================================================================
+
+    // =========================================================================
+    // listOutputs, read by each client's own type; a named input's length
+    // =========================================================================
+
+    /// `listOutputs`'s answer as a client on bsv-rs 0.8 reads it
+    /// (`wallet::ListOutputsResult`, `wallet/types.rs:1314-1328` at 0.8.13):
+    /// `beef`, one hex text or none.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Library08 {
+        total_outputs: u32,
+        #[serde(default)]
+        beef: Option<String>,
+        outputs: Vec<Value>,
+    }
+
+    fn listed(asked: Value) -> (Value, Vec<u8>) {
+        use crate::storage::readers::{ListOutputsArgs, ListOutputsResult};
+        let bytes = vec![0x02, 0x00, 0xbe, 0xef, 0x00, 0x00];
+        let args: ListOutputsArgs = serde_json::from_value(asked).unwrap();
+        let form = args.bundle_form();
+        let result = ListOutputsResult {
+            total_outputs: 0,
+            outputs: vec![],
+            beef: form.map(|_| bytes.clone()),
+        };
+        let text = super::list_outputs_answer(&result, form, &json!(1)).unwrap();
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        (answer["result"].clone(), bytes)
+    }
+
+    /// The word alone is answered both members, one bundle: each client reads
+    /// the one it knows, and the other does not trouble it.
+    #[test]
+    fn transactions_asked_for_by_the_word_alone_are_answered_in_both_forms() {
+        let (answer, bytes) = listed(json!({ "include": "entire transactions" }));
+        let read: Library08 = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(hex::decode(read.beef.expect("beef")).unwrap(), bytes);
+        assert_eq!((read.total_outputs, read.outputs.len()), (0, 0));
+        let read: bsv_sdk::wallet::ListOutputsResult = serde_json::from_value(answer).unwrap();
+        assert_eq!(read.beef.expect("BEEF"), bytes);
+    }
+
+    /// The largest bundle a page of no outputs carries under the response
+    /// bound, by the form it is asked for in: of random bytes, and of the
+    /// bytes that write longest. One byte more passes the bound, whole.
+    #[test]
+    fn the_largest_bundle_a_page_carries_in_each_request_form() {
+        use crate::door::bounds::MAX_RESPONSE_BYTES;
+        use crate::storage::readers::{BundleForm, ListOutputsResult};
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<u8> = (0..2_400_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        let long = vec![0xffu8; 2_400_000];
+        let fits = |of: &[u8], form: BundleForm| {
+            let result = ListOutputsResult {
+                total_outputs: 0,
+                outputs: vec![],
+                beef: Some(of.to_vec()),
+            };
+            let text = super::list_outputs_answer(&result, Some(form), &json!(1)).unwrap();
+            text.len() as u64 <= MAX_RESPONSE_BYTES
+        };
+        for (form, of, largest) in [
+            (BundleForm::NumbersAndHexText, &random, 1_506_179),
+            (BundleForm::NumbersAndHexText, &long, 1_398_087),
+            (BundleForm::Numbers, &random, 2_349_771),
+            (BundleForm::Numbers, &long, 2_097_133),
+        ] {
+            assert!(fits(&of[..largest], form), "{form:?}, {largest}");
+            assert!(!fits(&of[..=largest], form), "{form:?}, {largest} and one");
+        }
+        // A page that asks for no transactions carries none.
+        let (none, _) = listed(json!({}));
+        assert!(none.get("beef").is_none() && none.get("BEEF").is_none());
+    }
+
+    #[test]
+    fn the_references_client_reads_the_transactions_it_asks_for() {
+        for asked in [
+            json!({ "includeTransactions": true }),
+            json!({ "includeTransactions": true, "include": "entire transactions" }),
+        ] {
+            let (answer, bytes) = listed(asked);
+            assert!(answer.get("beef").is_none(), "the bytes alone");
+            // bsv-rs 0.9's type, the reference's shape: `BEEF`, byte numbers.
+            let read: bsv_sdk::wallet::ListOutputsResult = serde_json::from_value(answer).unwrap();
+            assert_eq!(read.beef.expect("BEEF"), bytes);
+        }
+    }
+
+    #[test]
+    fn a_list_outputs_answer_carries_no_transactions_that_were_not_asked_for() {
+        for asked in [
+            json!({}),
+            json!({ "include": null, "includeTransactions": null }),
+            json!({ "include": "locking scripts", "includeTransactions": false }),
+            json!({ "includeLockingScripts": true }),
+        ] {
+            let (answer, _) = listed(asked);
+            assert!(answer.get("beef").is_none() && answer.get("BEEF").is_none());
+        }
+    }
+
+    #[test]
+    fn an_unlocking_script_length_is_an_integer_from_0_and_its_scripts_own() {
+        let read = |input: Value| {
+            super::create_action_args(json!({ "description": "an action", "inputs": [input] }))
+        };
+        let input = |more: Value| {
+            let mut input =
+                json!({ "outpoint": format!("{TXID}.0"), "inputDescription": "a coin" });
+            for (name, value) in more.as_object().unwrap() {
+                input[name] = value.clone();
+            }
+            input
+        };
+        for (more, length) in [
+            (json!({}), None),
+            (json!({ "unlockingScriptLength": null }), None),
+            (json!({ "unlockingScriptLength": 0 }), Some(0)),
+            (json!({ "unlockingScriptLength": 1000 }), Some(1000)),
+            (json!({ "unlockingScriptLength": u32::MAX }), Some(u32::MAX)),
+            (
+                json!({ "unlockingScript": "5151", "unlockingScriptLength": 2 }),
+                Some(2),
+            ),
+        ] {
+            let args = read(input(more.clone())).unwrap_or_else(|e| panic!("{more}: {e}"));
+            assert_eq!(
+                args.inputs.unwrap()[0].unlocking_script_length,
+                length,
+                "{more}"
+            );
+        }
+        for more in [
+            json!({ "unlockingScriptLength": -1 }),
+            json!({ "unlockingScriptLength": 1.5 }),
+            json!({ "unlockingScriptLength": "107" }),
+            json!({ "unlockingScriptLength": 4294967296u64 }),
+            json!({ "unlockingScript": "5151", "unlockingScriptLength": 3 }),
+        ] {
+            let e = read(input(more.clone()))
+                .err()
+                .unwrap_or_else(|| panic!("{more}: taken"));
+            assert!(
+                e.to_string().contains("inputs[0].unlockingScriptLength"),
+                "{more}: {e}"
+            );
+        }
+    }
 
     #[test]
     fn after_broadcast_args_are_read_from_each_form() {

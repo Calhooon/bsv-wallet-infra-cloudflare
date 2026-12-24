@@ -622,7 +622,12 @@ print(json.dumps(statements))
   {
     const { beef } = chain(5)
     const broken = Buffer.from(beef)
-    broken[beef.length - (4 + 1 + 32 + 4 + 1 + 4 + 1 + 8 + 1 + 1 + 4) + 5] ^= 0xff
+    const last = beef.length - (4 + 1 + 32 + 4 + 1 + 4 + 1 + 8 + 1 + 1 + 4)
+    broken[last + 5] ^= 0xff
+    const unnamed = await internalize({ beefAtRest: await upload('02aa/nl7-unnamed.beef', broken) }, 'NL-7 unnamed')
+    assert.ok(unnamed.error.message.includes('refused at offset 4: SubjectMissing'), unnamed.error.message)
+    say(`refused, a subject the bundle does not carry: ${unnamed.error.message.slice(0, 120)}`)
+    sha256d(broken.subarray(last)).copy(broken, 4)
     const r = await internalize({ beefAtRest: await upload('02aa/nl7-broken.beef', broken) }, 'NL-7 broken')
     assert.ok(r.error, JSON.stringify(r))
     assert.ok(r.error.message.includes('refused at offset 348: InputNamesNoElement'), r.error.message)

@@ -1,16 +1,22 @@
 //! The server's script verdict and request history (#72, #73).
 //! A post result is a hint. Missing bytes never fail a tx; a spend the
 //! server did not judge is no verdict, never a failed script.
-use bsv_sdk::transaction::{InputRefusal, SpendingTransaction, TransactionOutput};
+use std::collections::{HashMap, HashSet};
+
+use bsv_sdk::transaction::beef_stream::SpendRefusal;
+use bsv_sdk::transaction::{InputRefusal, SpendingTransaction, TransactionOutput, Txid};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::StorageD1;
+use crate::beef_at_rest::{bump_proves_subject, AtRestError, SpendRule};
 use crate::coin_era::COIN_ERA_UNSETTLED;
 use crate::d1::{batch::BatchCollector, QVal, Query};
 use crate::error::{Error, Result};
 use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
+use crate::rests_on::{Outgoing, StoredProof};
+use crate::services::chaintracker::HeaderService;
 
 /// An input's coin: the output it spends and the height its transaction is
 /// proven at, if a proof of it is held (`None`: no proof held, so its era is
@@ -19,6 +25,56 @@ use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
 pub struct Coin {
     pub output: TransactionOutput,
     pub proven_height: Option<u32>,
+}
+
+/// The most distinct stored parents one call reads for the signer's checks,
+/// its own transaction's and its `sendWith` companions' together: one
+/// statement each and at most three reads of the bucket. D1 answers 1,000
+/// statements an invocation, and the call's own writes and its companions'
+/// reads need the rest. An input past the figure is not judged.
+pub const STORED_PARENTS_A_CALL: usize = 400;
+
+/// A parent as this server holds it: its bytes and a proof.
+/// Binds: txid, user_id.
+pub(crate) const STORED_COIN_SQL: &str = "SELECT t.transaction_id, p.proven_tx_id, \
+     hex(p.merkle_path) AS merkle_path_hex, \
+     CASE WHEN length(p.raw_tx) > 0 THEN hex(p.raw_tx) \
+          WHEN length(t.raw_tx) > 0 THEN hex(t.raw_tx) \
+          ELSE (SELECT hex(r.raw_tx) FROM proven_tx_reqs r WHERE r.txid = t.txid) END AS raw_tx \
+     FROM transactions t JOIN proven_txs p ON p.txid = t.txid \
+     WHERE t.txid = ? AND t.user_id = ? \
+     ORDER BY COALESCE(length(t.raw_tx), 0) > 0 DESC, t.transaction_id LIMIT 1";
+
+/// The stored heights of `n` txids.
+pub(crate) fn stored_heights_sql(n: usize) -> String {
+    format!(
+        "SELECT height FROM proven_txs WHERE txid IN ({})",
+        crate::d1::chunks::placeholders(n)
+    )
+}
+
+/// A stored parent read ([`StorageD1::stored_coin`]).
+struct StoredCoin {
+    outputs: Vec<TransactionOutput>,
+    /// The height of its stored path; none for a transaction of 64 bytes,
+    /// which no path proves ([`bump_proves_subject`]).
+    proven_height: Option<u32>,
+    proof: StoredProof,
+}
+
+impl StoredCoin {
+    /// `None` where `raw` is not the bytes of `txid`.
+    fn of(raw: &[u8], txid: Txid, proof: StoredProof) -> Option<Self> {
+        if !crate::rests_on::is_of(raw, txid) {
+            return None;
+        }
+        let parent = bsv_sdk::transaction::Transaction::from_binary(raw).ok()?;
+        Some(Self {
+            outputs: parent.outputs().to_vec(),
+            proven_height: bump_proves_subject(raw, true).then_some(proof.path.block_height),
+            proof,
+        })
+    }
 }
 
 /// Why the local script check does not take a signed transaction.
@@ -45,80 +101,105 @@ impl ScriptRefusal {
     }
 }
 
-/// The local script check of `processAction`: each input of the signed
-/// transaction `raw_tx` against its coin, by the library's one-input door
-/// under the node's `word` of the spend's era and the coin's, and this
-/// server's budgets ([`NodeWord::input_rules`]), each input once, its work
-/// charged to the transaction's total by the library's own rule
-/// ([`SCRIPT_WORK_BUDGET`]'s `charge`). Only a coin whose proof is held has
-/// a known era: a coin with none may be from before Genesis, which this
-/// server does not judge, so it is not judged ([`COIN_ERA_UNSETTLED`]), and
-/// neither is a coin proven before Genesis. Absent input context (a coin
-/// per input, a coin's amount, bytes that are one transaction) is no
-/// verdict.
-pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<ScriptRefusal> {
-    let tx = SpendingTransaction::from_bytes(raw_tx).ok()?;
-    if tx.input_count() == 0 || coins.len() != tx.input_count() {
-        return None;
+/// What one input's scripts answer over its coin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputWord {
+    Passes,
+    /// The interpreter's words.
+    Fails(String),
+    /// This server did not judge it (a coin with no proof held, a coin or a
+    /// spend before Genesis).
+    NotJudged(NotJudged),
+    /// No later input is run: a budget is passed, or nothing is said here.
+    Ends(Option<NotJudged>),
+}
+
+/// The inputs of one signed transaction, run one at a time against their
+/// coins by the library's one-input door under the node's `word` of the
+/// spend's era and the coin's, and this server's budgets
+/// ([`NodeWord::input_rules`]), the work charged to the transaction's total
+/// by the library's own rule ([`SCRIPT_WORK_BUDGET`]'s `charge`).
+///
+/// Only a coin whose proof is held has a known era: a coin with none may be
+/// from before Genesis, which this server does not judge, so it is not judged
+/// ([`COIN_ERA_UNSETTLED`]), and neither is a coin proven before Genesis.
+pub struct SpendRun<'w> {
+    word: &'w NodeWord,
+    tx: SpendingTransaction,
+    total: u64,
+}
+
+impl<'w> SpendRun<'w> {
+    /// `None` for bytes that are not one transaction with an input.
+    pub fn of(word: &'w NodeWord, raw_tx: &[u8]) -> Option<Self> {
+        let tx = SpendingTransaction::from_bytes(raw_tx).ok()?;
+        (tx.input_count() > 0).then_some(Self { word, tx, total: 0 })
     }
-    let mut total = 0;
-    // Every input is read: one this server does not judge is kept as the
-    // answer, and the inputs after it are still run, so a failing script at
-    // any coin whose proof is held ends the action.
-    let mut not_judged: Option<ScriptRefusal> = None;
-    for (vin, coin) in coins.iter().enumerate() {
+
+    pub fn input(&mut self, vin: usize, coin: &Coin) -> InputWord {
         let Some(satoshis) = coin.output.satoshis else {
-            return not_judged;
+            return InputWord::Ends(None);
         };
         let Some(proven_height) = coin.proven_height else {
-            not_judged.get_or_insert(ScriptRefusal::NotJudged {
-                input: vin,
-                not_judged: NotJudged {
-                    cause: COIN_ERA_UNSETTLED,
-                    detail: "no proof of the coin is held: its era is not known".into(),
-                },
+            return InputWord::NotJudged(NotJudged {
+                cause: COIN_ERA_UNSETTLED,
+                detail: "no proof of the coin is held: its era is not known".into(),
             });
-            continue;
         };
-        let rules = match word.input_rules(Some(proven_height)) {
+        let rules = match self.word.input_rules(Some(proven_height)) {
             Ok(rules) => rules,
-            Err(n) => {
-                not_judged.get_or_insert(ScriptRefusal::NotJudged {
-                    input: vin,
-                    not_judged: n,
-                });
-                continue;
-            }
+            Err(n) => return InputWord::NotJudged(n),
         };
         let lock = coin.output.locking_script.to_binary();
-        match tx.verify_input(vin, &lock, satoshis, &rules) {
+        match self.tx.verify_input(vin, &lock, satoshis, &rules) {
             Ok(done) => {
-                let charged = SCRIPT_WORK_BUDGET.charge(
-                    &mut total,
-                    u32::try_from(vin).ok()?,
-                    done.work_spent,
-                );
-                // Past the transaction's total no later input is run.
-                if let Err(cause) = charged {
-                    return not_judged.or(Some(ScriptRefusal::NotJudged {
-                        input: vin,
-                        not_judged: NotJudged::of(&cause),
-                    }));
+                let Ok(at) = u32::try_from(vin) else {
+                    return InputWord::Ends(None);
+                };
+                match SCRIPT_WORK_BUDGET.charge(&mut self.total, at, done.work_spent) {
+                    Ok(_) => InputWord::Passes,
+                    // Past the transaction's total no later input is run.
+                    Err(cause) => InputWord::Ends(Some(NotJudged::of(&cause))),
                 }
             }
-            Err(InputRefusal::Invalid(e)) => {
-                return Some(ScriptRefusal::Fails(format!("input {vin}: {}", e.message)))
-            }
-            Err(InputRefusal::Declined(e)) => {
-                return not_judged.or(Some(ScriptRefusal::NotJudged {
-                    input: vin,
-                    not_judged: NotJudged::of_budget(e.resource_limit, e.message.clone()),
-                }))
-            }
-            Err(_) => return not_judged,
+            Err(InputRefusal::Invalid(e)) => InputWord::Fails(e.message.to_string()),
+            Err(InputRefusal::Declined(e)) => InputWord::Ends(Some(NotJudged::of_budget(
+                e.resource_limit,
+                e.message.clone(),
+            ))),
+            Err(_) => InputWord::Ends(None),
         }
     }
-    not_judged
+}
+
+/// Every input of the signed transaction `raw_tx` against its coin, in turn
+/// ([`SpendRun`]): an input this server does not judge is kept as the answer
+/// and the inputs after it are still run, so a failing script at any coin
+/// whose proof is held is the answer. Absent input context (a coin per input,
+/// a coin's amount, bytes that are one transaction) is no verdict.
+pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<ScriptRefusal> {
+    let mut run = SpendRun::of(word, raw_tx)?;
+    if coins.len() != run.tx.input_count() {
+        return None;
+    }
+    let mut first: Option<ScriptRefusal> = None;
+    for (input, coin) in coins.iter().enumerate() {
+        let (not_judged, ends) = match run.input(input, coin) {
+            InputWord::Passes => continue,
+            InputWord::Fails(why) => {
+                return Some(ScriptRefusal::Fails(format!("input {input}: {why}")))
+            }
+            InputWord::NotJudged(n) => (Some(n), false),
+            InputWord::Ends(n) => (n, true),
+        };
+        first = first.or_else(|| {
+            not_judged.map(|not_judged| ScriptRefusal::NotJudged { input, not_judged })
+        });
+        if ends {
+            break;
+        }
+    }
+    first
 }
 
 /// The judgment of a transaction `processAction` is about to send, before
@@ -144,40 +225,92 @@ pub enum SendJudgment {
 /// stored input BEEF with the signed transaction `raw_tx` merged, cut to the
 /// transaction and its ancestors (an AtomicBEEF, the form a payment door
 /// reads), judged by the payment doors' own judgment
-/// ([`crate::beef_at_rest::read_at_rest`]) under the node's word at the tip
+/// ([`crate::beef_at_rest::read_own`]) under the node's word at the tip
 /// of `word`, never below the highest height the bundle proves, whether or
 /// not an entry names that proof, as the doors take theirs. Each coin's era
 /// is settled as at the doors: a coin the bundle proves at the height of its
 /// proof, one it does not under every era its creator's interval of heights
 /// touches. The bundle's proofs are the signer's own, each root taken as
-/// carried. The answers map by the signer's rule ([`SendJudgment`]): a spend every reading refuses, not
+/// carried until an action would be refused for it; what they show to be mined is read before the cut
+/// ([`Outgoing::mined`]). The answers map by the signer's rule ([`SendJudgment`]): a spend every reading refuses, not
 /// final, or spending a coinbase not matured is refused before anything is
 /// written; a spend whose readings differ, or that reaches before Genesis,
 /// or that the judgment does not judge for any other cause, is sent with no
-/// verdict, and the network judges it. `None` when the input BEEF and the
-/// signed transaction do not make one BEEF, so there is no BEEF to judge.
-pub async fn judgment_before_send(
+/// verdict, and the network judges it. A refusal that rests on a proof stands
+/// only where `headers` confirms, when it is made, the root of every proof it
+/// rests on ([`Outgoing::grounds`]): one denied, or not answered, and the
+/// action is sent. No root is asked of an action that is not refused. `None`
+/// when the input BEEF and the signed transaction do not make one BEEF, so
+/// there is no BEEF to judge.
+pub async fn judgment_before_send<H: HeaderService>(
     input_beef: &[u8],
     raw_tx: &[u8],
     word: &NodeWord,
+    headers: Option<&H>,
 ) -> Option<SendJudgment> {
-    use crate::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
-    let (bytes, highest) = bsv_sdk::transaction::Beef::from_binary(input_beef)
-        .and_then(|mut beef| {
-            // Every proof the bundle carries, read before the cut, which
-            // keeps only those an entry it keeps names.
-            let highest = beef.bumps().iter().map(|b| b.block_height).max();
-            let txid = beef.merge_raw_tx(raw_tx.to_vec(), None)?.txid();
-            Ok((beef.to_binary_atomic(txid)?, highest))
-        })
-        .ok()?;
-    let mut source = SliceSource(&bytes);
-    let judged = read_at_rest(
-        &mut source,
-        Some(&OwnProofs),
+    let mut outgoing = Outgoing::of(input_beef, raw_tx).ok()?;
+    judge_outgoing(&mut outgoing, word, headers).await
+}
+
+/// Whether every proof the refusal `e` of `outgoing` rests on is one `headers`
+/// confirms: their heights in one question.
+async fn stands_on_the_chain<H: HeaderService>(
+    e: &AtRestError,
+    outgoing: &Outgoing,
+    headers: Option<&H>,
+) -> bool {
+    let (txid, input, conflict) = match e {
+        // What the bytes alone say.
+        AtRestError::NotFinal { .. }
+        | AtRestError::SpendRefused {
+            rule: SpendRule::Own,
+            ..
+        } => return true,
+        AtRestError::SpendRefused {
+            txid, input, rule, ..
+        } => (txid, *input, *rule == SpendRule::Output),
+        AtRestError::ImmatureCoinbase { txid, input, .. } => (txid, *input, false),
+        _ => return false,
+    };
+    let Ok(txid) = Txid::from_hex(txid) else {
+        return false;
+    };
+    let Some(grounds) = outgoing.grounds(txid, input, conflict) else {
+        return false;
+    };
+    if grounds.is_empty() {
+        return true;
+    }
+    let Some(headers) = headers else {
+        return false;
+    };
+    let heights: Vec<u32> = grounds.iter().map(|(height, _)| *height).collect();
+    headers.gather(&heights).await;
+    for (height, root) in &grounds {
+        if headers.is_valid_root_for_height(root, *height).await != Ok(true) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn judge_outgoing<H: HeaderService>(
+    outgoing: &mut Outgoing,
+    word: &NodeWord,
+    headers: Option<&H>,
+) -> Option<SendJudgment> {
+    use crate::beef_at_rest::{read_own, AsCarried, Roots, SliceSource, TipFrom};
+    let bytes = outgoing.judged().ok()?;
+    let judged = read_own(
+        || SliceSource(&bytes),
+        Some(&AsCarried),
         bytes.len() as u64,
         Roots::Checked,
-        TipFrom::Held(crate::node_word::no_older_than(word.tip(), highest)),
+        TipFrom::Held(crate::node_word::no_older_than(
+            word.tip(),
+            outgoing.highest,
+        )),
+        &outgoing.mined,
     )
     .await;
     Some(match judged {
@@ -186,22 +319,16 @@ pub async fn judgment_before_send(
             e @ (AtRestError::SpendRefused { .. }
             | AtRestError::NotFinal { .. }
             | AtRestError::ImmatureCoinbase { .. }),
-        ) => {
-            let message = format!("processAction: {}", e.verdict_words());
-            SendJudgment::Refused(e.into_error(message))
-        }
+        ) if stands_on_the_chain(&e, outgoing, headers).await => SendJudgment::Refused(refused(e)),
         Err(e) => SendJudgment::NotJudged(e.verdict_words()),
     })
 }
 
-/// The signer's own bundle: every root it carries is taken as carried, as
-/// the wallet stored it.
-struct OwnProofs;
-
-impl crate::services::chaintracker::HeaderService for OwnProofs {
-    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> std::result::Result<bool, String> {
-        Ok(true)
-    }
+/// `processAction`'s refusal of a transaction it is about to send, typed as
+/// the payment doors type it.
+fn refused(e: AtRestError) -> Error {
+    let message = format!("processAction: {}", e.verdict_words());
+    e.into_error(message)
 }
 
 /// Append against the current DB value, so concurrent posts cannot lose notes.
@@ -365,75 +492,219 @@ pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value
 }
 
 impl<B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'_, B> {
-    /// The one-input check of the caller's own `raw` transaction, where no
-    /// input BEEF is judged ([`judgment_before_send`]): each input against
-    /// the caller's own stored parent. Only locally stored parents are read,
-    /// never a network index or explorer. A parent's proven height is its
-    /// txid's stored proof (`proven_txs`); with none the coin's era is not
-    /// known and it is not judged ([`script_refusal`]).
+    /// The first input of the caller's own signed `raw_tx` whose script fails
+    /// over a parent this server holds, with the interpreter's words. `only`
+    /// names the parents to read (`None`: every one); `highest` is the height
+    /// the action's own bundle proves; `parents` is what is left of the call's
+    /// reads ([`STORED_PARENTS_A_CALL`]).
+    ///
+    /// ITS LIMIT: it ends only an own action the node would refuse, and
+    /// nothing of it runs at a payment door. So it answers only what is
+    /// certain, input by input, and an input it cannot judge hides nothing
+    /// beside it:
+    ///
+    /// - the parent is one the user has a row of, its bytes are bound to the
+    ///   named id by their hash, and its proof is a stored path
+    ///   ([`Self::stored_coin`]);
+    /// - the header service confirms, when the refusal is made, the root that
+    ///   path computes from the parent's own id at the path's height. It is
+    ///   asked only for a parent whose reading would refuse;
+    /// - the spend's height is never below a stored height of the parents
+    ///   read, nor below `highest`.
+    ///
+    /// Everything else is not judged, and the action is sent: a parent not
+    /// held, one with no stored path, a root the header service denies, a
+    /// header service that does not answer, a read that fails, a parent past
+    /// the bound. This server's own fault never fails an action.
+    async fn stored_refusal(
+        &self,
+        user_id: i64,
+        raw_tx: &[u8],
+        only: Option<&HashSet<Txid>>,
+        highest: Option<u32>,
+        parents: &mut usize,
+    ) -> Option<(usize, String)> {
+        let headers = self.header_provider?;
+        let spends = crate::rests_on::outpoints(raw_tx);
+        // Each distinct parent once, with the inputs that spend it.
+        let mut read: Vec<(Txid, Vec<usize>)> = Vec::new();
+        let mut place: HashMap<Txid, usize> = HashMap::new();
+        for (vin, (prev, _)) in spends.iter().enumerate() {
+            if only.is_some_and(|only| !only.contains(prev)) {
+                continue;
+            }
+            match place.get(prev) {
+                Some(&at) => read[at].1.push(vin),
+                None if read.len() < *parents => {
+                    place.insert(*prev, read.len());
+                    read.push((*prev, vec![vin]));
+                }
+                None => {}
+            }
+        }
+        *parents -= read.len();
+        if read.is_empty() {
+            return None;
+        }
+        let ids: Vec<String> = read.iter().map(|(txid, _)| txid.to_string()).collect();
+        let stored = match self.stored_heights(&ids).await {
+            Ok(stored) => stored,
+            Err(e) => {
+                worker::console_log!("the stored parents were not read: {}", e);
+                return None;
+            }
+        };
+        let tip = NodeWord::of_this_server(self.header_provider).await.tip();
+        let word = NodeWord::at(crate::node_word::no_older_than(
+            tip,
+            highest.max(stored.iter().max().copied()),
+        ));
+        let mut run = SpendRun::of(&word, raw_tx)?;
+        for (txid, inputs) in read {
+            let coin = match self.stored_coin(user_id, txid).await {
+                Ok(Some(coin)) => coin,
+                Ok(None) => continue,
+                Err(e) => {
+                    worker::console_log!("the stored parent {} was not read: {}", txid, e);
+                    continue;
+                }
+            };
+            for vin in inputs {
+                let Some(output) = coin.outputs.get(spends[vin].1 as usize) else {
+                    continue;
+                };
+                let judged = run.input(
+                    vin,
+                    &Coin {
+                        output: output.clone(),
+                        proven_height: coin.proven_height,
+                    },
+                );
+                match judged {
+                    InputWord::Passes | InputWord::NotJudged(_) => {}
+                    InputWord::Ends(_) => return None,
+                    InputWord::Fails(why) => {
+                        // The parents' heights in one question, the first time.
+                        headers.gather(&stored).await;
+                        match coin.proof.confirmed(headers).await {
+                            Some(true) => return Some((vin, why)),
+                            // Nothing over this parent is judged.
+                            Some(false) => break,
+                            None => return None,
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The heights `proven_txs` holds for `txids`.
+    async fn stored_heights(&self, txids: &[String]) -> Result<Vec<u32>> {
+        #[derive(Deserialize)]
+        struct Row {
+            height: Option<f64>,
+        }
+        let rows: Vec<Row> =
+            crate::d1::chunks::fetch_all_chunked(self.db, txids, stored_heights_sql).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| u32::try_from(r.height? as i64).ok())
+            .collect())
+    }
+
+    /// The one reading of a parent this server holds, for both of the
+    /// signer's checks: the user has a row of `txid` ([`STORED_COIN_SQL`]),
+    /// and a stored path computes a root from it. The bytes are the proven
+    /// row's, or wherever else the store still holds them, and hash to `txid`.
+    /// `None` for anything less: another user's parent is answered as one
+    /// nobody holds.
+    async fn stored_coin(&self, user_id: i64, txid: Txid) -> Result<Option<StoredCoin>> {
+        #[derive(Deserialize)]
+        struct Row {
+            transaction_id: f64,
+            proven_tx_id: f64,
+            merkle_path_hex: Option<String>,
+            raw_tx: Option<String>,
+        }
+        let row: Option<Row> = Query::new(STORED_COIN_SQL)
+            .bind(txid.to_string())
+            .bind(user_id)
+            .fetch_optional(self.db)
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        let blobs = crate::r2::BlobStore::new(self.blobs);
+        let proven_id = row.proven_tx_id as i64;
+        let Some(proof) = StoredProof::read(&blobs, proven_id, row.merkle_path_hex, txid).await?
+        else {
+            return Ok(None);
+        };
+        let mut raw = row
+            .raw_tx
+            .and_then(|h| hex::decode(h).ok())
+            .filter(|raw| !raw.is_empty());
+        if raw.is_none() {
+            raw = blobs.get("proven_txs", proven_id, "raw_tx", None).await?;
+        }
+        if raw.is_none() {
+            raw = blobs
+                .get("transactions", row.transaction_id as i64, "raw_tx", None)
+                .await?;
+        }
+        Ok(raw.and_then(|raw| StoredCoin::of(&raw, txid, proof)))
+    }
+
+    /// The check of the caller's own `raw` transaction where no input BEEF is
+    /// judged ([`judgment_before_send`]): each input against the caller's own
+    /// stored parent ([`Self::stored_refusal`]), never a network index or
+    /// explorer. The refusal in words, `input N: <the interpreter's words>`.
     pub(super) async fn local_script_refusal(
         &self,
         user_id: i64,
         raw: &[u8],
-    ) -> Result<Option<ScriptRefusal>> {
-        let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
-            return Ok(None);
-        };
-        let mut coins = Vec::with_capacity(tx.inputs().len());
-        #[derive(Deserialize)]
-        struct Source {
-            transaction_id: f64,
-            raw_tx: String,
-            height: Option<f64>,
-        }
-        for input in tx.inputs() {
-            let Some(txid) = input.source_txid.map(|t| t.to_string()) else {
-                return Ok(None);
-            };
-            let txid = txid.as_str();
-            let row: Option<Source> = Query::new("SELECT t.transaction_id, hex(t.raw_tx) AS raw_tx, p.height FROM transactions t LEFT JOIN proven_txs p ON p.txid = t.txid WHERE t.txid = ? AND t.user_id = ? ORDER BY t.transaction_id LIMIT 1")
-                .bind(txid).bind(user_id).fetch_optional(self.db).await?;
-            let Some(row) = row else { return Ok(None) };
-            let inline =
-                hex::decode(&row.raw_tx).map_err(|e| Error::InternalError(e.to_string()))?;
-            let bytes = if inline.is_empty() {
-                crate::r2::BlobStore::new(self.blobs)
-                    .get("transactions", row.transaction_id as i64, "raw_tx", None)
-                    .await?
-            } else {
-                Some(inline)
-            };
-            let Some(bytes) = bytes else { return Ok(None) };
-            let Ok(parent) = bsv_sdk::transaction::Transaction::from_binary(&bytes) else {
-                return Ok(None);
-            };
-            if parent.id() != txid {
-                return Ok(None);
-            }
-            let Some(output) = parent.outputs().get(input.source_output_index as usize) else {
-                return Ok(None);
-            };
-            coins.push(Coin {
-                output: output.clone(),
-                proven_height: row.height.and_then(|h| u32::try_from(h as i64).ok()),
-            });
-        }
-        let word = NodeWord::of_this_server(self.header_provider).await;
-        Ok(script_refusal(&word, raw, &coins))
+        parents: &mut usize,
+    ) -> Option<String> {
+        self.stored_refusal(user_id, raw, None, None, parents)
+            .await
+            .map(|(vin, why)| format!("input {vin}: {why}"))
     }
 
-    /// [`judgment_before_send`] under this server's word.
+    /// [`judgment_before_send`] under this server's word; and where that does
+    /// not judge the transaction and the stored bundle gives a parent of the
+    /// transaction's own inputs by its id alone, in whatever order its rows
+    /// stand, those inputs against the parent as this server holds it
+    /// ([`Self::stored_refusal`]).
     pub(super) async fn judgment_before_send(
         &self,
+        user_id: i64,
         input_beef: &[u8],
         raw_tx: &[u8],
+        parents: &mut usize,
     ) -> Option<SendJudgment> {
-        judgment_before_send(
-            input_beef,
-            raw_tx,
-            &NodeWord::of_this_server(self.header_provider).await,
-        )
-        .await
+        let mut outgoing = Outgoing::of(input_beef, raw_tx).ok()?;
+        let word = NodeWord::of_this_server(self.header_provider).await;
+        let judged = judge_outgoing(&mut outgoing, &word, self.header_provider).await;
+        if !matches!(judged, Some(SendJudgment::NotJudged(_))) {
+            return judged;
+        }
+        let by_id = outgoing.own_parents_by_id();
+        if by_id.is_empty() {
+            return judged;
+        }
+        match self
+            .stored_refusal(user_id, raw_tx, Some(&by_id), outgoing.highest, parents)
+            .await
+        {
+            Some((vin, why)) => Some(SendJudgment::Refused(refused(AtRestError::SpendRefused {
+                offset: 0,
+                txid: outgoing.txid().to_string(),
+                input: u32::try_from(vin).ok(),
+                // The same words as over a parent the bundle gives by its bytes.
+                why: format!("{:?}", SpendRefusal::Script(why)),
+                rule: SpendRule::Script,
+            }))),
+            None => judged,
+        }
     }
 
     pub(super) async fn record_hint(
