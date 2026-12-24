@@ -115,7 +115,9 @@ jobs:
 
         node tests/worker_coin_era.mjs
 
-        node tests/worker_wire_shapes.mjs'
+        node tests/worker_wire_shapes.mjs
+
+        node tests/worker_rests_on.mjs'
   reference-client:
     name: reference-client
     runs-on: ubuntu-latest

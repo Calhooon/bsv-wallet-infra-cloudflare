@@ -510,7 +510,7 @@ pub async fn run_monitor<
     };
 
     // Task 1: Broadcast unsent/sending transactions
-    match send_waiting(db, blobs, broadcast).await {
+    match send_waiting(db, blobs, broadcast, headers).await {
         Ok((sent_count, err_count, send_errors)) => {
             result.sent = sent_count;
             result.send_errors = err_count;
@@ -627,10 +627,14 @@ pub async fn run_monitor<
 // Task 1: Broadcast unsent/sending transactions
 // =============================================================================
 
-async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>>(
+async fn send_waiting<
+    B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
+    H: HeaderService,
+>(
     db: &D1Database,
     blobs: &worker::Bucket,
     broadcast: &B,
+    headers: &H,
 ) -> Result<(u32, u32, Vec<String>)> {
     // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
     // accrue attempts and sink, so a wall of stuck rows can no longer
@@ -713,24 +717,25 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                     }
                 };
 
-                let merged_beef_hex: Option<String> = match (beef_bytes, raw_tx_hex) {
-                    (Some(beef_bytes), Some(raw_hex)) => {
-                        hex::decode(raw_hex).ok().and_then(|raw_bytes| {
-                            match Beef::from_binary(&beef_bytes).and_then(|mut beef| {
-                                beef.merge_raw_tx(raw_bytes, None)?;
-                                beef.to_binary()
-                            }) {
-                                Ok(bytes) => Some(hex::encode(bytes)),
-                                Err(e) => {
-                                    console_error!(
-                            "send_waiting: BEEF rebuild failed for {} (falling back to raw_tx): {}",
-                            txid,
-                            e
-                        );
-                                    None
-                                }
+                let raw_tx = raw_tx_hex.and_then(|raw| hex::decode(raw).ok());
+                let merged_beef_hex: Option<String> = match (beef_bytes, raw_tx) {
+                    (Some(beef_bytes), Some(raw_tx)) => {
+                        let store = crate::rests_on::Store {
+                            db,
+                            blobs,
+                            headers: Some(headers),
+                        };
+                        match crate::rests_on::to_send(&beef_bytes, &raw_tx, &store).await {
+                            Ok(bytes) => Some(hex::encode(bytes)),
+                            Err(e) => {
+                                console_error!(
+                                    "send_waiting: BEEF rebuild failed for {} (falling back to raw_tx): {}",
+                                    txid,
+                                    e
+                                );
+                                None
                             }
-                        })
+                        }
                     }
                     _ => None,
                 };
@@ -1904,6 +1909,7 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
 #[derive(Debug, Deserialize)]
 struct CompactBeefRow {
     proven_tx_req_id: Option<f64>,
+    raw_tx: Option<String>,     // hex from hex(raw_tx)
     input_beef: Option<String>, // hex from hex(input_beef)
 }
 
@@ -1913,6 +1919,23 @@ struct ProofLookupRow {
     #[allow(dead_code)]
     txid: Option<String>,
     merkle_path: Option<String>, // hex from hex(merkle_path)
+}
+
+/// Cut a request's stored BEEF to what the request's transaction `raw_tx`
+/// rests on: itself where the BEEF holds it, else what its inputs spend. Bytes
+/// that name no transaction cut nothing.
+fn cut_to_request(beef: &mut Beef, raw_tx: &[u8]) -> crate::rests_on::Cut {
+    let own = bsv_sdk::Txid::from_wire_bytes(bsv_sdk::sha256d(raw_tx));
+    let spends = crate::rests_on::outpoints(raw_tx);
+    let subjects: Vec<bsv_sdk::Txid> = if beef.find_txid(own).is_some() {
+        vec![own]
+    } else {
+        spends.iter().map(|(prev, _)| *prev).collect()
+    };
+    if subjects.is_empty() {
+        return crate::rests_on::Cut::Exact;
+    }
+    crate::rests_on::cut(beef, &subjects, &spends)
 }
 
 /// Retroactively compact stored input_beef blobs in proven_tx_reqs.
@@ -1937,7 +1960,7 @@ async fn compact_beef(db: &D1Database, blobs: &worker::Bucket) -> Result<u32> {
         // result row. Cap at 400 KB to leave headroom. Blobs larger than
         // that should be in R2 (D1 column NULL) and aren't visible to this
         // query anyway.
-        "SELECT proven_tx_req_id, hex(input_beef) as input_beef \
+        "SELECT proven_tx_req_id, hex(raw_tx) as raw_tx, hex(input_beef) as input_beef \
          FROM proven_tx_reqs \
          WHERE status = 'completed' \
            AND input_beef IS NOT NULL \
@@ -2039,16 +2062,10 @@ async fn compact_beef(db: &D1Database, blobs: &worker::Bucket) -> Result<u32> {
             continue;
         }
 
-        // NOTE: Do NOT call beef.trim_known_proven() here. This function is
-        // only in bsv-rs (not TS/Go SDKs) and creates ORPHANED BUMP REFS —
-        // it removes raw_tx entries for proven ancestors, but any BUMP in the
-        // BEEF that referenced those txids is now dangling. That breaks
-        // broadcast ancestry validation.
-        //
-        // The reference in bsv-wallet-toolbox-rs/src/storage/sqlx/storage_sqlx.rs:4182
-        // has the exact same guard. Size savings still come from the proof
-        // upgrades above — unproven txs with raw_tx get re-represented as
-        // BUMP + txid-only refs inside merge_bump → set_bump_index.
+        // What the new proofs end is dropped, a proof a kept entry names never
+        // is (`crate::rests_on::cut`).
+        let raw_tx = row.raw_tx.as_deref().and_then(|h| hex::decode(h).ok());
+        cut_to_request(&mut beef, &raw_tx.unwrap_or_default());
 
         let Ok(new_bytes) = beef.to_binary() else {
             continue;

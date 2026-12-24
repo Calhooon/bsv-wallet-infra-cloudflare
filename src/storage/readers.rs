@@ -563,7 +563,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         distinct_txids.push(txid.clone());
                     }
                 }
-                let whole = self.build_input_beef(&distinct_txids).await?;
+                let whole = self.build_input_beef(&distinct_txids, &[]).await?;
                 match whole {
                     Some(whole) if !known_txids.is_empty() => Some(
                         super::known_txids::by_id_alone(&whole, &distinct_txids, &known_txids)?,

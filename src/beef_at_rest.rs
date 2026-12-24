@@ -241,6 +241,10 @@ pub struct AtRestReading {
     /// The subject carries a BUMP of its own and is not 64 bytes long
     /// (`bump_proves_subject`).
     pub has_proof: bool,
+    /// The bundle carries a transaction the subject does not rest on, each
+    /// line ended at its first proven transaction ([`crate::rests_on`]). Not
+    /// known, and `false`, past [`RESTS_ON_BOUND`]. No part of the judgment.
+    pub carries_more: bool,
     pub bytes_read: u64,
 }
 
@@ -697,6 +701,9 @@ struct RestsOn {
     /// `spends`.
     txs: Vec<(Hash32, usize, usize)>,
     spends: Vec<Outpoint>,
+    /// Those whose entry proves them, where a line ends for what is written
+    /// ([`Self::carries_more`]); no judgment reads it.
+    proven: HashSet<Hash32>,
     /// The bundle passed [`RESTS_ON_BOUND`]: nothing is held, and no payment
     /// is seen to rest on anything.
     past: bool,
@@ -717,6 +724,30 @@ impl RestsOn {
         self.spends
             .extend(body.inputs.iter().map(|i| (i.prev, i.vout)));
         self.txs.push((txid, body.outputs.len(), self.spends.len()));
+    }
+
+    /// Whether the bundle holds a transaction `subject` does not reach, or
+    /// one written twice, each line ended at its first proven transaction.
+    fn carries_more(&self, subject: Hash32) -> bool {
+        let mut from = 0;
+        let mut read: HashMap<Hash32, &[Outpoint]> = HashMap::new();
+        for (txid, _, to) in &self.txs {
+            read.insert(*txid, &self.spends[from..*to]);
+            from = *to;
+        }
+        let mut reached = HashSet::from([subject]);
+        let mut next = vec![subject];
+        while let Some(at) = next.pop() {
+            if self.proven.contains(&at) {
+                continue;
+            }
+            for (prev, _) in read.get(&at).copied().unwrap_or_default() {
+                if read.contains_key(prev) && reached.insert(*prev) {
+                    next.push(*prev);
+                }
+            }
+        }
+        !self.past && reached.len() < self.txs.len()
     }
 
     /// Whether `subject` can never be mined for the output input `vin` of
@@ -948,6 +979,9 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                         self.subject = Some((txid, body.clone()));
                     }
                     self.rests_on.note(txid, &body);
+                    if !self.rests_on.past && self.claim(&txid, bump_index) == Claim::Proven {
+                        self.rests_on.proven.insert(txid);
+                    }
                     self.decoded.push((offset, txid, body, bump_index));
                 }
                 Ok(Step::Element(Element::Bump(bump))) => {
@@ -2003,6 +2037,7 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         return Err(AtRestError::SubjectWithoutBody);
     };
     let has_proof = tee.proofs.contains_key(&txid);
+    let carries_more = tee.rests_on.carries_more(txid);
     let outputs = body
         .outputs
         .iter()
@@ -2014,6 +2049,7 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         lock_time: body.lock_time,
         outputs,
         has_proof: bump_proves_subject(&body.raw, has_proof),
+        carries_more,
         raw_tx: body.raw,
         bytes_read: tee.read,
     })

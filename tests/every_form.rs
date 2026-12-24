@@ -27,6 +27,8 @@
 //!   both sides of each activation, and below the newest proof carried by
 //!   one block and by two. `EVERY_FORM_COUNT` sets how many forms are drawn (20,000 by
 //!   default), `EVERY_FORM_SEED` the seed.
+//! - `the_cut_is_taken_wherever_the_whole_was`: the cut every bundle this
+//!   server writes passes through, over the same drawn forms;
 //! - `the_spend_height_is_one_value_for_a_payment`: proofs on both sides of
 //!   Chronicle in each order, with no tip and a tip below them: one answer;
 //! - `two_spenders_of_one_coin`: the library's answer, at both doors in
@@ -45,6 +47,7 @@ use rust_wallet_infra::beef_at_rest::{
 };
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::{NodeWord, SCRIPT_WORK_FIGURE};
+use rust_wallet_infra::rests_on::{atomic_bytes, cut, Cut};
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
 use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
@@ -1355,6 +1358,116 @@ fn every_form_answers_as_its_usual_form() {
             .iter()
             .take(10)
             .map(|(_, d)| d.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// The cut every bundle this server writes passes through
+/// (`rests_on::cut`), over the drawn forms: where the library's verifier
+/// takes the whole it takes the cut, and where a door takes the whole that
+/// door takes the cut; the transactions kept keep their bytes, each written
+/// once; the subject stays, under its id; and a second cut changes nothing.
+/// The tip is never below a proof the whole carries: a header service that
+/// confirms a root has a tip at or past its height.
+#[test]
+fn the_cut_is_taken_wherever_the_whole_was() {
+    let (count, seed) = (forms_count(), form_seed());
+    let mut r = Rng(seed);
+    let mut wrong: Vec<(usize, String)> = Vec::new();
+    let mut tally: BTreeMap<&str, u64> = BTreeMap::new();
+    for n in 0..count {
+        let set = draw_set(&mut r);
+        let form = draw_form(&set, &mut r, n as u32);
+        let tip = draw_tip(&set, &mut r);
+        let written = form.write();
+        let tip = written.lifted(tip);
+        let whole = &written.bytes;
+        let Ok(mut beef) = bsv_sdk::transaction::Beef::from_binary(whole) else {
+            *tally.entry("not read").or_default() += 1;
+            continue;
+        };
+        let before = beef.clone();
+        let subject = beef.atomic_txid.expect("an AtomicBEEF");
+        let did = cut(&mut beef, &[subject], &[]);
+        *tally
+            .entry(match did {
+                Cut::Exact => "exact",
+                Cut::Dropped => "cut",
+                Cut::Contested => "left whole",
+            })
+            .or_default() += 1;
+        let short = atomic_bytes(&mut beef, subject).expect("written");
+        let mut say = |what: String| {
+            wrong.push((
+                form.copies.len(),
+                format!("form {n} (tip {tip:?}), {did:?}: {what}"),
+            ))
+        };
+        if did != Cut::Dropped
+            && short != atomic_bytes(&mut before.clone(), subject).expect("written")
+        {
+            say("its bytes moved".into());
+        }
+        if did == Cut::Dropped {
+            let mut seen = HashSet::new();
+            for entry in beef.txs() {
+                if !seen.insert(entry.txid()) {
+                    say(format!("{} is written twice", entry.txid()));
+                }
+                let held = before
+                    .txs()
+                    .iter()
+                    .any(|e| e.txid() == entry.txid() && e.raw_tx() == entry.raw_tx());
+                if !held {
+                    say(format!("the bytes of {} moved", entry.txid()));
+                }
+            }
+            if !seen.contains(&subject) {
+                say("the subject is gone".into());
+            }
+        }
+        let mut again = bsv_sdk::transaction::Beef::from_binary(&short).expect("read back");
+        cut(&mut again, &[subject], &[]);
+        if atomic_bytes(&mut again, subject).expect("written") != short {
+            say("a second cut moved it".into());
+        }
+        if matches!(library_verdict(whole, tip), Verdict::Valid { .. }) {
+            *tally.entry("taken by the verifier").or_default() += 1;
+            let v = library_verdict(&short, tip);
+            if !matches!(v, Verdict::Valid { .. }) {
+                say(format!("the verifier takes the whole, of the cut {v:?}"));
+            }
+        }
+        for (door, a, b) in [
+            ("inline", inline(whole, tip).0, inline(&short, tip).0),
+            (
+                "at rest",
+                at_rest(whole, tip, 1 << 16).0,
+                at_rest(&short, tip, 1 << 16).0,
+            ),
+        ] {
+            if a == A::Taken {
+                *tally.entry("taken by a door").or_default() += 1;
+                if b != A::Taken {
+                    say(format!("{door} takes the whole, of the cut {b:?}"));
+                }
+            }
+        }
+    }
+    println!(
+        "{count} forms, seed {seed:#x}: {tally:?}; {} wrong",
+        wrong.len()
+    );
+    wrong.sort();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong; the first ten by size:\n{}",
+        wrong.len(),
+        wrong
+            .iter()
+            .take(10)
+            .map(|(_, w)| w.as_str())
             .collect::<Vec<_>>()
             .join("\n")
     );

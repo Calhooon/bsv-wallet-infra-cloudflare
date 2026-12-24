@@ -14,56 +14,21 @@ use bsv_sdk::transaction::{Beef, Txid};
 use crate::error::{Error, Result};
 
 /// `whole`, a bundle this server built and judged, walked again from its
-/// `subjects` with the walk stopped at each of `known`.
+/// `subjects` with the walk stopped at each of `known`
+/// ([`crate::rests_on::cut_at_known`]).
 pub(crate) fn by_id_alone(
     whole: &[u8],
     subjects: &[String],
     known: &HashSet<Txid>,
 ) -> Result<Vec<u8>> {
     let fault = |e: bsv_sdk::Error| Error::InternalError(format!("BEEF of known txids: {e}"));
-    let whole = Beef::from_binary(whole).map_err(fault)?;
+    let mut beef = Beef::from_binary(whole).map_err(fault)?;
     let subjects: Vec<Txid> = subjects
         .iter()
         .filter_map(|txid| Txid::from_hex(txid).ok())
         .collect();
-    let mut trimmed = Beef::new();
-    let mut seen: HashSet<Txid> = subjects.iter().copied().collect();
-    let mut by_id: Vec<Txid> = Vec::new();
-    let mut pending = subjects;
-    while let Some(txid) = pending.pop() {
-        let Some(entry) = whole.find_txid(txid) else {
-            continue;
-        };
-        let Some(raw) = entry.raw_tx() else {
-            by_id.push(txid);
-            continue;
-        };
-        let proof = entry
-            .bump_index()
-            .and_then(|at| whole.bumps().get(at))
-            .cloned();
-        let proven = proof.is_some();
-        let at = proof.map(|bump| trimmed.merge_bump(bump));
-        trimmed.merge_raw_tx(raw.to_vec(), at).map_err(fault)?;
-        if proven {
-            continue;
-        }
-        for &input in entry.input_txids() {
-            if !seen.insert(input) {
-                continue;
-            }
-            if known.contains(&input) {
-                by_id.push(input);
-            } else {
-                pending.push(input);
-            }
-        }
-    }
-    for txid in by_id {
-        trimmed.merge_txid_only(txid);
-    }
-    trimmed.sort_txs();
-    trimmed.to_binary().map_err(fault)
+    crate::rests_on::cut_at_known(&mut beef, &subjects, known).map_err(fault)?;
+    beef.to_binary().map_err(fault)
 }
 
 #[cfg(test)]

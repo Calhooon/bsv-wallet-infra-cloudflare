@@ -13,6 +13,7 @@
 
 use crate::d1::Query;
 use crate::error::{Error, Result};
+use crate::rests_on::{proven_proofs_sql, Cut, ProvenTxProofRow};
 use crate::storage::internalize_action::generate_reference;
 use crate::types::{
     StorageCreateActionResult, StorageCreateTransactionInput, StorageCreateTransactionOutput,
@@ -121,23 +122,6 @@ struct TxInputBeefRow {
 struct ProvenTxReqInputBeefRow {
     proven_tx_req_id: Option<f64>,
     input_beef_hex: Option<String>,
-}
-
-/// The proofs `proven_txs` holds for `n` txids, a slice of a stored BEEF's
-/// unproven transactions.
-pub(crate) fn proven_proofs_sql(n: usize) -> String {
-    format!(
-        "SELECT proven_tx_id, txid, hex(merkle_path) as merkle_path_hex \
-         FROM proven_txs WHERE txid IN ({})",
-        crate::d1::chunks::placeholders(n)
-    )
-}
-
-#[derive(Debug, Deserialize)]
-struct ProvenTxProofRow {
-    proven_tx_id: Option<f64>,
-    txid: Option<String>,
-    merkle_path_hex: Option<String>,
 }
 
 /// Shared tx+proof data returned by `get_tx_with_proof`.
@@ -694,7 +678,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // =====================================================================
             // Step 12: Build input BEEF (ancestor proof chain)
             // =====================================================================
-            let input_beef = self.build_input_beef(&input_txids).await?;
+            let spends: Vec<crate::rests_on::Outpoint> = allocated_inputs
+                .iter()
+                .filter_map(|ci| Some((Txid::from_hex(&ci.txid).ok()?, ci.vout)))
+                .collect();
+            let input_beef = self.build_input_beef(&input_txids, &spends).await?;
             bench.borrow_mut().lap_with("build_beef", input_txids.len());
 
             // Store input BEEF on the transaction record.
@@ -1054,7 +1042,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// 472-473` at ts-stack 57c5f13). One whose answer would pass the
     /// response bound is that bound's own refusal.
     async fn bundle_of_held(&self, txid: &str, raw_len: usize) -> Result<Vec<u8>> {
-        let whole = match self.build_input_beef(&[txid.to_string()]).await {
+        let whole = match self.build_input_beef(&[txid.to_string()], &[]).await {
             Ok(Some(whole)) => whole,
             Ok(None) => return Err(beef_unverified(txid, "the bundle is empty")),
             Err(Error::ValidationError(why)) => return Err(beef_unverified(txid, &why)),
@@ -1070,7 +1058,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(whole)
     }
 
-    pub(crate) async fn build_input_beef(&self, input_txids: &[String]) -> Result<Option<Vec<u8>>> {
+    /// The BEEF of what `input_txids` rest on, each of them by its bytes: what
+    /// `createAction` answers and stores for an action that will spend the
+    /// outputs `spends` of them, and the bundle a list or a held transaction
+    /// is answered with. Cut before it is checked ([`crate::rests_on::cut`]).
+    pub(crate) async fn build_input_beef(
+        &self,
+        input_txids: &[String],
+        spends: &[crate::rests_on::Outpoint],
+    ) -> Result<Option<Vec<u8>>> {
         if input_txids.is_empty() {
             return Ok(None);
         }
@@ -1141,6 +1137,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             beef.bumps().len()
         );
         bench.lap("bump_repair");
+
+        // Only what the inputs rest on is checked, answered and stored.
+        let subjects: Vec<Txid> = input_txids
+            .iter()
+            .filter_map(|txid| Txid::from_hex(txid).ok())
+            .collect();
+        let whole = beef.txs().len();
+        let cut = crate::rests_on::cut(&mut beef, &subjects, spends);
+        if cut != Cut::Exact {
+            worker::console_log!("BEEF: {:?}: {} of {} txs", cut, beef.txs().len(), whole);
+        }
+        bench.lap("cut");
 
         // ChainTracker verification — match reference lines 2012-2053, but gated
         // on `beef_verification_mode` so operators can relax in degraded chain
@@ -1407,6 +1415,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if held(beef, &txid) {
                 continue;
             }
+            // Given by its id alone so far: the store's bytes take the id's
+            // place, and where the store has none the id stays.
+            let by_id = named(beef, &txid);
 
             // Tier 1-3: unified local lookup (proven_txs → transactions → proven_tx_reqs)
             let tx_data_opt = self.get_tx_with_proof(&txid).await?;
@@ -1433,7 +1444,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         // lookup below goes on as if none were stored.
                         match beef.merge_beef(&stored_beef) {
                             Ok(()) => {
-                                for beef_tx in stored_beef.txs() {
+                                // One the stored BEEF gives by its id alone
+                                // is still looked up in its turn.
+                                for beef_tx in
+                                    stored_beef.txs().iter().filter(|t| !t.is_txid_only())
+                                {
                                     processed_txids.insert(beef_tx.txid().to_string());
                                 }
                             }
@@ -1451,7 +1466,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
 
             // Network fallback — only when local returned nothing.
-            let tx_data_opt = if tx_data_opt.is_none() {
+            let tx_data_opt = if tx_data_opt.is_none() && by_id {
+                continue;
+            } else if tx_data_opt.is_none() {
                 self.try_network_fallback(&txid).await?
             } else {
                 tx_data_opt
@@ -1494,7 +1511,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     continue;
                 }
 
-                if bump_index.is_none() {
+                let proven = Txid::from_hex(&txid)
+                    .ok()
+                    .and_then(|t| beef.find_txid(t))
+                    .is_some_and(|t| t.has_proof());
+                if !proven {
                     // No proof — recurse into input ancestors.
                     for input_txid in parse_input_txids(&tx_data.raw_tx) {
                         if !processed_txids.contains(&input_txid)
@@ -1531,6 +1552,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// ancestors >4KB were previously dropped silently.
     async fn get_tx_with_proof(&self, txid: &str) -> Result<Option<BeefTxData>> {
         let store = crate::r2::BlobStore::new(self.blobs);
+        // The proof of a proven row whose bytes are not there: it goes with
+        // the bytes a later tier holds.
+        let mut held_proof: Option<Vec<u8>> = None;
 
         // -- Tier 1: proven_txs --
         let row: Option<ProvenTxLookupRow> = Query::new(
@@ -1564,6 +1588,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }));
             }
             // raw_tx unexpectedly missing — fall through to next tier.
+            held_proof = merkle_path;
         }
 
         // -- Tier 2: transactions --
@@ -1598,14 +1623,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
             if let Some(beef_bytes) = &input_beef {
                 if let Some(found) = entry_of_stored_beef(beef_bytes, txid) {
-                    return Ok(Some(found));
+                    return Ok(Some(BeefTxData {
+                        merkle_path: held_proof.or(found.merkle_path),
+                        ..found
+                    }));
                 }
             }
 
             if let Some(raw_tx_bytes) = raw_tx {
                 return Ok(Some(BeefTxData {
                     raw_tx: raw_tx_bytes,
-                    merkle_path: None,
+                    merkle_path: held_proof,
                 }));
             }
         }
@@ -1642,14 +1670,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
             if let Some(beef_bytes) = &input_beef {
                 if let Some(found) = entry_of_stored_beef(beef_bytes, txid) {
-                    return Ok(Some(found));
+                    return Ok(Some(BeefTxData {
+                        merkle_path: held_proof.or(found.merkle_path),
+                        ..found
+                    }));
                 }
             }
 
             if let Some(raw_tx_bytes) = raw_tx {
                 return Ok(Some(BeefTxData {
                     raw_tx: raw_tx_bytes,
-                    merkle_path: None,
+                    merkle_path: held_proof,
                 }));
             }
         }
@@ -1915,9 +1946,6 @@ async fn decode_blob_with_r2(
     Ok(None)
 }
 
-/// Parse input source txids directly from raw transaction binary.
-/// This avoids Transaction::from_binary which doesn't populate source_txid.
-/// Format: version(4) + varint(vin_count) + [prev_txid(32) + prev_vout(4) + varint(script_len) + script + sequence(4)] ...
 /// The `data.code` of a named input that cannot be used.
 pub(crate) const INPUT_UNAVAILABLE_CODE: &str = "ERR_INPUT_UNAVAILABLE";
 
@@ -2113,8 +2141,17 @@ fn first_three(ids: &[Txid]) -> Vec<String> {
     ids.iter().take(3).map(|t| t.to_string()).collect()
 }
 
-/// Whether the BEEF holds an entry under `txid`; a text that is no txid names none.
+/// Whether the BEEF holds the bytes of `txid`; a text that is no txid names
+/// none, and an entry of an id alone holds none.
 fn held(beef: &Beef, txid: &str) -> bool {
+    Txid::from_hex(txid)
+        .ok()
+        .and_then(|t| beef.find_txid(t))
+        .is_some_and(|entry| !entry.is_txid_only())
+}
+
+/// Whether the BEEF has an entry under `txid`, its bytes or its id alone.
+fn named(beef: &Beef, txid: &str) -> bool {
     Txid::from_hex(txid)
         .ok()
         .and_then(|t| beef.find_txid(t))
@@ -2134,95 +2171,14 @@ fn entry_of_stored_beef(beef_bytes: &[u8], txid: &str) -> Option<BeefTxData> {
     })
 }
 
+/// The txids of the transactions `raw_tx` spends, one an input.
 fn parse_input_txids(raw_tx: &[u8]) -> Vec<String> {
-    let mut result = Vec::new();
-    if raw_tx.len() < 5 {
-        return result;
-    }
-
-    let mut pos = 4; // skip version
-
-    // Read vin count (varint)
-    let (vin_count, new_pos) = match read_varint_at(raw_tx, pos) {
-        Some(v) => v,
-        None => return result,
-    };
-    pos = new_pos;
-
-    for _ in 0..vin_count {
-        if pos + 36 > raw_tx.len() {
-            break;
-        }
-        // Read 32-byte prev_txid (internal byte order → reverse for display)
-        let mut txid_bytes = [0u8; 32];
-        txid_bytes.copy_from_slice(&raw_tx[pos..pos + 32]);
-        txid_bytes.reverse();
-        let txid_hex = hex::encode(txid_bytes);
-        pos += 32;
-
-        // Skip prev_vout (4 bytes)
-        pos += 4;
-
-        // Skip script (varint length + script bytes)
-        let (script_len, new_pos) = match read_varint_at(raw_tx, pos) {
-            Some(v) => v,
-            None => break,
-        };
-        pos = new_pos + script_len as usize;
-
-        // Skip sequence (4 bytes)
-        pos += 4;
-
-        // Skip coinbase inputs (txid all zeros)
-        if txid_hex != "0000000000000000000000000000000000000000000000000000000000000000" {
-            result.push(txid_hex);
-        }
-    }
-
-    result
-}
-
-/// Read a Bitcoin varint from a byte slice at the given position.
-/// Returns (value, new_position) or None on out-of-bounds.
-fn read_varint_at(data: &[u8], pos: usize) -> Option<(u64, usize)> {
-    if pos >= data.len() {
-        return None;
-    }
-    let first = data[pos];
-    match first {
-        0..=0xfc => Some((first as u64, pos + 1)),
-        0xfd => {
-            if pos + 3 > data.len() {
-                return None;
-            }
-            let val = u16::from_le_bytes([data[pos + 1], data[pos + 2]]);
-            Some((val as u64, pos + 3))
-        }
-        0xfe => {
-            if pos + 5 > data.len() {
-                return None;
-            }
-            let val =
-                u32::from_le_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]]);
-            Some((val as u64, pos + 5))
-        }
-        0xff => {
-            if pos + 9 > data.len() {
-                return None;
-            }
-            let val = u64::from_le_bytes([
-                data[pos + 1],
-                data[pos + 2],
-                data[pos + 3],
-                data[pos + 4],
-                data[pos + 5],
-                data[pos + 6],
-                data[pos + 7],
-                data[pos + 8],
-            ]);
-            Some((val, pos + 9))
-        }
-    }
+    crate::rests_on::outpoints(raw_tx)
+        .into_iter()
+        // A coinbase input spends nothing.
+        .filter(|(prev, _)| !prev.is_null())
+        .map(|(prev, _)| prev.to_string())
+        .collect()
 }
 
 /// Estimate transaction size in bytes.
@@ -2769,96 +2725,6 @@ mod tests {
         // Matches bsv-wallet-toolbox-rs MAX_BEEF_RECURSION_DEPTH (and the TS
         // toolbox). If this ever changes, sync with the reference.
         assert_eq!(MAX_BEEF_DEPTH, 12);
-    }
-
-    // =========================================================================
-    // read_varint_at
-    // =========================================================================
-
-    #[test]
-    fn test_read_varint_at_single_byte() {
-        let data = [42u8];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 42);
-        assert_eq!(new_pos, 1);
-    }
-
-    #[test]
-    fn test_read_varint_at_zero() {
-        let data = [0u8];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 0);
-        assert_eq!(new_pos, 1);
-    }
-
-    #[test]
-    fn test_read_varint_at_max_single_byte() {
-        let data = [0xfcu8];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 0xfc);
-        assert_eq!(new_pos, 1);
-    }
-
-    #[test]
-    fn test_read_varint_at_two_byte() {
-        let data = [0xfdu8, 0x00, 0x01]; // 256
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 256);
-        assert_eq!(new_pos, 3);
-    }
-
-    #[test]
-    fn test_read_varint_at_four_byte() {
-        let data = [0xfeu8, 0x00, 0x00, 0x01, 0x00]; // 65536
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 65536);
-        assert_eq!(new_pos, 5);
-    }
-
-    #[test]
-    fn test_read_varint_at_eight_byte() {
-        let data = [0xffu8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
-        let (val, new_pos) = read_varint_at(&data, 0).unwrap();
-        assert_eq!(val, 0x100000000);
-        assert_eq!(new_pos, 9);
-    }
-
-    #[test]
-    fn test_read_varint_at_with_offset() {
-        let data = [0x00, 0x00, 42u8];
-        let (val, new_pos) = read_varint_at(&data, 2).unwrap();
-        assert_eq!(val, 42);
-        assert_eq!(new_pos, 3);
-    }
-
-    #[test]
-    fn test_read_varint_at_out_of_bounds() {
-        let data = [42u8];
-        assert!(read_varint_at(&data, 5).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_empty() {
-        let data: [u8; 0] = [];
-        assert!(read_varint_at(&data, 0).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_truncated_two_byte() {
-        let data = [0xfdu8, 0x00]; // needs 3 bytes, only 2
-        assert!(read_varint_at(&data, 0).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_truncated_four_byte() {
-        let data = [0xfeu8, 0x00, 0x00, 0x01]; // needs 5, only 4
-        assert!(read_varint_at(&data, 0).is_none());
-    }
-
-    #[test]
-    fn test_read_varint_at_truncated_eight_byte() {
-        let data = [0xffu8, 0x00, 0x00, 0x00, 0x00]; // needs 9, only 5
-        assert!(read_varint_at(&data, 0).is_none());
     }
 
     // =========================================================================

@@ -459,6 +459,9 @@ enum BeefBlob<'b> {
         reference: &'b BeefAtRest,
         /// The signed-in caller, the one the object must name (NL-7c).
         caller: &'b str,
+        /// The bundle cut, where the object carries more than the subject
+        /// rests on: these bytes are stored in the object's place.
+        cut: Option<&'b [u8]>,
     },
 }
 
@@ -747,6 +750,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 txid,
             }
         };
+        let more = !crate::rests_on::is_exact(&beef, &[subject_id]);
         drop(beef);
 
         // The local script check (#72, #50), before any write and any
@@ -763,7 +767,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
         .await?;
 
-        self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(&args.tx), false)
+        let cut = if more {
+            self.cut_payment(&args.tx, &subject.txid).await
+        } else {
+            None
+        };
+        let bytes = cut.as_deref().unwrap_or(&args.tx);
+        self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(bytes), false)
             .await
     }
 
@@ -809,6 +819,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         .await?;
         drop(source);
         drop(object);
+        let more = reading.carries_more;
         let subject = Subject {
             txid: reading.txid,
             raw_tx: reading.raw_tx,
@@ -821,10 +832,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // Small enough for D1: verified above, stored and broadcast the
             // inline way.
             let bytes = crate::beef_at_rest::read_small(store, &reference, caller).await?;
+            let cut = self.cut_payment(&bytes, &subject.txid).await;
+            let bytes = cut.as_deref().unwrap_or(&bytes);
             return self
-                .internalize_subject(user_id, &args, subject, BeefBlob::Inline(&bytes), false)
+                .internalize_subject(user_id, &args, subject, BeefBlob::Inline(bytes), false)
                 .await;
         }
+        // Only an object that carries more than the subject rests on is read
+        // again to be cut, where its parse is within the budget; any other is
+        // stored by the streamed copy, as it rests.
+        let cut = if more {
+            let bytes = crate::beef_at_rest::read_small(store, &reference, caller).await?;
+            self.cut_payment(&bytes, &subject.txid).await
+        } else {
+            None
+        };
         self.internalize_subject(
             user_id,
             &args,
@@ -833,10 +855,34 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 store,
                 reference: &reference,
                 caller,
+                cut: cut.as_deref(),
             },
             false,
         )
         .await
+    }
+
+    /// The payment `tx`, an AtomicBEEF of `txid` a door has taken, cut to what
+    /// it rests on, for what is stored and sent ([`crate::rests_on::cut`]).
+    /// `None` where it carries nothing more, or its parse would pass the
+    /// budget: then the caller's own bytes are stored and sent, unmoved. Where
+    /// something is dropped, a transaction the store holds a proof for is
+    /// given it, since what is dropped may have shown it to be mined.
+    async fn cut_payment(&self, tx: &[u8], txid: &str) -> Option<Vec<u8>> {
+        use crate::rests_on::{atomic_bytes, cut, with_what_the_store_holds, Cut, Store};
+        let subject = Txid::from_hex(txid).ok()?;
+        let mut beef = parse_inline_beef(tx).ok()?;
+        if cut(&mut beef, &[subject], &[]) != Cut::Dropped {
+            return None;
+        }
+        let store = Store {
+            db: self.db,
+            blobs: self.blobs,
+            headers: self.header_provider,
+        };
+        with_what_the_store_holds(&mut beef, subject, &store).await;
+        cut(&mut beef, &[subject], &[]);
+        atomic_bytes(&mut beef, subject).ok()
     }
 
     /// Steps 2 to 10 of internalizeAction: the subject, verified, into the
@@ -1686,7 +1732,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         beef: &BeefBlob<'_>,
     ) -> Result<Option<Vec<u8>>> {
         match beef {
-            BeefBlob::Inline(bytes) => {
+            BeefBlob::Inline(bytes)
+            | BeefBlob::AtRest {
+                cut: Some(bytes), ..
+            } => {
                 let store = crate::r2::BlobStore::new(self.blobs);
                 Ok(store.put(table, id, "input_beef", bytes).await?.0)
             }
@@ -1694,6 +1743,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 store,
                 reference,
                 caller,
+                cut: None,
             } => {
                 let key = crate::r2::r2_key(table, id, "input_beef");
                 crate::beef_at_rest::copy_to(store, reference, caller, self.blobs, &key).await?;

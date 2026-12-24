@@ -720,12 +720,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // `None` when the call sent nothing.
         let mut sent_word: Option<ReviewActionResultStatus> = None;
         if tx_status == "sending" && !args.is_delayed {
-            let beef_hex_opt: Option<String> = input_beef_bytes.as_ref().and_then(|ib| {
-                use bsv_sdk::transaction::Beef;
-                match Beef::from_binary(ib).and_then(|mut beef| {
-                    beef.merge_raw_tx(raw_tx.to_vec(), None)?;
-                    beef.to_binary()
-                }) {
+            // What was judged, with the proofs and the bytes the store holds
+            // for what it carries without them.
+            let store = crate::rests_on::Store {
+                db: self.db,
+                blobs: self.blobs,
+                headers: self.header_provider,
+            };
+            let beef_hex_opt: Option<String> = match input_beef_bytes.as_deref() {
+                Some(ib) => match crate::rests_on::to_send(ib, raw_tx, &store).await {
                     Ok(bytes) => Some(hex::encode(bytes)),
                     Err(e) => {
                         worker::console_error!(
@@ -735,8 +738,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         );
                         None
                     }
-                }
-            });
+                },
+                None => None,
+            };
 
             let broadcast_result = match &beef_hex_opt {
                 Some(beef_hex) => self.broadcast.broadcast_beef(beef_hex).await,

@@ -25,6 +25,7 @@ pub mod json_text;
 pub mod monitor;
 pub mod node_word;
 pub mod r2;
+pub mod rests_on;
 pub mod services;
 pub mod storage;
 pub mod types;

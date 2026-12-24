@@ -46,6 +46,18 @@ form and what this server does with it.
   1,500,000 items the answer is `413`, `ERR_PARAMS_TOO_LARGE`.
 - **A payment presented again is finished whether or not the presentation
   carries its proof.**
+- **A bundle this server writes carries what its subject rests on**: each line
+  of its ancestry to the first proven transaction, each direct input's parent
+  by its bytes wherever the store holds them, and a transaction the store
+  holds a proof for with that proof; nothing else. So for `createAction`'s
+  `inputBeef`, `listOutputs`'s bundle, `getBeefForTxid`'s `beef`, the bundle
+  an action or a payment is sent with, the one a payment is stored with, and
+  the monitor's sends and compaction. A payment that carries nothing more is
+  stored as it came. One bundle stays whole: where a mined transaction on none
+  of those lines spends a coin the subject needs, so that whoever reads the
+  bundle finds it. The definition and the cut are one module,
+  `src/rests_on.rs`. What a payment door takes or refuses for given bytes is
+  unchanged, and stored rows are not rewritten.
 - **`getBeefForTxid` answers an unproven transaction its caller holds with the
   bundle it rests on**: `beef`, a BEEF as one hex text, the transaction and
   its ancestors back to proofs, checked before it is answered. One whose
