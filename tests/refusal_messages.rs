@@ -9,6 +9,7 @@
 
 use bsv_sdk::transaction::beef_stream::ChainTip;
 use rust_wallet_infra::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
+use rust_wallet_infra::door::bounds::{bound_response, MAX_RESPONSE_BYTES};
 use rust_wallet_infra::door::errors::rpc_error;
 use rust_wallet_infra::door::payment;
 use rust_wallet_infra::error::Error;
@@ -289,6 +290,19 @@ fn before_a_send(p: &Payment) -> (&'static str, Error) {
         Some(SendJudgment::Refused(e)) => ("processAction", e),
         other => panic!("processAction: {other:?}"),
     }
+}
+
+/// The words of `method`'s refusal where its answer passes the response bound:
+/// `413`, `-32005`.
+fn past_the_response_bound(method: &str) -> Error {
+    let past = "x".repeat(MAX_RESPONSE_BYTES as usize + 1);
+    let (status, text) = bound_response(past, &serde_json::json!(1), method);
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (status, &answer["error"]["code"]),
+        (413, &serde_json::json!(-32005))
+    );
+    Error::ValidationError(answer["error"]["message"].as_str().unwrap().to_string())
 }
 
 /// The refusal of `p` at each door, the tip held at `tip`.
@@ -573,6 +587,10 @@ fn the_messages_in_this_table_are_pinned() {
         &without_its_parent(true, true),
         &without_its_parent(true, false),
     ));
+    // An answer past the response bound, whose text a listing completes.
+    for method in ["listOutputs", "listActions", "getBeefForTxid"] {
+        met.push((method, past_the_response_bound(method)));
+    }
     let table: &[(&str, &str, &str, &str)] = &[
         ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
         ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 162: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
@@ -637,6 +655,9 @@ fn the_messages_in_this_table_are_pinned() {
         ("", "", "at rest", "the BEEF at rest is refused at offset 84: StubNotProven (StubNotProven { txid: [142, 230, 255, 208, 138, 255, 114, 152, 203, 198, 226, 22, 247, 183, 48, 238, 74, 175, 34, 138, 53, 114, 230, 65, 83, 107, 143, 89, 243, 213, 179, 89] })"),
         ("", "", "inline", "BEEF structure is invalid: missing inputs or broken proof chain"),
         ("", "", "inline", "The tx parameter must be valid AtomicBEEF"),
+        ("", "", "listOutputs", "The requested response exceeds the configured service limit. Ask for fewer outputs a call, by limit and offset."),
+        ("", "", "listActions", "The requested response exceeds the configured service limit. Ask for fewer actions a call, by limit and offset."),
+        ("", "", "getBeefForTxid", "The requested response exceeds the configured service limit."),
     ];
     let met: Vec<(String, String, &str, String)> = met
         .iter()

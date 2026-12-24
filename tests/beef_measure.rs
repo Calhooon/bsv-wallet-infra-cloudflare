@@ -907,7 +907,7 @@ fn create_result(sources: &[Vec<u8>], inputs: usize) -> StorageCreateActionResul
 fn response_peak(build: impl FnOnce() -> String) -> ((u16, String), usize) {
     peak_of(move || {
         let text = build();
-        let (status, text) = bound_response(text, &json!(7));
+        let (status, text) = bound_response(text, &json!(7), "createAction");
         let body = serde_json::to_vec(&raw(&text).unwrap()).unwrap();
         let in_payload = body.clone();
         let mut payload = Vec::with_capacity(body.len() + 64);

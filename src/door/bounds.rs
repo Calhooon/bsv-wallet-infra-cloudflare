@@ -208,18 +208,25 @@ pub fn json_len(value: &Value) -> u64 {
     count.0
 }
 
-/// The response as it goes out: its text within the bound, or the
-/// reference's `413 -32005` naming the request's `id`
-/// (`StorageServer.ts:666-668, 737-746`). A method that knew its answer would
-/// pass the bound before building it wrote that refusal itself.
-pub fn bound_response(text: String, id: &Value) -> (u16, String) {
-    // A value of texts and numbers, which always writes.
-    let refusal =
-        crate::json_text::to_string(&response_size_refusal(id)).expect("a refusal's text");
-    if text.len() as u64 > MAX_RESPONSE_BYTES || text == refusal {
-        return (413, refusal);
+/// The response of `method` as it goes out: its text within the bound, or
+/// the reference's `413 -32005` naming the request's `id`
+/// (`StorageServer.ts:666-668, 737-746`), a listing's with what to ask for
+/// instead. A method that knew its answer would pass the bound before
+/// building it wrote that refusal itself.
+pub fn bound_response(text: String, id: &Value, method: &str) -> (u16, String) {
+    // Values of texts and numbers, which always write.
+    let write = |refusal: &Value| crate::json_text::to_string(refusal).expect("a refusal's text");
+    let mut refusal = response_size_refusal(id);
+    if text.len() as u64 <= MAX_RESPONSE_BYTES && text != write(&refusal) {
+        return (200, text);
     }
-    (200, text)
+    let instead = match method {
+        "listOutputs" => " Ask for fewer outputs a call, by limit and offset.",
+        "listActions" => " Ask for fewer actions a call, by limit and offset.",
+        _ => "",
+    };
+    refusal["error"]["message"] = format!("{RESPONSE_SIZE_TEXT}{instead}").into();
+    (413, write(&refusal))
 }
 
 /// The refusal of a response past the bound.
@@ -327,17 +334,17 @@ mod tests {
     fn a_response_over_the_bound_is_413_minus_32005() {
         let text = |v: &Value| serde_json::to_string(v).unwrap();
         let small = text(&json!({"jsonrpc": "2.0", "result": 1, "id": 7}));
-        assert_eq!(bound_response(small.clone(), &json!(7)), (200, small));
+        assert_eq!(bound_response(small.clone(), &json!(7), "m"), (200, small));
         let big = text(&json!({"result": "x".repeat(MAX_RESPONSE_BYTES as usize)}));
-        let (status, body) = bound_response(big, &json!(7));
+        let (status, body) = bound_response(big, &json!(7), "m");
         assert_eq!(status, 413);
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["error"]["code"], -32005);
         assert_eq!(body["id"], 7);
         // At the bound, the response goes out; one byte past it, it does not.
         let at = "x".repeat(MAX_RESPONSE_BYTES as usize);
-        assert_eq!(bound_response(at.clone(), &json!(7)).0, 200);
-        assert_eq!(bound_response(at + "x", &json!(7)).0, 413);
+        assert_eq!(bound_response(at.clone(), &json!(7), "m").0, 200);
+        assert_eq!(bound_response(at + "x", &json!(7), "m").0, 413);
     }
 
     #[test]
@@ -346,8 +353,8 @@ mod tests {
         let text = crate::json_text::to_string(&refusal).unwrap();
         let past = "x".repeat(MAX_RESPONSE_BYTES as usize + 1);
         assert_eq!(
-            bound_response(text, &json!(7)),
-            bound_response(past, &json!(7))
+            bound_response(text, &json!(7), "listOutputs"),
+            bound_response(past, &json!(7), "listOutputs")
         );
     }
 

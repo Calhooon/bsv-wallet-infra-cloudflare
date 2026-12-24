@@ -703,7 +703,7 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
     let auth = AuthId::new(&auth_context.identity_key);
 
     // Dispatch
-    let rpc_id = rpc_request.id.clone();
+    let (rpc_id, method) = (rpc_request.id.clone(), rpc_request.method.clone());
     let result = dispatch::dispatch(
         &mut storage,
         &rpc_request.method,
@@ -714,7 +714,7 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
     .await;
 
     // Return signed JSON-RPC response, within the response bound (#22): 413 -32005 beyond 8 MiB.
-    let (status, text) = door::bounds::bound_response(result, &rpc_id);
+    let (status, text) = door::bounds::bound_response(result, &rpc_id, &method);
     let body = json_rpc::raw(&text).map_err(|e| Error::from(e.to_string()))?;
     sign_json_response(&body, status, &[], &session).map_err(|e| Error::from(e.to_string()))
 }
