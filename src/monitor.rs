@@ -635,13 +635,16 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
     // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
     // accrue attempts and sink, so a wall of stuck rows can no longer
     // permanently occupy the LIMIT-100 window and starve fresh sends
-    // (including the escalation's Rebroadcast → 'unsent' handoff).
+    // (including the escalation's Rebroadcast → 'unsent' handoff). A request
+    // queued behind its user's others counts them with its attempts
+    // (`QUEUED_BEHIND_SQL`), so one user's many leave room for each other user.
     let rows: Vec<UnsentTxRow> = Query::new(
         "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx, \
          batch, hex(input_beef) as input_beef \
          FROM proven_tx_reqs \
          WHERE status IN ('unsent', 'sending') \
-         ORDER BY attempts ASC, created_at ASC \
+         ORDER BY attempts + COALESCE(CASE WHEN json_valid(history) \
+                  THEN json_extract(history, '$.queuedBehind') END, 0) ASC, created_at ASC \
          LIMIT 100",
     )
     .fetch_all(db)
@@ -821,6 +824,9 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                 )
                 .await
                 .map_err(|e| Error::from(e.to_string()))?;
+                crate::storage::tracker_rule::record_send_refused(db, &txid, outcome)
+                    .await
+                    .map_err(|e| Error::from(e.to_string()))?;
                 Query::new("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
                     .bind(Utc::now().to_rfc3339()).bind(req_id).execute(db).await
                     .map_err(|e| Error::from(e.to_string()))?;

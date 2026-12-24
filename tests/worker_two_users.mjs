@@ -54,14 +54,20 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
 let failed = 0, ran = 0
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 // The broadcaster stub: Arcade's verdict on its events stream, by `arcade`: accept
-// (SEEN_ON_NETWORK) or unverified (RECEIVED, no verdict). ARC takes the monitor's send while
-// `arcTakes`. The second source knows no transaction; `duringAsk` runs as it is asked.
-let arcade = 'accept', arcTakes = false, duringAsk = null
+// (SEEN_ON_NETWORK) or unverified (RECEIVED, no verdict); or its answer to the submission:
+// invalid (a structural refusal) or policy (a policy refusal, 465). ARC takes the monitor's
+// send while `arcTakes`. The second source knows no transaction, and gives no answer while
+// `silent`; at a monitor pass it knows what it is asked (`known`), so no proof is fetched;
+// `duringAsk` runs as it is asked.
+let arcade = 'accept', arcTakes = false, silent = false, known = false, duringAsk = null
 const roots = new Map()
 const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true' }, async request => {
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
-  if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) return json({ txStatus: 'RECEIVED' }, 202)
+  const submitted = url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)
+  if (submitted && arcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
+  if (submitted && arcade === 'policy') return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
+  if (submitted) return json({ txStatus: 'RECEIVED' }, 202)
   if (url.host === 'arcade.test' && url.pathname === '/events') return new Response(`data: ${JSON.stringify({ txid: url.searchParams.get('callbackToken'), txStatus: arcade === 'accept' ? 'SEEN_ON_NETWORK' : 'RECEIVED' })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
   if (url.host === 'arcade.test' && url.pathname === '/policy') return json({ policy: { miningFee: { satoshis: 100, bytes: 1000 } } })
   if (arcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
@@ -75,7 +81,8 @@ const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test',
   if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
     const { txids } = JSON.parse(await request.text())
     if (duringAsk) await duringAsk()
-    return json(txids.map(t => ({ txid: t, error: 'unknown' })))
+    if (silent) return new Response('fixture: no answer', { status: 500 })
+    return json(txids.map(t => known ? { txid: t } : { txid: t, error: 'unknown' }))
   }
   return new Response('not found', { status: 404 })
 })
@@ -93,8 +100,11 @@ try {
   }
   const present = (call, n, atomic, index = 0) => call('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [paid(n, index)], description: 'a payment received', labels: [], seekPermission: false }])
   const monitorRun = async () => {
-    const response = await w.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', w.base), { method: 'POST' })
-    assert.equal(response.status, 200, await response.text())
+    known = true
+    try {
+      const response = await w.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', w.base), { method: 'POST' })
+      assert.equal(response.status, 200, await response.text())
+    } finally { known = false }
   }
   const DAY = 850000
   // A coin a user takes into its own basket: output 0 of a proven transaction, any script spends it.
@@ -134,7 +144,13 @@ try {
   })
   const requestOf = async t => { const r = await w.db.prepare('SELECT status, attempts, hex(input_beef) AS beef FROM proven_tx_reqs WHERE txid = ?').bind(t).first(); return r && { ...r } }
   const coinOf = async (user, n) => (await w.db.prepare('SELECT spendable FROM outputs WHERE user_id = ? AND txid = ? AND vout = 0').bind(user, txid(fundingOf(n))).first()).spendable
-  await check('t1 abortAction of a transaction another user also holds is refused, and every row of both stays; a transaction its maker alone holds is aborted and its input freed', async () => {
+  // An action of a user that spends its coin `n`, signed and kept, held unsent unless `how` says.
+  const heldUnsent = async (call, n, how = { noSend: true }) => {
+    const a = await actionOf(call, await takeCoin(call, n))
+    const r = await processOf(call, a.reference, a.tx, how); assert.ok(r.result, JSON.stringify(r))
+    return a
+  }
+  await check('t1 abortAction of a transaction that waits on another user\'s send is refused, and every row of both stays; a transaction its maker alone holds is aborted and its input freed', async () => {
     const n = 7001
     const a = await actionOf(rpcB, await takeCoin(rpcB, n))
     const kept = await processOf(rpcB, a.reference, a.tx, { noSend: true }); assert.ok(kept.result, JSON.stringify(kept))
@@ -148,7 +164,9 @@ try {
       assert.deepEqual(await heldBy(userA, a.t), before[0], 'the payee\'s rows')
       assert.equal((await requestOf(a.t)).status, before[2])
       assert.equal(refused.error?.code, -32602, JSON.stringify(refused))
-      assert.ok(refused.error.message.endsWith(`Cannot abort: transaction ${a.t} has been handed on and may still be sent`), refused.error.message)
+      assert.ok(refused.error.message.endsWith(`Cannot abort: transaction ${a.t} has been sent or may still be sent`), refused.error.message)
+      // What the refusal says, the caller's own read of the request says too.
+      assert.equal((await rpcB('findProvenTxReqs', [{}, { txids: [a.t] }])).result[0].status, 'unsent')
       assert.deepEqual(await heldBy(userB, a.t), before[1])
       const alone = await actionOf(rpcB, await takeCoin(rpcB, n + 1))
       const held = await processOf(rpcB, alone.reference, alone.tx, { noSend: true }); assert.ok(held.result, JSON.stringify(held))
@@ -188,7 +206,7 @@ try {
     const before = [await heldBy(userA, a.t), await requestOf(a.t)]
     const b = await actionOf(rpcB, await takeCoin(rpcB, n + 1)); assert.notEqual(b.t, a.t)
     const refused = await processOf(rpcB, b.reference, a.tx, { noSend: true })
-    assert.deepEqual((await heldBy(userB, a.t)).transactions, [], 'a row of the caller\'s under another\'s transaction')
+    assert.deepEqual((await heldBy(userB, a.t)).transactions, [], 'the caller\'s rows')
     assert.deepEqual([await heldBy(userA, a.t), await requestOf(a.t)], before)
     assert.equal(refused.error?.code, -32602, JSON.stringify(refused)); assert.match(refused.error.message, /rawTx inputs not equal to the inputs of the action\.$/)
     // One input more, or one named twice, is another transaction too.
@@ -197,6 +215,8 @@ try {
       const r = await processOf(rpcB, b.reference, signed(inputs, b.outputs), { noSend: true })
       assert.match(r.error?.message ?? '', /rawTx inputs not equal to the inputs of the action\.$/, JSON.stringify(r))
     }
+    const withNull = signed([own, { sourceTxid: '00'.repeat(32), sourceVout: 0 }], b.outputs)
+    assert.match((await processOf(rpcB, b.reference, withNull, { noSend: true })).error?.message ?? 'taken', /rawTx inputs not equal to the inputs of the action\.$/)
     const taken = await processOf(rpcB, b.reference, b.tx); assert.ok(taken.result, JSON.stringify(taken))
     assert.deepEqual(answerOf(taken), { swr: [[b.t, 'unproven']], ndr: [[b.t, 'success']] })
     assert.deepEqual((await heldBy(userB, b.t)).transactions, ['unproven'])
@@ -235,17 +255,25 @@ try {
     const again = await processOf(rpcB, d.reference, d.tx); assert.ok(again.result, JSON.stringify(again))
     assert.equal((await requestOf(c.t)).status, 'completed')
   })
-  await check('t7 processAction does not queue again a transaction another user has aborted: its request stays ended, and that user\'s coin stays its own to spend', async () => {
+  await check('t7 processAction of a transaction whose request has ended here is refused with nothing written, however it is to be sent; the action can then be aborted, and each user\'s coin stays its own to spend', async () => {
     const n = 7010
-    const a = await actionOf(w.rpc, await takeCoin(w.rpc, n))
-    const kept = await processOf(w.rpc, a.reference, a.tx, { noSend: true }); assert.ok(kept.result, JSON.stringify(kept))
+    const a = await heldUnsent(w.rpc, n)
     const aborted = await abortOf(w.rpc, a.reference); assert.ok(aborted.result, JSON.stringify(aborted))
-    const b = await actionOf(rpcB, await takeCoin(rpcB, n))
-    const queued = await processOf(rpcB, b.reference, b.tx, { delayed: true }); assert.ok(queued.result, JSON.stringify(queued))
+    const b = await actionOf(rpcB, await takeCoin(rpcB, n)); assert.equal(b.t, a.t)
+    const rowOf = async () => (await w.db.prepare('SELECT status, txid FROM transactions WHERE reference = ?').bind(b.reference).first())
+    const outputsOf = async () => (await w.db.prepare('SELECT vout, txid, spendable FROM outputs WHERE transaction_id = (SELECT transaction_id FROM transactions WHERE reference = ?) ORDER BY vout').bind(b.reference).all()).results.map(o => ({ ...o }))
+    const before = [{ ...await rowOf() }, await outputsOf(), await requestOf(a.t)]
+    assert.deepEqual([before[0], before[2].status], [{ status: 'unsigned', txid: null }, 'invalid'])
+    for (const how of [{ delayed: true }, { noSend: true }, {}]) {
+      const r = await processOf(rpcB, b.reference, b.tx, how)
+      assert.equal(r.error?.code, -32602, JSON.stringify(r)); assert.match(r.error.message, /has been ended here; abort the action or sign another transaction$/)
+      assert.deepEqual([{ ...await rowOf() }, await outputsOf(), await requestOf(a.t)], before)
+    }
     arcTakes = true
     try { await monitorRun() } finally { arcTakes = false }
     assert.equal((await requestOf(a.t)).status, 'invalid')
     assert.deepEqual((await heldBy(userA, a.t)).transactions, ['failed']); assert.equal(await coinOf(userA, n), 1)
+    const freed = await abortOf(rpcB, b.reference); assert.ok(freed.result, JSON.stringify(freed)); assert.equal(await coinOf(userB, n), 1)
   })
   await check('t8 relinquishCertificate by certificateId answers only of the caller\'s own certificates: 0 for any other number, 1 for its own', async () => {
     const add = async (user, serial) => { await w.exec("INSERT INTO certificates (user_id, serial_number, type, certifier, subject, revocation_outpoint, signature) VALUES (?, ?, 'dHlwZQ==', '02aa', '02bb', ?, '00')", user, serial, `${'00'.repeat(32)}.0`); return (await w.db.prepare('SELECT certificate_id FROM certificates WHERE serial_number = ?').bind(serial).first()).certificate_id }
@@ -256,7 +284,7 @@ try {
     assert.equal(await live(theirs), true)
     assert.deepEqual(await ask(own), { result: 1, error: undefined }); assert.equal(await live(own), false)
   })
-  await check('t9 findProvenTxReqs answers a request\'s input BEEF to the transaction\'s maker and to a holder who alone holds it, null to any other holder', async () => {
+  await check('t9 findProvenTxReqs answers a request\'s input BEEF to the user whose call stored it, null to any other holder', async () => {
     const n = 7011
     const a = await actionOf(w.rpc, await takeCoin(w.rpc, n))
     const kept = await processOf(w.rpc, a.reference, a.tx, { noSend: true }); assert.ok(kept.result, JSON.stringify(kept))
@@ -270,7 +298,7 @@ try {
     const m = 7012, p = payment(m); const paidB = await present(rpcB, m, p.atomic); assert.ok(paidB.result, JSON.stringify(paidB))
     const only = await rpcB('findProvenTxReqs', [{}, { txids: [p.t] }]); assert.ok(only.result[0].inputBeef.length > 0)
   })
-  await check('t10 no answer carries the bytes of a transaction another user holds unsent to a caller who names its id alone', async () => {
+  await check('t10 the BEEF a caller is answered holds its own transactions and what they rest on', async () => {
     const n = 7013
     const a = await actionOf(w.rpc, await takeCoin(w.rpc, n))
     const kept = await processOf(w.rpc, a.reference, a.tx, { noSend: true }); assert.ok(kept.result, JSON.stringify(kept))
@@ -299,6 +327,148 @@ try {
     const again = await present(rpcB, n, atomic); assert.ok(again.result, JSON.stringify(again))
     assert.equal((await requestOf(t)).status, 'unmined')
     assert.deepEqual([await outputs(userA), await outputs(userB)], [[[1, 0]], [[0, 1]]])
+  })
+  await check('t12 abortAction is taken where another user\'s payment of the transaction is held on the broadcaster\'s refusal: the caller\'s inputs are freed, the other\'s rows and the request stay', async () => {
+    const n = 7017
+    const a = await heldUnsent(rpcB, n)
+    arcade = 'invalid'; silent = true
+    try {
+      const got = await handTo(w.rpc, n, a); assert.ok(got.error, JSON.stringify(got))
+      const before = [await heldBy(userA, a.t), await requestOf(a.t)]
+      assert.deepEqual([before[0], before[1].status], [{ transactions: ['unproven'], outputs: [[0, 0]], inputs: [] }, 'nosend'])
+      const aborted = await abortOf(rpcB, a.reference); assert.ok(aborted.result, JSON.stringify(aborted))
+      assert.deepEqual([await heldBy(userA, a.t), await requestOf(a.t)], before)
+      assert.deepEqual((await heldBy(userB, a.t)).transactions, ['failed']); assert.equal(await coinOf(userB, n), 1)
+    } finally { arcade = 'accept'; silent = false }
+  })
+  await check('t13 a transaction two users hold unsent: each aborts its own, the other\'s rows stay, and the request ends with the last', async () => {
+    const n = 7018
+    const a = await heldUnsent(w.rpc, n), b = await heldUnsent(rpcB, n); assert.equal(a.t, b.t)
+    const before = [await heldBy(userB, a.t), (await requestOf(a.t)).status]; assert.deepEqual([before[0].transactions, before[1]], [['nosend'], 'nosend'])
+    const first = await abortOf(w.rpc, a.reference); assert.ok(first.result, JSON.stringify(first))
+    assert.deepEqual((await heldBy(userA, a.t)).transactions, ['failed']); assert.equal(await coinOf(userA, n), 1)
+    await monitorRun()
+    assert.deepEqual([await heldBy(userB, a.t), (await requestOf(a.t)).status], before)
+    const last = await abortOf(rpcB, b.reference); assert.ok(last.result, JSON.stringify(last))
+    assert.equal((await requestOf(a.t)).status, 'invalid'); assert.equal(await coinOf(userB, n), 1)
+  })
+  await check('t14 abortAction is taken where another user\'s send of the transaction waits on the broadcaster\'s refusal, on its policy or not, first or last: the other\'s rows and its queued send stay', async () => {
+    const n = 7019
+    const a = await heldUnsent(rpcB, n)
+    arcade = 'policy'
+    try {
+      const got = await handTo(w.rpc, n, a); assert.ok(got.result, JSON.stringify(got))
+      const before = [await heldBy(userA, a.t), await requestOf(a.t)]
+      assert.deepEqual([before[0], before[1].status], [{ transactions: ['sending'], outputs: [[0, 0]], inputs: [] }, 'unsent'])
+      const aborted = await abortOf(rpcB, a.reference); assert.ok(aborted.result, JSON.stringify(aborted))
+      assert.deepEqual([await heldBy(userA, a.t), await requestOf(a.t)], before); assert.equal(await coinOf(userB, n), 1)
+      // Accepted first, on no verdict, then refused at the monitor's send.
+      const m = n + 1, c = await heldUnsent(rpcB, m)
+      arcade = 'unverified'
+      const credited = await handTo(w.rpc, m, c); assert.ok(credited.result, JSON.stringify(credited))
+      const waits = await abortOf(rpcB, c.reference); assert.equal(waits.error?.code, -32602, JSON.stringify(waits))
+      arcade = 'invalid'; await monitorRun()
+      const stands = [await heldBy(userA, c.t), await requestOf(c.t)]; assert.equal(stands[1].status, 'unsent')
+      const taken = await abortOf(rpcB, c.reference); assert.ok(taken.result, JSON.stringify(taken))
+      assert.deepEqual([await heldBy(userA, c.t), await requestOf(c.t)], stands); assert.equal(await coinOf(userB, m), 1)
+      const seen = await w.rpc('findProvenTxReqs', [{}, { txids: [c.t] }]); assert.doesNotMatch(JSON.stringify(seen.result[0].history), /sendRefused/)
+    } finally { arcade = 'accept' }
+  })
+  await check('t15 abortAction of the caller\'s own queued send of a transaction another user holds unsent takes the send back: the monitor sends nothing, the other\'s rows stay', async () => {
+    const n = 7021
+    const b = await heldUnsent(rpcB, n), a = await heldUnsent(w.rpc, n); assert.equal(a.t, b.t)
+    const c = await actionOf(w.rpc, await takeCoin(w.rpc, n + 1))
+    const with_ = await w.rpc('processAction', [{}, { isNewTx: true, isSendWith: true, isNoSend: false, isDelayed: false, reference: c.reference, txid: c.t, rawTx: [...c.tx], sendWith: [a.t] }]); assert.ok(with_.result, JSON.stringify(with_))
+    assert.deepEqual([(await heldBy(userA, a.t)).transactions, (await requestOf(a.t)).status], [['sending'], 'unsent'])
+    const theirs = await heldBy(userB, a.t)
+    const aborted = await abortOf(w.rpc, a.reference); assert.ok(aborted.result, JSON.stringify(aborted))
+    arcTakes = true
+    try { await monitorRun() } finally { arcTakes = false }
+    assert.deepEqual([await heldBy(userB, a.t), (await requestOf(a.t)).status], [theirs, 'nosend']); assert.equal(await coinOf(userA, n), 1)
+  })
+  await check('t16 internalizeAction, with no proof, of a transaction the caller and another user each hold unsent queues its send: the monitor sends it, and it is in flight for both', async () => {
+    const n = 7023
+    const a = await heldUnsent(w.rpc, n), b = await heldUnsent(rpcB, n); assert.equal(a.t, b.t)
+    const got = await handTo(rpcB, n, b); assert.ok(got.result, JSON.stringify(got))
+    assert.equal((await requestOf(a.t)).status, 'unsent')
+    arcTakes = true
+    try { await monitorRun() } finally { arcTakes = false }
+    assert.deepEqual([(await requestOf(a.t)).status, (await heldBy(userA, a.t)).transactions, (await heldBy(userB, a.t)).transactions], ['unmined', ['unproven'], ['unproven']])
+    assert.match((await w.db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(a.t).first()).history, /broadcastTaken/)
+    // One its caller alone holds is in flight at the presentation, as its holder says.
+    const alone = await heldUnsent(rpcB, n + 1)
+    const own = await handTo(rpcB, n + 1, alone); assert.ok(own.result, JSON.stringify(own)); assert.equal((await requestOf(alone.t)).status, 'unmined')
+  })
+  await check('t17 createAction\'s input BEEF for a coin of a transaction another user made carries what the transaction rests on and nothing else its maker stored', async () => {
+    const n = 7025
+    const a = await heldUnsent(w.rpc, n)
+    // The maker's stored BEEF, with a proven transaction the payment does not rest on.
+    const f = fundingOf(n), other = fundingOf(n + 1); roots.set(DAY + n + 1, txid(other))
+    const wide = Buffer.concat([u32(0xefbe0002), Buffer.from([2]), bumped(f, DAY + n).subarray(5), bumped(other, DAY + n + 1).subarray(5), Buffer.from([2, 1, 0]), f, Buffer.from([1, 1]), other])
+    await w.exec('UPDATE proven_tx_reqs SET input_beef = ? WHERE txid = ?', wide, a.t)
+    const spend = async call => {
+      const r = await call('createAction', [{ identityKey: '' }, { description: 'a spend of the payment', inputs: [{ outpoint: `${a.t}.0`, inputDescription: 'the payment' }], outputs: [{ lockingScript: '51', satoshis: 100, outputDescription: 'a payment' }], options: { namedInputsOnly: true } }])
+      assert.ok(r.result, JSON.stringify(r)); return Buffer.from(r.result.inputBeef)
+    }
+    // Each holder's own rows: the payee keeps the BEEF it presented; a second maker keeps none in its row.
+    const payee = await handTo(rpcB, n, a); assert.ok(payee.result, JSON.stringify(payee))
+    const got = await spend(rpcB)
+    assert.deepEqual([got.includes(a.tx), got.includes(f), got.includes(other)], [true, true, false])
+    const keyC = PrivateKey.fromRandom(), rpcC = w.session(keyC)
+    const userC = (await rpcC('findOrInsertUser', [keyC.toPublicKey().toString()])).result.user.userId
+    const c = await actionOf(rpcC, await takeCoin(rpcC, n)); assert.equal(c.t, a.t)
+    const held = await processOf(rpcC, c.reference, c.tx, { noSend: true }); assert.ok(held.result, JSON.stringify(held))
+    const change = c.outputs.findIndex(o => o.purpose === 'change'); assert.ok(change >= 0)
+    const r = await rpcC('createAction', [{ identityKey: '' }, { description: 'a spend of its change', inputs: [{ outpoint: `${c.t}.${change}`, inputDescription: 'its change' }], outputs: [{ lockingScript: '51', satoshis: 100, outputDescription: 'a payment' }], options: { namedInputsOnly: true } }])
+    assert.ok(r.result, JSON.stringify(r)); assert.ok(userC)
+    const third = Buffer.from(r.result.inputBeef)
+    assert.deepEqual([third.includes(c.tx), third.includes(f), third.includes(other)], [true, true, false])
+  })
+  await check('t18 findProvenTxReqs answers a payee the input BEEF its own call stored, the same before and after another user holds the transaction', async () => {
+    const n = 7027, { atomic, t } = payment(n, 2)
+    const ask = async call => { const r = await call('findProvenTxReqs', [{}, { txids: [t] }]); assert.equal(r.result?.length, 1, JSON.stringify(r)); return r.result[0] }
+    const got = await present(rpcB, n, atomic); assert.ok(got.result, JSON.stringify(got))
+    const before = await ask(rpcB); assert.ok(before.inputBeef.length > 0)
+    const other = await present(w.rpc, n, atomic, 1); assert.ok(other.result, JSON.stringify(other))
+    assert.deepEqual(await ask(rpcB), before); assert.equal((await ask(w.rpc)).inputBeef, null)
+    // A request that names no call's transaction (stored '{}') is its first holder's.
+    await w.exec("UPDATE proven_tx_reqs SET notify = '{}' WHERE txid = ?", t)
+    assert.deepEqual([(await ask(rpcB)).inputBeef, (await ask(w.rpc)).inputBeef], [before.inputBeef, null])
+  })
+  await check('t19 updateTransactionStatusAfterBroadcast counts no attempt on a request another user also waits on', async () => {
+    const n = 7029
+    const a = await actionOf(w.rpc, await takeCoin(w.rpc, n))
+    const queued = await processOf(w.rpc, a.reference, a.tx, { delayed: true }); assert.ok(queued.result, JSON.stringify(queued))
+    const b = await heldUnsent(rpcB, n); assert.equal(b.t, a.t)
+    const before = await requestOf(a.t); assert.equal(before.status, 'unsent')
+    const said = call => call('updateTransactionStatusAfterBroadcast', [a.t, false])
+    const r = await said(rpcB); assert.ok(!r.error, JSON.stringify(r))
+    assert.deepEqual(await requestOf(a.t), before)
+    const own = await actionOf(rpcB, await takeCoin(rpcB, n + 1))
+    const sent = await processOf(rpcB, own.reference, own.tx, { delayed: true }); assert.ok(sent.result, JSON.stringify(sent))
+    const { attempts } = await requestOf(own.t)
+    const alone = await rpcB('updateTransactionStatusAfterBroadcast', [own.t, false]); assert.ok(!alone.error, JSON.stringify(alone))
+    assert.equal((await requestOf(own.t)).attempts, attempts + 1)
+  })
+  await check('t20 a user\'s delayed send goes out at the monitor\'s next pass, however many another user queued before it', async () => {
+    const n = 7100
+    arcTakes = true
+    try {
+      await monitorRun(); await monitorRun()
+      const many = []
+      for (let i = 0; i < 101; i++) {
+        const a = await actionOf(w.rpc, await takeCoin(w.rpc, n + i))
+        const r = await processOf(w.rpc, a.reference, a.tx, { delayed: true }); assert.ok(r.result, JSON.stringify(r)); many.push(a.t)
+      }
+      const b = await actionOf(rpcB, await takeCoin(rpcB, n + 200))
+      const r = await processOf(rpcB, b.reference, b.tx, { delayed: true }); assert.ok(r.result, JSON.stringify(r))
+      assert.doesNotMatch(JSON.stringify((await w.rpc('findProvenTxReqs', [{}, { txids: [many[100]] }])).result[0]), /queuedBehind/)
+      await monitorRun()
+      const waiting = (await Promise.all(many.map(requestOf))).filter(q => q.status === 'unsent').length
+      assert.deepEqual([(await requestOf(b.t)).status, waiting], ['unmined', 2])
+      await monitorRun()
+      assert.deepEqual((await Promise.all(many.map(requestOf))).filter(q => q.status !== 'unmined'), [])
+    } finally { arcTakes = false }
   })
 } finally { await w.mf.dispose() }
 console.log(`Two users' Worker witnesses: ${ran - failed} passed; ${failed} failed`)

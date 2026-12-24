@@ -208,9 +208,14 @@ pub fn check_signed_output(
 /// (named or selected; an action has no other input), each once.
 pub fn check_signed_inputs(raw_tx: &[u8], mut allocated: Vec<(String, u32)>) -> Result<()> {
     let mut signed = crate::monitor::parse_input_outpoints(raw_tx);
+    // An input of the null id is in no list of outpoints; it is counted.
+    let inputs = raw_tx
+        .get(4..)
+        .and_then(|rest| from_var_int(rest).ok())
+        .map(|(n, _)| n);
     signed.sort();
     allocated.sort();
-    if signed == allocated {
+    if signed == allocated && inputs == Some(signed.len() as u64) {
         return Ok(());
     }
     Err(Error::ValidationError(
@@ -226,6 +231,18 @@ pub fn check_signed_inputs(raw_tx: &[u8], mut allocated: Vec<(String, u32)>) -> 
 const REQ_MOVES: &str = "(status = 'nosend' OR NOT EXISTS (SELECT 1 FROM transactions o \
      WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? \
        AND (o.status != 'failed' OR proven_tx_reqs.status IN ('invalid', 'doubleSpend'))))";
+
+/// Holds unless the transaction's request has ended (`invalid`,
+/// `doubleSpend`) and another user has a row of it: a condition of the write
+/// that signs the caller's action. Binds: txid, user_id.
+const NOT_ENDED: &str = "NOT EXISTS (SELECT 1 FROM proven_tx_reqs r \
+     JOIN transactions o ON o.txid = r.txid \
+     WHERE r.txid = ? AND r.status IN ('invalid', 'doubleSpend') AND o.user_id != ?)";
+
+/// A condition of the output writes of that batch: the action was signed as
+/// the transaction. Binds: txid.
+const SIGNED_AS: &str = "EXISTS (SELECT 1 FROM transactions t \
+     WHERE t.transaction_id = outputs.transaction_id AND t.txid = ?)";
 
 /// Where `createAction` kept an output's script, read from its row: in the
 /// row; in the bucket (the row's column NULL and the length it records over
@@ -532,14 +549,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // txs. tx_id is known here so single-phase works.
         let store = crate::r2::BlobStore::new(self.blobs);
         let (raw_tx_d1, _) = store.put("transactions", tx_id, "raw_tx", raw_tx).await?;
+        // A transaction whose request has ended is not taken for sending: the
+        // whole batch writes nothing and the action stays as it is.
         batch.add(
-            "UPDATE transactions SET txid = ?, status = ?, raw_tx = ?, input_beef = NULL, updated_at = ? WHERE transaction_id = ?",
+            &format!("UPDATE transactions SET txid = ?, status = ?, raw_tx = ?, input_beef = NULL, updated_at = ? WHERE transaction_id = ? AND {NOT_ENDED}"),
             vec![
                 QVal::Text(provided_txid.to_string()),
                 QVal::Text(tx_status.to_string()),
                 raw_tx_d1.map(QVal::Blob).unwrap_or(QVal::Null),
                 QVal::Text(now_str.clone()),
                 QVal::Int(tx_id),
+                QVal::Text(provided_txid.to_string()),
+                QVal::Int(user_id),
             ],
         )?;
 
@@ -580,7 +601,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .await?;
 
                 batch.add(
-                    "UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, locking_script = ?, spendable = 1, updated_at = ? WHERE output_id = ?",
+                    &format!("UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, locking_script = ?, spendable = 1, updated_at = ? WHERE output_id = ? AND {SIGNED_AS}"),
                     vec![
                         QVal::Text(provided_txid.to_string()),
                         QVal::Int(script_info.offset as i64),
@@ -588,6 +609,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         script_d1.map(QVal::Blob).unwrap_or(QVal::Null),
                         QVal::Text(now_str.clone()),
                         QVal::Int(output_id),
+                        QVal::Text(provided_txid.to_string()),
                     ],
                 )?;
             } else if is_ours {
@@ -596,32 +618,47 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // Record the on-chain offset/length and flip spendable = 1 so
                 // future create_action calls can select this UTXO.
                 batch.add(
-                    "UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, spendable = 1, updated_at = ? WHERE output_id = ?",
+                    &format!("UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, spendable = 1, updated_at = ? WHERE output_id = ? AND {SIGNED_AS}"),
                     vec![
                         QVal::Text(provided_txid.to_string()),
                         QVal::Int(script_info.offset as i64),
                         QVal::Int(script_info.length as i64),
                         QVal::Text(now_str.clone()),
                         QVal::Int(output_id),
+                        QVal::Text(provided_txid.to_string()),
                     ],
                 )?;
             } else {
                 // External recipient: set txid and script offset only.
                 // Keep spendable = 0 — these outputs belong to the recipient.
                 batch.add(
-                    "UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, updated_at = ? WHERE output_id = ?",
+                    &format!("UPDATE outputs SET txid = ?, script_offset = ?, script_length = ?, updated_at = ? WHERE output_id = ? AND {SIGNED_AS}"),
                     vec![
                         QVal::Text(provided_txid.to_string()),
                         QVal::Int(script_info.offset as i64),
                         QVal::Int(script_info.length as i64),
                         QVal::Text(now_str.clone()),
                         QVal::Int(output_id),
+                        QVal::Text(provided_txid.to_string()),
                     ],
                 )?;
             }
         }
 
-        batch.execute().await?;
+        let written = batch.execute().await?;
+        let signed = match written.first() {
+            Some(r) => r
+                .meta()
+                .map_err(|e| Error::DatabaseError(e.to_string()))?
+                .and_then(|m| m.changes)
+                .unwrap_or(0),
+            None => 0,
+        };
+        if signed == 0 {
+            return Err(Error::ValidationError(format!(
+                "Cannot process: transaction {provided_txid} has been ended here; abort the action or sign another transaction"
+            )));
+        }
 
         // =====================================================================
         // Step 10: Create or update proven_tx_req for broadcast tracking
@@ -633,6 +670,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .fetch_optional(self.db)
                 .await?;
 
+        // The request names the transaction of the call that stores its BEEF.
+        let notify_json = format!("{{\"transactionIds\":[{tx_id}]}}");
         if let Some(req) = existing_req {
             let req_id = req.proven_tx_req_id.map(|v| v as i64).unwrap_or(0);
             let existing_status = req.status.as_deref().unwrap_or("unknown");
@@ -644,9 +683,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // BEEF it stores.
             let keeps_beef = req.shared != 0.0
                 && (req.has_beef != 0.0
-                    || store
-                        .get("proven_tx_reqs", req_id, "input_beef", None)
-                        .await?
+                    || self
+                        .blobs
+                        .head(crate::r2::r2_key("proven_tx_reqs", req_id, "input_beef"))
+                        .await
+                        .map_err(|e| Error::InternalError(e.to_string()))?
                         .is_some());
             let req_ib_d1 = match input_beef_bytes.as_deref() {
                 Some(bytes) if !keeps_beef => {
@@ -666,23 +707,27 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if matches!(existing_status, "completed" | "unmined" | "unproven") {
                 // Terminal state — preserve status but fill in missing data
                 Query::new(
-                    "UPDATE proven_tx_reqs SET raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, updated_at = ? WHERE proven_tx_req_id = ?",
+                    "UPDATE proven_tx_reqs SET raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, updated_at = ? WHERE proven_tx_req_id = ?",
                 )
                 .bind(raw_tx)
                 .bind(i64::from(keeps_beef))
                 .bind(req_ib_d1)
+                .bind(i64::from(keeps_beef))
+                .bind(notify_json.as_str())
                 .bind(now)
                 .bind(req_id)
                 .execute(self.db)
                 .await?;
             } else {
                 Query::new(format!(
-                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND {REQ_MOVES}"
+                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND {REQ_MOVES}"
                 ))
                 .bind(req_status)
                 .bind(raw_tx)
                 .bind(i64::from(keeps_beef))
                 .bind(req_ib_d1)
+                .bind(i64::from(keeps_beef))
+                .bind(notify_json.as_str())
                 .bind(now)
                 .bind(req_id)
                 .bind(user_id)
@@ -693,7 +738,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // Two-phase: INSERT with blob columns = NULL to reserve the PK,
             // then BlobStore.put() with the assigned req_id, then UPDATE to
             // fill in either the inline blobs or the R2-routed NULLs.
-            let notify_json = format!("{{\"transactionIds\":[{}]}}", tx_id);
 
             // Single-phase INSERT for raw_tx (NOT NULL, always available here —
             // the client's signed tx). Reference binds raw_tx directly; we do
@@ -819,6 +863,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         );
                     }
                     self.record_hint(
+                        user_id,
                         provided_txid,
                         "immediateBroadcastHint",
                         "success",
@@ -869,6 +914,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         crate::services::BroadcastError::PolicyRefusal(r) => r.outcome(),
                     };
                     self.record_hint(
+                        user_id,
                         provided_txid,
                         "immediateBroadcastHint",
                         outcome,
@@ -879,6 +925,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             }
         }
+        self.take_place_in_queue(user_id, provided_txid).await;
         bench.lap("broadcast");
 
         // =====================================================================
@@ -935,6 +982,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(user_id)
                 .execute(self.db)
                 .await?;
+                self.take_place_in_queue(user_id, sw_txid).await;
             }
         }
         bench.done();
@@ -1034,6 +1082,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             super::tracker_rule::append_note(self.db, txid, note).await?;
         }
         self.record_hint(
+            user_id,
             txid,
             "clientBroadcastHint",
             if success { "success" } else { "unknown" },

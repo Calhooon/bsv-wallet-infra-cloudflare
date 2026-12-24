@@ -4,28 +4,51 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.6, 2026-12-24: each call acts on the caller's own rows
+## 0.8.6, 2026-12-24: what a caller's word moves of a transaction two users hold
+
+One transaction may be held by several users of a server: its maker, a
+payee, a co-signer. Each acts on its own rows, and the broadcast request
+they share follows the rules below. No migration; no wire shape changes.
 
 ### What each method answers
 
-- **`abortAction`** ends a transaction that the caller alone holds here. One
-  that another user of this server also holds, its row not failed, is refused,
-  `-32602`, and nothing is written: "Cannot abort: transaction {txid} has been
-  handed on and may still be sent".
+- **`abortAction`** ends the caller's own action and frees its inputs. While
+  the transaction waits on a send for another user who holds it, or has been
+  sent for one, the call is refused, `-32602`, with nothing written: "Cannot
+  abort: transaction {txid} has been sent or may still be sent". Where every
+  other holder holds it unsent, or the broadcaster's last word on it is a
+  refusal, the call is taken.
+- **`abortAction`** leaves the other holders' rows as they are. The broadcast
+  request ends with the last holder; a send the caller had queued of a
+  transaction the others hold unsent is taken back.
 - **`processAction`** takes a signed transaction that spends the inputs of its
   own action, each once, and no other. Any other is refused, `-32602`, "rawTx
   inputs not equal to the inputs of the action.", with nothing written, and
   the action can still be signed.
-- **`processAction`** moves the broadcast request of a transaction that
-  another user also holds only forward, and keeps the input BEEF the request
-  stores. A completed request stays completed.
-- **`relinquishCertificate`** by `certificateId` acts only on the caller's own
-  certificates: `1` for one relinquished, `0` for any other number.
-- **`findProvenTxReqs`**: `inputBeef` is answered to the user whose
-  `processAction` made the request, and to a user who alone holds the
-  transaction; otherwise `null`.
+- **`processAction`** of a transaction whose broadcast request has ended here
+  (`invalid`, `doubleSpend`), another user having a row of it, is refused,
+  `-32602`, with nothing written: "Cannot process: transaction {txid} has been
+  ended here; abort the action or sign another transaction". The action can
+  still be aborted, or signed as another transaction.
+- **`processAction`** moves the waiting request of a transaction that another
+  user also holds only forward, and keeps the input BEEF the request stores. A
+  completed request stays completed.
+- **`internalizeAction`**, with no proof, of a transaction the caller holds
+  unsent and another user holds too, queues it for the monitor's send.
 - **`internalizeAction`** of a payment presented again, with no broadcast
   request standing, offers the caller's own outputs when the send is taken.
+- **`createAction`** and **`listOutputs`**: the BEEF answered for a coin is the
+  one the caller's own transaction or request keeps; from any other it carries
+  what the coin's transaction rests on and nothing else.
+- **`findProvenTxReqs`**: `inputBeef` is answered to the user whose call stored
+  it, whoever else comes to hold the transaction; otherwise `null`.
+- **`relinquishCertificate`** by `certificateId` acts only on the caller's own
+  certificates: `1` for one relinquished, `0` for any other number.
+- **`updateTransactionStatusAfterBroadcast`** with `success` false counts an
+  attempt only on a request no other user holds.
+- **The monitor's send** shares each pass of 100 between users: a request
+  queued behind others of its own user's counts them with its attempts. A user
+  who waits on fewer sends is served first; what is answered does not change.
 
 ### Tests
 

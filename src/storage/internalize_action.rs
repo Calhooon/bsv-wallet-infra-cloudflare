@@ -179,6 +179,16 @@ const STANDING_QUEUED_REQ_SQL: &str =
     "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
      WHERE txid = ? AND status = 'nosend'";
 
+/// The held request (`nosend`) of a transaction its holder presents as a
+/// payment: in flight with a checked proof or where the caller alone holds
+/// it, else queued for the monitor's send.
+/// Binds: has_proof, user_id, updated_at, txid.
+const MERGE_MOVES_REQ_SQL: &str = "UPDATE proven_tx_reqs SET status = CASE \
+        WHEN ? = 1 OR NOT EXISTS (SELECT 1 FROM transactions o \
+             WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed') \
+        THEN 'unmined' ELSE 'unsent' END, updated_at = ? \
+     WHERE txid = ? AND status = 'nosend'";
+
 /// The words of a held refusal, while the request for the txid is not
 /// `completed` and the caller's row (bound second) is neither `completed`
 /// nor proven. `REFUSAL_HELD_ON_MERGE_SQL` holds while none of that row's
@@ -386,11 +396,12 @@ const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ?
 /// request stands (another writer's) the statement writes nothing
 /// (`changes == 0`) and that request serves this call too. input_beef
 /// follows by a second statement (the blob store needs the row's id).
-/// Binds: txid, status, raw_tx, created_at, updated_at.
+/// `notify` names the call's own transaction, whose BEEF the request stores.
+/// Binds: txid, status, notify, raw_tx, created_at, updated_at.
 const INTERNALIZE_INSERT_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
         txid, status, attempts, history, notify, notified, raw_tx, input_beef, \
         created_at, updated_at \
-     ) VALUES (?, ?, 0, '{}', '{}', 0, ?, NULL, ?, ?) \
+     ) VALUES (?, ?, 0, '{}', ?, 0, ?, NULL, ?, ?) \
      ON CONFLICT(txid) DO NOTHING";
 
 /// What an internalize broadcast left for the caller.
@@ -1044,13 +1055,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(tx_id)
                 .execute(self.db)
                 .await?;
-                Query::new(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
-                )
-                .bind(now)
-                .bind(txid.as_str())
-                .execute(self.db)
-                .await?;
+                // With no proof, and another user holding it too, the request
+                // is queued for the monitor's send: a send is what makes it
+                // true for every holder.
+                Query::new(MERGE_MOVES_REQ_SQL)
+                    .bind(i64::from(has_proof))
+                    .bind(user_id)
+                    .bind(now)
+                    .bind(txid.as_str())
+                    .execute(self.db)
+                    .await?;
                 worker::console_log!(
                     "internalize: nosend tx {} externally broadcast — promoted to {}",
                     txid,
@@ -1459,6 +1473,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         return Err(e);
                     }
                 };
+                self.take_place_in_queue(user_id, &txid).await;
                 // Every outcome but a take gives back what step 7b
                 // transitioned: the refusals, the policy hold, a payment at
                 // rest queued for the monitor's send, and the transient fault
@@ -2082,6 +2097,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             } else {
                 "unmined"
             })
+            .bind(format!("{{\"transactionIds\":[{transaction_id}]}}"))
             .bind(raw_tx)
             .bind(now)
             .bind(now)
@@ -2121,7 +2137,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
         if let Some(note) = policy_hint {
+            let outcome = note["outcome"].as_str().unwrap_or_default().to_string();
             super::tracker_rule::append_note(self.db, txid, note).await?;
+            super::tracker_rule::record_send_refused(self.db, txid, &outcome).await?;
         }
         if taken && !has_verified_proof {
             // This call's own send was taken: recorded on the request, and a
@@ -3923,7 +3941,7 @@ mod tests {
         let insert = |status: &str| {
             conn.execute(
                 INTERNALIZE_INSERT_REQ_SQL,
-                rusqlite::params![ONE_TXID, status, vec![1u8], "t", "t"],
+                rusqlite::params![ONE_TXID, status, "{}", vec![1u8], "t", "t"],
             )
             .unwrap()
         };
