@@ -2061,6 +2061,9 @@ fn paying(inputs: &[([u8; 32], u32, &[u8])], sats: u64, lock: &[u8]) -> Vec<u8> 
 /// the parent read by its txid, not judged. The signer judges it where the
 /// entry it keeps is the bytes naming their proof. (The parent's lock is `OP_2 OP_EQUAL`; `OP_2`
 /// unlocks it, `OP_3` does not.)
+/// The signer here has the bundle alone: over a parent the server's store
+/// holds with its proof, `processAction` judges the input
+/// (`tests/worker_tracker_rule.mjs`).
 #[test]
 fn an_own_action_is_ended_only_where_a_reading_refuses_it_and_a_door_takes_no_parent_by_id_alone() {
     let lock: &[u8] = &[0x52, 0x87];

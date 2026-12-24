@@ -58,6 +58,18 @@ form and what this server does with it.
   bundle finds it. The definition and the cut are one module,
   `src/rests_on.rs`. What a payment door takes or refuses for given bytes is
   unchanged, and stored rows are not rewritten.
+- **`processAction` refuses, before anything is written, an own action whose
+  input fails over a parent the server holds**, `ERR_SPEND_REFUSED` naming the
+  input, also where the action's stored bundle gives that parent by its id
+  alone: the parent is the caller's own, its bytes hash to its id, and the
+  header service confirms the root its stored proof computes, when the refusal
+  is made. The same for each `sendWith` companion. One answer whatever the
+  order the bundle names it in, and an input whose parent is not held hides
+  none beside it. Anything less than that (a parent not held, no stored proof,
+  a root not confirmed, a header service that does not answer, a read that
+  fails, more than 400 distinct parents in a call) is not judged: the action
+  is sent and the network judges it. The check of an action stored with no
+  bundle reads its parents by the same rule.
 - **`getBeefForTxid` answers an unproven transaction its caller holds with the
   bundle it rests on**: `beef`, a BEEF as one hex text, the transaction and
   its ancestors back to proofs, checked before it is answered. One whose

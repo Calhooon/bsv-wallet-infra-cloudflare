@@ -348,9 +348,10 @@ try {
   })
   await check('r3 a local script refusal in processAction: the request records the refusal (by processAction, invalidTx, the verdict\'s words)', async () => {
     const s = await w.seed(6404, true)
-    // A stored proof of the parent (after Chronicle): with no input BEEF the server judges only a coin whose proof it holds.
+    // A stored proof of the parent (after Chronicle): with no input BEEF the server judges only a coin whose proof it holds, its root confirmed.
     const parent = raw(Buffer.alloc(32, 6404 % 256), 0x00, 6404)
-    await w.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 950000, 0, ?, ?, ?, ?)", txid(parent), '00'.repeat(32), txid(parent), Buffer.from([0]), parent)
+    await w.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 950000, 0, ?, ?, ?, ?)", txid(parent), '00'.repeat(32), txid(parent), bumped(parent, 950000).subarray(5), parent)
+    roots.set(950000, txid(parent))
     await processW(s)
     const got = await refusalOf(s.txid)
     assert.equal(got.status, 'invalid'); assert.ok(got.refusal, 'no refusal recorded')
