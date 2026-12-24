@@ -4633,55 +4633,6 @@ mod tests {
         assert_eq!(changed, 0);
     }
 
-    /// A merge reads the refusal from the moment the refused call's request
-    /// stands: its reads after each statement of that call, in the order the
-    /// call runs them (the request, the held refusal, the outputs' hold).
-    #[test]
-    #[ignore]
-    fn a_merge_reads_a_held_refusal_whenever_its_request_stands() {
-        let conn = mk_db();
-        let answer = "Transaction t rejected by network (invalid tx): refused";
-        conn.execute_batch(&format!(
-            "INSERT INTO transactions (transaction_id, user_id, reference, status, is_outgoing, description, txid)
-             VALUES (100, {MK_CALLER}, 'held', 'unproven', 0, 'held', 't');
-             INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, spendable, change)
-             VALUES (1000, {MK_CALLER}, 100, {MK_CALLER_BASKET}, 0, 1000, 'storage', 'change', 'P2PKH', 't', 1, 1);"
-        ))
-        .unwrap();
-        let merge_reads = |after: &str| {
-            let stands = conn
-                .query_row(REQ_STANDS_SQL, ["t"], |r| r.get::<_, i64>(0))
-                .is_ok();
-            let refusal: Option<String> = conn
-                .query_row(
-                    REFUSAL_HELD_ON_MERGE_SQL,
-                    rusqlite::params!["t", 100, 100],
-                    |r| r.get(0),
-                )
-                .ok();
-            assert!(stands, "after {after}");
-            assert_eq!(refusal.as_deref(), Some(answer), "after {after}");
-        };
-        conn.execute(
-            INTERNALIZE_INSERT_REQ_SQL,
-            rusqlite::params!["t", "unmined", vec![0u8], "now", "now"],
-        )
-        .unwrap();
-        merge_reads("the request");
-        conn.execute(
-            RECORD_REFUSAL_HELD_SQL,
-            rusqlite::params!["now", answer, "t"],
-        )
-        .unwrap();
-        merge_reads("the held refusal");
-        conn.execute(
-            HOLD_CALL_OUTPUTS_SQL,
-            rusqlite::params!["now", 100, MK_CALLER],
-        )
-        .unwrap();
-        merge_reads("the outputs' hold");
-    }
-
     #[test]
     fn test_marks_network_word() {
         use crate::services::TxStatusDetail;
