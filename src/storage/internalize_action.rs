@@ -382,6 +382,14 @@ const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
 /// Whether a broadcast request stands for the txid. Binds: txid.
 const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ? LIMIT 1";
 
+/// The row a presentation with a proof finishes from the proof stored for its
+/// txid, completed as the monitor completes one (`store_proof_result`); its
+/// held outputs are offered in the same batch.
+/// Binds: proven_tx_id, updated_at, transaction_id, user_id.
+const COMPLETE_FROM_STORED_PROOF_SQL: &str = "UPDATE transactions SET status = 'completed', \
+        proven_tx_id = ?, updated_at = ? \
+     WHERE transaction_id = ? AND user_id = ? AND status != 'failed'";
+
 /// The subject's proof request. `proven_tx_reqs.txid` is unique: when a
 /// request stands (another writer's) the statement writes nothing
 /// (`changes == 0`) and that request serves this call too. input_beef
@@ -887,18 +895,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // wallet payment keeps its spendable, as the presentation that wrote
         // the row left it. A first presentation is decided at step 10.
         //
-        // A merge with no proof onto a row that is not `completed`, for whose
-        // txid no broadcast request stands, goes through step 10's
-        // send-or-hold as a first presentation does: the request is written
-        // and the transaction sent or queued. What it writes that the
-        // monitor frees is held, and stays held until the take offers it.
+        // A merge onto a row that is not `completed`, for whose txid no
+        // broadcast request stands, goes through step 10 as a first
+        // presentation does. With no proof, the request is written and the
+        // transaction sent or queued; with one, the proof stored for the txid
+        // completes the row, or the request is written and the monitor
+        // completes it. What the call writes that the monitor frees is held,
+        // and stays held until the take or the row's completion offers it.
         let heal = match &existing_tx {
-            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
-                Query::new(REQ_STANDS_SQL)
-                    .bind(txid.as_str())
-                    .fetch_optional::<serde_json::Value>(self.db)
-                    .await?
-                    .is_none()
+            Some(etx) if !matches!(etx.status, TransactionStatus::Completed) => {
+                !self.request_stands(&txid).await?
             }
             _ => false,
         };
@@ -1410,11 +1416,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if has_proof {
                 // BEEF contains a merkle proof — try to link to existing proven_tx
                 if let Some(pt_id) = self.find_proven_tx_id(&txid).await? {
-                    Query::new("UPDATE transactions SET proven_tx_id = ? WHERE transaction_id = ?")
+                    if heal {
+                        self.complete_from_stored_proof(user_id, transaction_id, &txid, pt_id)
+                            .await?;
+                    } else {
+                        Query::new(
+                            "UPDATE transactions SET proven_tx_id = ? WHERE transaction_id = ?",
+                        )
                         .bind(pt_id)
                         .bind(transaction_id)
                         .execute(self.db)
                         .await?;
+                    }
                     linked = true;
                 }
             }
@@ -1473,11 +1486,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
+                // A merge with a proof is accepted once a request stands for
+                // the monitor to complete the row from; with none, the call
+                // answers an error and a later presentation finishes it.
+                if heal && has_proof && !self.request_stands(&txid).await? {
+                    return Err(Error::InternalError(format!(
+                        "internalize: no request stands for {txid} after its write"
+                    )));
+                }
                 // A merge that writes the broadcast request: at the take,
                 // the outputs the monitor frees are offered, as the
                 // monitor's take offers them (best-effort, as every write
-                // after a take is).
-                if heal && post == PostOutcome::Sent {
+                // after a take is). With a proof they are offered when the
+                // monitor completes the row.
+                if heal && !has_proof && post == PostOutcome::Sent {
                     let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
                         .bind(now)
                         .bind(txid.as_str())
@@ -1588,6 +1610,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     // answered the refusal.
                     return Err(held_refused(&txid, &reason));
                 }
+            }
+        }
+
+        // A merge that sent nothing itself is answered by its row as it stands
+        // when the call ends: one failed, or held on a refusal, since it was
+        // read is answered that refusal, and the inputs this call marked for
+        // a transaction it holds no proof of are given back.
+        let settled = existing_tx
+            .as_ref()
+            .is_none_or(|t| matches!(t.status, TransactionStatus::Completed));
+        if !settled && (has_proof || !heal) {
+            if let Some(refusal) = self.merged_row_refusal(user_id, &txid).await? {
+                if !has_proof {
+                    self.restore_internalized_inputs(&input_transitions, now)
+                        .await?;
+                }
+                return Err(refusal);
             }
         }
 
@@ -1831,6 +1870,59 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .fetch_optional(self.db)
             .await?;
         Ok(row.and_then(|r| r.proven_tx_id.map(|id| id as i64)))
+    }
+
+    /// Whether a broadcast request stands for the txid ([`REQ_STANDS_SQL`]).
+    async fn request_stands(&self, txid: &str) -> Result<bool> {
+        Ok(Query::new(REQ_STANDS_SQL)
+            .bind(txid)
+            .fetch_optional::<serde_json::Value>(self.db)
+            .await?
+            .is_some())
+    }
+
+    /// Complete the caller's row from the proof stored for its txid and offer
+    /// what it holds back, in one batch.
+    async fn complete_from_stored_proof(
+        &self,
+        user_id: i64,
+        transaction_id: i64,
+        txid: &str,
+        proven_tx_id: i64,
+    ) -> Result<()> {
+        use crate::d1::QVal;
+        let now = Utc::now().to_rfc3339();
+        let mut batch = crate::d1::batch::BatchCollector::new(self.db);
+        batch.add(
+            COMPLETE_FROM_STORED_PROOF_SQL,
+            vec![
+                QVal::Int(proven_tx_id),
+                QVal::Text(now.clone()),
+                QVal::Int(transaction_id),
+                QVal::Int(user_id),
+            ],
+        )?;
+        batch.add(
+            crate::monitor::REMARK_FREED_OUTPUTS_SQL,
+            vec![QVal::Text(now), QVal::Text(txid.to_string())],
+        )?;
+        batch.execute().await?;
+        Ok(())
+    }
+
+    /// The refusal a merged row reads now: its transaction failed, or it is
+    /// held on a refusal with nothing credited.
+    async fn merged_row_refusal(&self, user_id: i64, txid: &str) -> Result<Option<Error>> {
+        let Some(row) = self.find_existing_transaction(user_id, txid).await? else {
+            return Ok(None);
+        };
+        if matches!(row.status, TransactionStatus::Failed) {
+            return Ok(Some(self.tx_refused(txid).await));
+        }
+        Ok(self
+            .refusal_held_answer(REFUSAL_HELD_ON_MERGE_SQL, txid, row.transaction_id)
+            .await?
+            .map(|answer| held_refused(txid, &answer)))
     }
 
     /// Whether the request standing for the txid records a proof or a
@@ -4539,6 +4631,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(changed, 0);
+    }
+
+    /// A merge reads the refusal from the moment the refused call's request
+    /// stands: its reads after each statement of that call, in the order the
+    /// call runs them (the request, the held refusal, the outputs' hold).
+    #[test]
+    #[ignore]
+    fn a_merge_reads_a_held_refusal_whenever_its_request_stands() {
+        let conn = mk_db();
+        let answer = "Transaction t rejected by network (invalid tx): refused";
+        conn.execute_batch(&format!(
+            "INSERT INTO transactions (transaction_id, user_id, reference, status, is_outgoing, description, txid)
+             VALUES (100, {MK_CALLER}, 'held', 'unproven', 0, 'held', 't');
+             INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, spendable, change)
+             VALUES (1000, {MK_CALLER}, 100, {MK_CALLER_BASKET}, 0, 1000, 'storage', 'change', 'P2PKH', 't', 1, 1);"
+        ))
+        .unwrap();
+        let merge_reads = |after: &str| {
+            let stands = conn
+                .query_row(REQ_STANDS_SQL, ["t"], |r| r.get::<_, i64>(0))
+                .is_ok();
+            let refusal: Option<String> = conn
+                .query_row(
+                    REFUSAL_HELD_ON_MERGE_SQL,
+                    rusqlite::params!["t", 100, 100],
+                    |r| r.get(0),
+                )
+                .ok();
+            assert!(stands, "after {after}");
+            assert_eq!(refusal.as_deref(), Some(answer), "after {after}");
+        };
+        conn.execute(
+            INTERNALIZE_INSERT_REQ_SQL,
+            rusqlite::params!["t", "unmined", vec![0u8], "now", "now"],
+        )
+        .unwrap();
+        merge_reads("the request");
+        conn.execute(
+            RECORD_REFUSAL_HELD_SQL,
+            rusqlite::params!["now", answer, "t"],
+        )
+        .unwrap();
+        merge_reads("the held refusal");
+        conn.execute(
+            HOLD_CALL_OUTPUTS_SQL,
+            rusqlite::params!["now", 100, MK_CALLER],
+        )
+        .unwrap();
+        merge_reads("the outputs' hold");
     }
 
     #[test]

@@ -44,6 +44,8 @@ form and what this server does with it.
 
 - **A request's arrays are counted together before the body is parsed**: past
   1,500,000 items the answer is `413`, `ERR_PARAMS_TOO_LARGE`.
+- **A payment presented again is finished whether or not the presentation
+  carries its proof.**
 
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 
