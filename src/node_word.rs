@@ -508,7 +508,9 @@ impl NotJudged {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::chaintracker::{headers_of_hex, FallbackChainTracker, HeaderProvider};
+    use crate::services::chaintracker::{
+        headers_of_hex, HeaderProvider, RootLedger, RootSource, WocChainTracker,
+    };
     use bsv_sdk::block::BlockHeader;
     use std::cell::Cell;
     use std::future::Future;
@@ -554,6 +556,15 @@ mod tests {
         async fn tip_headers(&self) -> Result<TipHeaders, String> {
             self.asked.set(self.asked.get() + 1);
             self.answer.clone().ok_or_else(|| "silent".to_string())
+        }
+    }
+
+    impl RootSource for Served {
+        async fn one(&self, _: u32) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn tip(&self) -> Result<TipHeaders, String> {
+            self.tip_headers().await
         }
     }
 
@@ -916,10 +927,11 @@ mod tests {
         assert!(matches!(woc, HeaderProvider::Woc(..)));
         assert!(block_on(woc.tip_headers()).is_err());
         // Behind a header service, the explorer is not asked when it fails.
-        let behind = FallbackChainTracker::new(Served {
+        let silent = Served {
             answer: None,
             asked: Cell::new(0),
-        });
+        };
+        let behind = RootLedger::new(silent, Some(WocChainTracker::new()));
         assert_eq!(block_on(behind.tip_headers()), Err("silent".to_string()));
         forget_tip();
         assert_eq!(block_on(NodeWord::of_this_server(Some(&woc))).tip(), None);

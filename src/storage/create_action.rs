@@ -1037,21 +1037,26 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// the transaction itself. Answered only when the library's own check of
     /// the whole passes; where the walk does not reach proofs (an ancestor
     /// neither held here nor found on the network, or deeper than
-    /// `MAX_BEEF_DEPTH`), the call is refused by name, as the reference's
+    /// `MAX_BEEF_DEPTH`), the call is refused by name, and where a root on the
+    /// way had no answer it is no verdict; as the reference's
     /// `getBeefForTransaction` throws (`getBeefForTransaction.ts:447-448,
     /// 472-473` at ts-stack 57c5f13). One whose answer would pass the
     /// response bound is that bound's own refusal.
     async fn bundle_of_held(&self, txid: &str, raw_len: usize) -> Result<Vec<u8>> {
-        let whole = match self.build_input_beef(&[txid.to_string()], &[]).await {
-            Ok(Some(whole)) => whole,
-            Ok(None) => return Err(beef_unverified(txid, "the bundle is empty")),
+        let (whole, unanswered) = match self.bundle_of(&[txid.to_string()], &[]).await {
+            Ok((Some(whole), unanswered)) => (whole, unanswered),
+            Ok((None, _)) => return Err(beef_unverified(txid, "the bundle is empty")),
             Err(Error::ValidationError(why)) => return Err(beef_unverified(txid, &why)),
+            // No answer from the header service among them: no verdict.
             Err(e) => return Err(e),
         };
         Beef::from_binary(&whole)
             .map_err(|e| Error::InternalError(format!("BEEF: could not be read back: {e}")))?
             .verify_structure()
-            .map_err(|kind| beef_unverified(txid, &format!("{kind:?}")))?;
+            .map_err(|kind| match &unanswered {
+                Some(silence) => no_answer(silence),
+                None => beef_unverified(txid, &format!("{kind:?}")),
+            })?;
         if (whole.len() + raw_len) as u64 * 2 > crate::door::bounds::MAX_RESPONSE_BYTES {
             return Err(crate::door::bounds::response_size_error());
         }
@@ -1067,8 +1072,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         input_txids: &[String],
         spends: &[crate::rests_on::Outpoint],
     ) -> Result<Option<Vec<u8>>> {
+        Ok(self.bundle_of(input_txids, spends).await?.0)
+    }
+
+    /// [`Self::build_input_beef`], and beside it why a stored BEEF was left
+    /// out of the walk with no answer on its roots, where one was: a bundle
+    /// that lacks something for that is no verdict on it.
+    async fn bundle_of(
+        &self,
+        input_txids: &[String],
+        spends: &[crate::rests_on::Outpoint],
+    ) -> Result<(Option<Vec<u8>>, Option<String>)> {
         if input_txids.is_empty() {
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let mut pending_txids: Vec<(String, usize)> = Vec::new();
@@ -1083,7 +1099,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let mut beef = Beef::new();
 
         let mut bench = crate::bench::BenchTimer::new("build_input_beef");
-        self.beef_bfs_walk(&mut beef, &mut pending_txids, &mut processed_txids)
+        let unanswered = self
+            .beef_bfs_walk(&mut beef, &mut pending_txids, &mut processed_txids)
             .await?;
         bench.lap_with("bfs_walk", beef.txs().len());
 
@@ -1297,6 +1314,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             "BEEF (log_only): invalid — {} — returning anyway",
                             summary
                         );
+                    } else if let Some(silence) = &unanswered {
+                        return Err(no_answer(silence));
                     } else {
                         return Err(Error::ValidationError(format!(
                             "inputBEEF: BEEF structure is invalid ({})",
@@ -1310,6 +1329,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 use crate::services::chaintracker::HeaderService;
                 let ct_loop_start = js_sys::Date::now();
                 let ct_root_count = validation.roots.len();
+                let heights: Vec<u32> = beef.bumps().iter().map(|b| b.block_height).collect();
+                provider.gather(&heights).await;
                 for (height, root) in &validation.roots {
                     let _root_t0 = js_sys::Date::now();
                     let r = provider.is_valid_root_for_height(root, *height).await;
@@ -1340,10 +1361,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                                     height, e
                                 );
                             } else {
-                                return Err(Error::ValidationError(format!(
-                                    "inputBEEF: failed to verify merkle root at height {}: {}",
-                                    height, e
-                                )));
+                                return Err(no_answer(&format!("height {height}: {e}")));
                             }
                         }
                     }
@@ -1372,11 +1390,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             beef_bytes.len()
         );
         bench.done();
-        if beef_bytes.len() <= 4 {
-            Ok(None)
-        } else {
-            Ok(Some(beef_bytes))
-        }
+        let built = (beef_bytes.len() > 4).then_some(beef_bytes);
+        Ok((built, unanswered))
     }
 
     /// Shared BFS ancestor walk for BEEF construction.
@@ -1388,12 +1403,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// 3. If still no hit, try network fallback
     /// 4. Merge tx + bump. If no bump, enqueue input source txids at depth+1.
     /// 5. Direct input (depth 0) miss → hard error. Ancestor miss → warn.
+    ///
+    /// Answers why a stored BEEF was left out with no answer on its roots, the
+    /// last time one was.
     async fn beef_bfs_walk(
         &self,
         beef: &mut Beef,
         pending_txids: &mut Vec<(String, usize)>,
         processed_txids: &mut HashSet<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
+        let mut unanswered = None;
         while let Some((txid, depth)) = pending_txids.first().cloned() {
             pending_txids.remove(0);
 
@@ -1434,9 +1453,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 if let Some(mut stored_beef) = self.get_stored_beef(&txid).await? {
                     self.compact_stored_beef(&mut stored_beef).await?;
 
-                    let stored_valid = self
+                    let stored_valid = match self
                         .validate_stored_beef_against_tracker(&mut stored_beef, &txid)
-                        .await;
+                        .await
+                    {
+                        Ok(valid) => valid,
+                        Err(silence) => {
+                            unanswered = Some(silence);
+                            false
+                        }
+                    };
 
                     if stored_valid {
                         // A stored BEEF the library will not merge is left
@@ -1540,7 +1566,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
-        Ok(())
+        Ok(unanswered)
     }
 
     /// Unified tx+proof lookup across the three local tables.
@@ -1804,10 +1830,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// `true` if safe to merge (no bumps, no tracker, or all roots validated);
     /// `false` on any structural or root-mismatch failure (caller falls through
     /// to individual lookup + network fallback). Never hard-errors — stored BEEFs
-    /// can be stale across reorgs and we want graceful degradation.
-    async fn validate_stored_beef_against_tracker(&self, beef: &mut Beef, txid: &str) -> bool {
+    /// can be stale across reorgs and we want graceful degradation. `Err` is why
+    /// no root was denied and one had no answer: the caller falls through too,
+    /// and knows what it lacks for that is not the bundle's fault.
+    async fn validate_stored_beef_against_tracker(
+        &self,
+        beef: &mut Beef,
+        txid: &str,
+    ) -> std::result::Result<bool, String> {
         if beef.bumps().is_empty() {
-            return true;
+            return Ok(true);
         }
 
         // Skip mode → never discard stored BEEFs due to tracker mismatch.
@@ -1815,12 +1847,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             self.beef_verification_mode,
             crate::types::BeefVerificationMode::Skip
         ) {
-            return true;
+            return Ok(true);
         }
 
         let provider = match self.header_provider {
             Some(p) => p,
-            None => return true,
+            None => return Ok(true),
         };
 
         let validation = beef.verify_valid(true);
@@ -1829,10 +1861,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 "BEEF: stored BEEF for {} is structurally invalid — discarding, falling through",
                 txid
             );
-            return false;
+            return Ok(false);
         }
 
         use crate::services::chaintracker::HeaderService;
+        let heights: Vec<u32> = beef.bumps().iter().map(|b| b.block_height).collect();
+        provider.gather(&heights).await;
         for (height, root) in &validation.roots {
             match provider.is_valid_root_for_height(root, *height).await {
                 Ok(true) => {}
@@ -1842,7 +1876,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         txid,
                         height
                     );
-                    return false;
+                    return Ok(false);
                 }
                 Err(e) => {
                     worker::console_log!(
@@ -1851,12 +1885,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         height,
                         e
                     );
-                    return false;
+                    return Err(format!("height {height}: {e}"));
                 }
             }
         }
 
-        true
+        Ok(true)
     }
 
     /// Fetch a missing tx from the network and cache it locally.
@@ -2116,6 +2150,13 @@ fn beef_unverified(txid: &str, why: &str) -> Error {
         ),
         data: serde_json::json!({ "code": BEEF_UNVERIFIED_CODE, "txid": txid }),
     }
+}
+
+/// A bundle's root had no answer: no verdict on it.
+fn no_answer(silence: &str) -> Error {
+    Error::InternalError(format!(
+        "inputBEEF: the header service gave no answer ({silence}); present the call again"
+    ))
 }
 
 /// `"<txid>.<vout>"` as step 7a reads it.

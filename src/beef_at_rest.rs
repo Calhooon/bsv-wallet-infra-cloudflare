@@ -855,6 +855,8 @@ struct Tee<'s, 'h, S, H> {
     named: u64,
     /// The source has said it has no more bytes.
     ended: bool,
+    /// An entry has been read: every BUMP has.
+    entries_begun: bool,
     /// The walk has placed the subject.
     reached: bool,
     /// The first transaction the walk came to and could not place, and the
@@ -903,6 +905,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             read: 0,
             named,
             ended: false,
+            entries_begun: false,
             reached: false,
             unplaced: None,
         }
@@ -917,6 +920,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     bump_index,
                     body,
                 })) => {
+                    self.entries_begun = true;
                     // The first copy of the subject is the one kept, as the
                     // library keeps it; whether it is proven is the BUMPs'
                     // word on its txid, whichever copy names one.
@@ -941,6 +945,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     self.bumps.push((bump.offset, bump.block_height, bump.root));
                 }
                 Ok(Step::Element(Element::TxidOnly { offset, txid, .. })) => {
+                    self.entries_begun = true;
                     let place = (offset, self.decoder.offset());
                     self.record.id_alone(txid, place);
                 }
@@ -953,8 +958,17 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         }
     }
 
-    /// Ask the header service each root not yet asked.
+    /// Ask the header service each root not yet asked, their heights in one
+    /// question; the answer is the first root in the bytes' order that is not
+    /// confirmed.
     async fn check_roots(&mut self) -> Result<(), AtRestError> {
+        if let (Roots::Checked, Some(headers)) = (self.roots, self.headers) {
+            let heights: Vec<u32> = self.bumps[self.asked..]
+                .iter()
+                .filter_map(|(_, height, _)| u32::try_from(*height).ok())
+                .collect();
+            headers.gather(&heights).await;
+        }
         while self.asked < self.bumps.len() {
             let (offset, height, root) = self.bumps[self.asked];
             self.asked += 1;
@@ -1377,7 +1391,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     /// What the storage is handed of a payment that is taken, `roots` those the
     /// verifier used.
     async fn reading(&mut self, roots: Vec<(u64, Hash32)>) -> Result<AtRestReading, AtRestError> {
-        // Every root the verifier used was asked as its BUMP was read; one it
+        // Every root the verifier used was asked once the BUMPs were read; one it
         // hands back that was not (none should be) is asked now.
         for (height, root) in roots {
             let asked = self.bumps[..self.asked]
@@ -1728,13 +1742,15 @@ impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H>
             }
             self.watch(chunk);
         }
-        // Every root this chunk carries is checked before the verifier reads
-        // it, and the tip is taken before the first transaction is judged.
-        if let Err(e) = self.check_roots().await {
-            self.stopped = Some(e);
-            return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
-        }
-        if !self.decoded.is_empty() || self.ended || !self.walking {
+        // Once every BUMP is read, and before the verifier reads an entry,
+        // every root is checked and then the tip is taken. An entry that is
+        // an id alone begins the entries as any other: where a chunk ends
+        // moves nothing.
+        if self.entries_begun || self.ended || !self.walking {
+            if let Err(e) = self.check_roots().await {
+                self.stopped = Some(e);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
+            }
             self.take_tip().await;
             self.place_decoded();
         }
@@ -2159,9 +2175,9 @@ struct Reading {
     tip: Option<ChainTip>,
 }
 
-/// Read a bundle from `source`, `named` bytes long. In this order: each BUMP's
-/// root is asked of `headers` as it is read (under [`Roots::Checked`]); once
-/// the BUMPs are read, a checked height above the held tip ends it, and the tip
+/// Read a bundle from `source`, `named` bytes long. In this order: once the
+/// BUMPs are read, their roots are asked of `headers` together (under
+/// [`Roots::Checked`]); a checked height above the held tip ends it, and the tip
 /// is taken ([`TipFrom`]), never below the highest height the payment proves;
 /// then the structure and the scripts are judged as the bytes stream
 /// ([`judge_with`]); then, from every transaction the payment carries whatever
@@ -2190,6 +2206,9 @@ async fn read_once<S: AsyncByteSource, H: HeaderService>(
     if let Some(e) = tee.stopped.take() {
         return Err(e);
     }
+    // A reading that ended among the BUMPs asks for those it read: a root not
+    // confirmed stands ahead of every fault of the bytes.
+    tee.check_roots().await?;
     // A store that failed gives no word, and nothing the bundle says stands
     // ahead of a fault of its proofs.
     let ends = match &judged {

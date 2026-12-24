@@ -3234,6 +3234,12 @@ async fn handle_reorg<P: ProofService, H: HeaderService>(
 
     let mut reverified = 0u32;
     let mut cache = deep_reorg::RunRootCache::default();
+    let heights: Vec<u32> = affected
+        .iter()
+        .filter_map(|row| row.height)
+        .map(|height| height as u32)
+        .collect();
+    headers.gather(&heights).await;
 
     for row in &affected {
         let proven_tx_id = row.proven_tx_id.unwrap_or(0.0) as i64;

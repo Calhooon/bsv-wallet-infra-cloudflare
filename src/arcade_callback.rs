@@ -280,7 +280,7 @@ async fn handle_one(
         merkle_root: root,
         provider: "arcade",
     };
-    // store_proof_result re-runs the same root gate (a RootCache hit — no extra lookup).
+    // store_proof_result re-runs the same root gate (already answered: no extra lookup).
     let stored = crate::monitor::store_proof_result(
         db,
         blobs,

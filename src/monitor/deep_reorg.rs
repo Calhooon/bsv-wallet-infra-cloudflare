@@ -500,6 +500,8 @@ async fn sweep_pairs<P: ProofService, H: HeaderService>(
     let mut done: Option<u32> = None;
     let mut current: Option<u32> = None;
     let mut heights_seen: HashSet<u32> = HashSet::new();
+    let heights: Vec<u32> = pairs.iter().map(|pair| pair.height).collect();
+    headers.gather(&heights).await;
 
     for pair in pairs {
         // Entering a new height: everything at the previous one is complete.

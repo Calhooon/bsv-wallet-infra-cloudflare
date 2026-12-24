@@ -426,7 +426,7 @@ pub const STORED_PROOFS_A_BUNDLE: usize = 300;
 /// The proofs `proven_txs` holds for `n` txids.
 pub(crate) fn proven_proofs_sql(n: usize) -> String {
     format!(
-        "SELECT proven_tx_id, txid, hex(merkle_path) as merkle_path_hex \
+        "SELECT proven_tx_id, txid, height, hex(merkle_path) as merkle_path_hex \
          FROM proven_txs WHERE txid IN ({})",
         crate::d1::chunks::placeholders(n)
     )
@@ -437,6 +437,9 @@ pub(crate) fn proven_proofs_sql(n: usize) -> String {
 pub(crate) struct ProvenTxProofRow {
     pub proven_tx_id: Option<f64>,
     pub txid: Option<String>,
+    /// The row's own word on its proof's height: what to ask of the header
+    /// service ahead, never what a proof is held to.
+    pub height: Option<f64>,
     pub merkle_path_hex: Option<String>,
 }
 
@@ -502,6 +505,12 @@ async fn complete<H: HeaderService>(
     if held.is_empty() {
         return Ok(());
     }
+    let heights: Vec<u32> = held
+        .values()
+        .filter_map(|row| row.height)
+        .map(|height| height as u32)
+        .collect();
+    headers.gather(&heights).await;
     let blobs = BlobStore::new(store.blobs);
     // One walk from the subject, each line ended where a proof is found.
     let mut found: Vec<(Txid, StoredProof, Option<Vec<u8>>)> = Vec::new();

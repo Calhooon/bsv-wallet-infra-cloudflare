@@ -52,6 +52,8 @@ pub async fn verify_beef(
 
         match header_provider {
             Some(provider) => {
+                let heights: Vec<u32> = beef.bumps().iter().map(|b| b.block_height).collect();
+                provider.gather(&heights).await;
                 for (height, root) in &validation.roots {
                     match provider.is_valid_root_for_height(root, *height).await {
                         Ok(true) => { /* valid */ }

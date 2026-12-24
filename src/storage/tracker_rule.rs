@@ -16,6 +16,7 @@ use crate::d1::{batch::BatchCollector, QVal, Query};
 use crate::error::{Error, Result};
 use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
 use crate::rests_on::{Outgoing, StoredProof};
+use crate::services::chaintracker::HeaderService;
 
 /// An input's coin: the output it spends and the height its transaction is
 /// proven at, if a proof of it is held (`None`: no proof held, so its era is
@@ -44,10 +45,10 @@ pub(crate) const STORED_COIN_SQL: &str = "SELECT t.transaction_id, p.proven_tx_i
      WHERE t.txid = ? AND t.user_id = ? \
      ORDER BY COALESCE(length(t.raw_tx), 0) > 0 DESC, t.transaction_id LIMIT 1";
 
-/// The greatest stored height of `n` txids.
-pub(crate) fn highest_stored_sql(n: usize) -> String {
+/// The stored heights of `n` txids.
+pub(crate) fn stored_heights_sql(n: usize) -> String {
     format!(
-        "SELECT MAX(height) AS height FROM proven_txs WHERE txid IN ({})",
+        "SELECT height FROM proven_txs WHERE txid IN ({})",
         crate::d1::chunks::placeholders(n)
     )
 }
@@ -494,7 +495,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             return None;
         }
         let ids: Vec<String> = read.iter().map(|(txid, _)| txid.to_string()).collect();
-        let stored = match self.highest_stored(&ids).await {
+        let stored = match self.stored_heights(&ids).await {
             Ok(stored) => stored,
             Err(e) => {
                 worker::console_log!("the stored parents were not read: {}", e);
@@ -502,7 +503,10 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             }
         };
         let tip = NodeWord::of_this_server(self.header_provider).await.tip();
-        let word = NodeWord::at(crate::node_word::no_older_than(tip, highest.max(stored)));
+        let word = NodeWord::at(crate::node_word::no_older_than(
+            tip,
+            highest.max(stored.iter().max().copied()),
+        ));
         let mut run = SpendRun::of(&word, raw_tx)?;
         for (txid, inputs) in read {
             let coin = match self.stored_coin(user_id, txid).await {
@@ -527,30 +531,34 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
                 match judged {
                     InputWord::Passes | InputWord::NotJudged(_) => {}
                     InputWord::Ends(_) => return None,
-                    InputWord::Fails(why) => match coin.proof.confirmed(headers).await {
-                        Some(true) => return Some((vin, why)),
-                        // Nothing over this parent is judged.
-                        Some(false) => break,
-                        None => return None,
-                    },
+                    InputWord::Fails(why) => {
+                        // The parents' heights in one question, the first time.
+                        headers.gather(&stored).await;
+                        match coin.proof.confirmed(headers).await {
+                            Some(true) => return Some((vin, why)),
+                            // Nothing over this parent is judged.
+                            Some(false) => break,
+                            None => return None,
+                        }
+                    }
                 }
             }
         }
         None
     }
 
-    /// The greatest height `proven_txs` holds for `txids`.
-    async fn highest_stored(&self, txids: &[String]) -> Result<Option<u32>> {
+    /// The heights `proven_txs` holds for `txids`.
+    async fn stored_heights(&self, txids: &[String]) -> Result<Vec<u32>> {
         #[derive(Deserialize)]
         struct Row {
             height: Option<f64>,
         }
         let rows: Vec<Row> =
-            crate::d1::chunks::fetch_all_chunked(self.db, txids, highest_stored_sql).await?;
+            crate::d1::chunks::fetch_all_chunked(self.db, txids, stored_heights_sql).await?;
         Ok(rows
             .into_iter()
             .filter_map(|r| u32::try_from(r.height? as i64).ok())
-            .max())
+            .collect())
     }
 
     /// The one reading of a parent this server holds, for both of the
