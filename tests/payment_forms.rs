@@ -1371,3 +1371,30 @@ fn a_memory_budget_that_holds_the_element_gives_one_answer() {
             .collect()
     );
 }
+
+/// A proof of nothing the payment rests on is something more than the
+/// payment, as an entry is: what is stored of it is cut.
+#[test]
+fn a_proof_nothing_uses_is_something_more_than_the_payment() {
+    for (unused, want) in [(true, true), (false, false)] {
+        let mut form = every_form().into_iter().find(|f| f.form == "62").unwrap();
+        form.proofs[1].header = Header::Held;
+        if !unused {
+            form.proofs.truncate(1);
+        }
+        let built = form.build();
+        let every = |k: usize| (0..k).collect::<Vec<_>>();
+        let bytes = built.bytes(&form, &every(form.proofs.len()), &every(2));
+        let reading = block_on(read_at_rest(
+            || Chunked {
+                inner: &bytes[..],
+                size: 1 << 16,
+            },
+            Some(&Headers::of(&form)),
+            bytes.len() as u64,
+            Roots::Checked,
+            TipFrom::Held(Some(ChainTip::new(form.tip, MTP))),
+        ));
+        assert_eq!(reading.expect("taken").carries_more, want);
+    }
+}
