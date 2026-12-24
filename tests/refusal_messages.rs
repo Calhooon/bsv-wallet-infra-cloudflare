@@ -478,7 +478,7 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_NOT_JUDGED", "needsTip", "inline", "internalize: the local script check refuses the subject: input 0 of {t} cannot be judged without the mining tip (CoinbaseMaturity); not judged"),
         ("ERR_NOT_JUDGED", "needsTip", "at rest", "the BEEF at rest is declined at offset 166: input 0 of {t} cannot be judged without the mining tip (CoinbaseMaturity); not judged invalid"),
         ("ERR_NOT_JUDGED", "beforeGenesis", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and its height can lie before Genesis: present the creator's proof)"),
-        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: not judged (the walk of the payment's transactions did not place the subject the verifier took); not judged invalid"),
+        ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: {t} is not judged (the walk of the payment's transactions did not place the subject the verifier took); not judged invalid"),
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: input 1 of {t} is not judged (the walk of the payment's transactions could not place this transaction: the creator this input names has no output left); not judged invalid"),
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 48: input 1 of {t} is not judged (the coin's output is not in the payment); not judged invalid"),
         ("ERR_TX_REFUSED", "", "both", "Transaction {t} was refused at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),

@@ -526,6 +526,36 @@ impl Form<'_> {
     }
 }
 
+/// The transactions a form shows to be mined, in display order: each a carried
+/// proof is of, written with its bytes and not of 64 bytes, and each such a one
+/// spends, at any depth.
+fn mined_in(form: &Form) -> HashSet<String> {
+    let raws = raws(form.set, form.salt);
+    let written: HashSet<usize> = form
+        .copies
+        .iter()
+        .filter(|(_, name)| *name != Name::TxidOnly)
+        .map(|(k, _)| *k)
+        .collect();
+    let mut next: Vec<usize> = (0..form.set.len())
+        .filter(|k| form.set[*k].mined.is_some() && form.set[*k].carried && raws[*k].len() != 64)
+        .collect();
+    let mut mined = HashSet::new();
+    while let Some(k) = next.pop() {
+        if written.contains(&k) && mined.insert(k) {
+            next.extend(form.set[k].spends.iter().map(|(p, _)| *p));
+        }
+    }
+    mined.iter().map(|k| display(&id(&raws[*k]))).collect()
+}
+
+/// Whether `a` does not judge one of `mined`, and the library's verifier alone
+/// refuses that transaction: it owes no rule of one not mined yet.
+fn one_mined_not_judged(a: &A, mined: &HashSet<String>, alone: &Verdict) -> bool {
+    matches!((a, alone), (A::Typed { code, txid, input: None, .. }, Verdict::SpendRefused { txid: refused, .. })
+        if code == "ERR_NOT_JUDGED" && mined.contains(txid) && *txid == display(refused))
+}
+
 /// Each door on a form and on its usual form; what differs, in words.
 struct Judged {
     form: (A, A),
@@ -580,11 +610,16 @@ fn judge_signer(
         b.to_binary_atomic(txid)
     });
     let door = cut.as_ref().ok().map(|c| at_rest(c, lifted, 1 << 16).0);
+    // The cut can drop what shows a transaction to be mined; the signer has it
+    // from the whole.
+    let mined = mined_in(form);
     let same = match (&judged, &door) {
         (None, None) | (Some(SendJudgment::Taken), Some(A::Taken)) => true,
         (Some(SendJudgment::Refused(e)), Some(a)) => A::of(e) == *a,
         (Some(SendJudgment::NotJudged(_)), Some(A::Form(_))) => true,
-        (Some(SendJudgment::NotJudged(_)), Some(A::Typed { code, .. })) => code == "ERR_NOT_JUDGED",
+        (Some(SendJudgment::NotJudged(_)), Some(A::Typed { code, txid, .. })) => {
+            code == "ERR_NOT_JUDGED" || mined.contains(txid)
+        }
         _ => false,
     };
     if !same {
@@ -680,12 +715,15 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
         ));
     }
     // (v) A parent the payment gives by its id alone is `other` at both
-    // doors, and there alone (a set spends no output twice): the walk places every transaction it comes to
-    // and reads every input it owes a reading, so no answer is its own.
+    // doors, and there alone (a set spends no output twice) but for a refused
+    // transaction the payment shows is mined: the walk places every
+    // transaction it comes to and reads every input it owes a reading, so no
+    // answer is its own.
+    let mined = mined_in(form);
     let by_id_alone = |v: &Verdict| verdict_kind(v) == "spend refused ParentIsTxidOnly";
     let walk_short = |a: &A| matches!(a, A::Typed { code, cause, .. } if code == "ERR_NOT_JUDGED" && cause == "other");
     for (door, a) in [("inline", &fi), ("at rest", &fa)] {
-        if by_id_alone(&verdict) != walk_short(a) {
+        if by_id_alone(&verdict) != walk_short(a) && !one_mined_not_judged(a, &mined, &verdict) {
             wrong.push(format!("{door} {a:?}; the library alone: {verdict:?}"));
         }
     }
@@ -732,8 +770,13 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
                 }
             }
             // (i) Each door answers as on the usual form; (iii) so takes
-            // nothing the usual form does not.
-            if fi != ui || fa != ua {
+            // nothing the usual form does not. The usual form leaves out what
+            // the library never folded, and with it what that shows is mined.
+            let shown_by_one_left_out = one_mined_not_judged(&fa, &mined, &verdict)
+                && !one_mined_not_judged(&fa, &mined_in(&usual), &verdict)
+                && verdict_kind(&library_verdict(&u.bytes, u.lifted(tip)))
+                    == verdict_kind(&verdict);
+            if (fi != ui || fa != ua) && !shown_by_one_left_out {
                 wrong.push(format!(
                     "inline {}, at rest {}; the usual form: inline {}, at rest {}",
                     fi.short(),
@@ -742,8 +785,10 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
                     ua.short()
                 ));
             }
+            let alone = library_verdict(&u.bytes, u.lifted(tip));
             if (walk_short(&ui) || walk_short(&ua))
-                && !by_id_alone(&library_verdict(&u.bytes, u.lifted(tip)))
+                && !by_id_alone(&alone)
+                && !one_mined_not_judged(&ua, &mined, &alone)
             {
                 wrong.push("the usual form: the walk did not read the payment".to_string());
             }

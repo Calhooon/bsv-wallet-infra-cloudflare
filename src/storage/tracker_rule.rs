@@ -224,13 +224,14 @@ pub enum SendJudgment {
 /// stored input BEEF with the signed transaction `raw_tx` merged, cut to the
 /// transaction and its ancestors (an AtomicBEEF, the form a payment door
 /// reads), judged by the payment doors' own judgment
-/// ([`crate::beef_at_rest::read_at_rest`]) under the node's word at the tip
+/// ([`crate::beef_at_rest::read_own`]) under the node's word at the tip
 /// of `word`, never below the highest height the bundle proves, whether or
 /// not an entry names that proof, as the doors take theirs. Each coin's era
 /// is settled as at the doors: a coin the bundle proves at the height of its
 /// proof, one it does not under every era its creator's interval of heights
 /// touches. The bundle's proofs are the signer's own, each root taken as
-/// carried. The answers map by the signer's rule ([`SendJudgment`]): a spend every reading refuses, not
+/// carried; what they show to be mined is read before the cut
+/// ([`Outgoing::mined`]). The answers map by the signer's rule ([`SendJudgment`]): a spend every reading refuses, not
 /// final, or spending a coinbase not matured is refused before anything is
 /// written; a spend whose readings differ, or that reaches before Genesis,
 /// or that the judgment does not judge for any other cause, is sent with no
@@ -245,10 +246,10 @@ pub async fn judgment_before_send(
 }
 
 async fn judge_outgoing(outgoing: &mut Outgoing, word: &NodeWord) -> Option<SendJudgment> {
-    use crate::beef_at_rest::{read_at_rest, Roots, SliceSource, TipFrom};
+    use crate::beef_at_rest::{read_own, Roots, SliceSource, TipFrom};
     let bytes = outgoing.judged().ok()?;
     let mut source = SliceSource(&bytes);
-    let judged = read_at_rest(
+    let judged = read_own(
         &mut source,
         Some(&OwnProofs),
         bytes.len() as u64,
@@ -257,6 +258,7 @@ async fn judge_outgoing(outgoing: &mut Outgoing, word: &NodeWord) -> Option<Send
             word.tip(),
             outgoing.highest,
         )),
+        &outgoing.mined,
     )
     .await;
     Some(match judged {

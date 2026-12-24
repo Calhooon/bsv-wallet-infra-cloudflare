@@ -1281,12 +1281,7 @@ fn templates() -> Vec<Template> {
             b(&push(&[0x51])),
             one.clone(),
         ),
-        (
-            "paying a P2SH output",
-            vec![0x51],
-            b(&[]),
-            vec![p2sh_of_zero()],
-        ),
+        (PAYS_SCRIPT_HASH, vec![0x51], b(&[]), vec![p2sh_of_zero()]),
         (
             "OP_RETURN after a true",
             vec![0x51, 0x6a],
@@ -1402,6 +1397,11 @@ fn tips() -> Vec<Option<u32>> {
     ]
 }
 
+/// The rule whose output only a block before Genesis may hold: a payment over
+/// a coin proven there can itself be of such a block, so the doors do not judge
+/// it.
+const PAYS_SCRIPT_HASH: &str = "paying a P2SH output";
+
 /// The cases where a payment door's verdict is not the node's word. Empty:
 /// a case added here fails the property.
 const DOORS_DIFFER: &[&str] = &[];
@@ -1441,7 +1441,10 @@ fn both_payment_doors_say_the_nodes_word() {
                         sequence: u32::MAX,
                     };
                     let b = build(&c);
-                    let n = node(&b, tip);
+                    let n = match coin {
+                        Some(h) if rule == PAYS_SCRIPT_HASH && h < GENESIS => V::NotJudged,
+                        _ => node(&b, tip),
+                    };
                     let (r, _) = at_rest(&b, tip);
                     let i = inline(&b, tip);
                     let e = per_rule.entry(rule).or_default();

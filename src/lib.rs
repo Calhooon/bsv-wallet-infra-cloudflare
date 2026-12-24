@@ -13,6 +13,7 @@ pub mod audit;
 pub mod beef_at_rest;
 pub mod bench;
 pub mod broadcast_at_rest;
+pub mod bundle;
 pub mod coin_era;
 pub mod d1;
 pub mod dispatch;

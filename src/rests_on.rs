@@ -14,15 +14,21 @@
 //!    there (`storage/create_action.rs`, `build_input_beef`, where a bundle is
 //!    composed; [`with_what_the_store_holds`], where a stored one is sent).
 //!
+//! A transaction is MINED, by a bundle's own bytes, where a proof of the bundle
+//! carries it (its entry names that proof or not; never one of 64 bytes, which
+//! no path proves), or where a mined one spends it, at any depth.
+//!
 //! One bundle is left whole: where a mined transaction that would be dropped
-//! spends a coin the kept ones spend. It is the proof that the payment cannot
+//! spends a coin the kept ones, not mined, spend. It is the proof that the payment cannot
 //! be mined, and who reads the bundle must still find it.
 //!
 //! Stored rows are never rewritten for this: their bytes are cut where they
 //! are written out. What a payment door takes or refuses for given bytes is
-//! not decided here ([`crate::beef_at_rest`]).
+//! not decided here ([`crate::beef_at_rest`]): its judgment reads both words by
+//! the one walk here ([`reach`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 
 use bsv_sdk::transaction::{Beef, BeefTx, MerklePath, Txid};
 use serde::Deserialize;
@@ -61,6 +67,39 @@ pub fn outpoints(raw: &[u8]) -> Vec<Outpoint> {
         at = next;
     }
     spent
+}
+
+/// Every transaction `from` reaches through its inputs, the nearest first,
+/// `from` itself included. `parents` answers the transactions one's inputs
+/// name: nothing for one a line ends at, `None` for one the bundle does not
+/// carry, which is not reached.
+///
+/// What a transaction rests on is this walk from it, each line ended at its
+/// first proven transaction; what a bundle shows to be mined is this walk from
+/// every transaction its proofs carry, no line ended.
+pub fn reach<T, P>(
+    from: impl IntoIterator<Item = T>,
+    mut parents: impl FnMut(T) -> Option<P>,
+) -> Vec<T>
+where
+    T: Copy + Eq + Hash,
+    P: IntoIterator<Item = T>,
+{
+    let mut seen: HashSet<T> = HashSet::new();
+    let mut order = Vec::new();
+    let mut next: VecDeque<T> = from.into_iter().collect();
+    while let Some(at) = next.pop_front() {
+        if seen.contains(&at) {
+            continue;
+        }
+        let Some(parents) = parents(at) else {
+            continue;
+        };
+        seen.insert(at);
+        order.push(at);
+        next.extend(parents);
+    }
+    order
 }
 
 /// What [`cut`] did.
@@ -136,31 +175,36 @@ impl<'b> Lines<'b> {
         Some((at, &self.beef.txs()[at]))
     }
 
-    /// Every txid `from` reaches through inputs, the nearest first; a proven
-    /// transaction ends a line where `stop` holds, and so does one of `ends`.
-    fn reached(&self, from: &[Txid], ends: &HashSet<Txid>, stop: bool) -> Vec<Txid> {
-        let mut seen: HashSet<Txid> = HashSet::new();
-        let mut order = Vec::new();
-        let mut next: VecDeque<Txid> = from.iter().copied().collect();
-        while let Some(txid) = next.pop_front() {
-            let Some((_, entry)) = self.entry(txid) else {
-                continue;
-            };
-            if !seen.insert(txid) {
-                continue;
-            }
-            order.push(txid);
+    /// The transactions `txid`'s inputs name, `None` for one the bundle does
+    /// not carry.
+    fn parents(&self, txid: Txid) -> Option<Vec<Txid>> {
+        let (_, entry) = self.entry(txid)?;
+        let spends = outpoints(entry.raw_tx().unwrap_or_default());
+        Some(spends.into_iter().map(|(prev, _)| prev).collect())
+    }
+
+    /// What `from` rests on ([`reach`]): a line ends at a proven transaction,
+    /// and at one of `ends` that is not of `from`.
+    fn reached(&self, from: &[Txid], ends: &HashSet<Txid>) -> Vec<Txid> {
+        reach(from.iter().copied(), |txid| {
+            let (_, entry) = self.entry(txid)?;
             let ended = ends.contains(&txid) && !from.contains(&txid);
-            if ended || (stop && self.proves(entry, txid)) {
-                continue;
+            if ended || self.proves(entry, txid) {
+                return Some(Vec::new());
             }
-            next.extend(
-                outpoints(entry.raw_tx().unwrap_or_default())
-                    .into_iter()
-                    .map(|(prev, _)| prev),
-            );
-        }
-        order
+            self.parents(txid)
+        })
+    }
+
+    /// The transactions the bundle shows to be mined.
+    fn mined(&self) -> HashSet<Txid> {
+        let carried = self.carried.iter().map(|(_, txid)| *txid).filter(|txid| {
+            let raw = self.entry(*txid).and_then(|(_, entry)| entry.raw_tx());
+            raw.is_some_and(|raw| raw.len() != 64)
+        });
+        reach(carried, |txid| self.parents(txid))
+            .into_iter()
+            .collect()
     }
 
     /// The BUMPs that carry one of `kept`, named by its entry or not: a reader
@@ -175,29 +219,23 @@ impl<'b> Lines<'b> {
     }
 
     /// Whether a mined transaction outside `kept` spends a coin that one of
-    /// `kept` with no proof spends, or one of `spends`. Mined: proven here, or
-    /// an ancestor of one that is.
+    /// `kept` that is not mined spends, or one of `spends`.
     fn contested(&self, kept: &HashSet<Txid>, spends: &[Outpoint]) -> bool {
         if self.stands.keys().all(|txid| kept.contains(txid)) {
             return false;
         }
+        let mined = self.mined();
+        let spent_by = |txid: &Txid| {
+            let raw = self.entry(*txid).and_then(|(_, entry)| entry.raw_tx());
+            outpoints(raw.unwrap_or_default())
+        };
         let mut coins: HashSet<Outpoint> = spends.iter().copied().collect();
-        let mut proven = Vec::new();
-        for (txid, at) in &self.stands {
-            let entry = &self.beef.txs()[*at];
-            if self.proves(entry, *txid) {
-                proven.push(*txid);
-            } else if kept.contains(txid) {
-                coins.extend(outpoints(entry.raw_tx().unwrap_or_default()));
-            }
-        }
+        coins.extend(kept.difference(&mined).flat_map(spent_by));
         !coins.is_empty()
-            && self
-                .reached(&proven, &HashSet::new(), false)
-                .into_iter()
-                .filter(|txid| !kept.contains(txid))
-                .filter_map(|txid| self.entry(txid)?.1.raw_tx())
-                .any(|raw| outpoints(raw).iter().any(|coin| coins.contains(coin)))
+            && mined
+                .difference(kept)
+                .flat_map(spent_by)
+                .any(|coin| coins.contains(&coin))
     }
 }
 
@@ -212,7 +250,7 @@ impl<'b> Lines<'b> {
 /// payment, that a mined one spent its coin, leaves the bundle whole.
 pub fn cut(beef: &mut Beef, subjects: &[Txid], spends: &[Outpoint]) -> Cut {
     let lines = Lines::of(beef);
-    let kept = lines.reached(subjects, &HashSet::new(), true);
+    let kept = lines.reached(subjects, &HashSet::new());
     let used = lines.bumps_of(&kept);
     let kept: HashSet<Txid> = kept.into_iter().collect();
     if kept.len() == beef.txs().len() && used.len() == beef.bumps().len() {
@@ -239,7 +277,7 @@ pub fn cut(beef: &mut Beef, subjects: &[Txid], spends: &[Outpoint]) -> Cut {
 /// Whether `beef` carries what `subjects` rest on and nothing else.
 pub fn is_exact(beef: &Beef, subjects: &[Txid]) -> bool {
     let lines = Lines::of(beef);
-    let kept = lines.reached(subjects, &HashSet::new(), true);
+    let kept = lines.reached(subjects, &HashSet::new());
     kept.len() == beef.txs().len() && lines.bumps_of(&kept).len() == beef.bumps().len()
 }
 
@@ -256,7 +294,7 @@ pub fn cut_at_known(
         return Ok(Cut::Contested);
     }
     let lines = Lines::of(beef);
-    let kept = lines.reached(subjects, known, true);
+    let kept = lines.reached(subjects, known);
     let mut short = Beef::new();
     let mut by_id = Vec::new();
     for txid in kept {
@@ -301,6 +339,9 @@ pub struct Outgoing {
     /// The highest height the stored BEEF proves, whether or not an entry the
     /// cut keeps names that proof.
     pub highest: Option<u32>,
+    /// The transactions the stored BEEF shows to be mined, those the cut
+    /// drops the evidence of included, each id in wire order.
+    pub mined: HashSet<[u8; 32]>,
 }
 
 impl Outgoing {
@@ -309,10 +350,12 @@ impl Outgoing {
         let mut beef = Beef::from_binary(input_beef)?;
         let highest = beef.bumps().iter().map(|b| b.block_height).max();
         let txid = beef.merge_raw_tx(raw_tx.to_vec(), None)?.txid();
+        let mined = Lines::of(&beef).mined();
         Ok(Self {
             beef,
             txid,
             highest,
+            mined: mined.iter().map(|txid| *txid.as_wire_bytes()).collect(),
         })
     }
 
@@ -431,7 +474,7 @@ async fn complete<H: HeaderService>(
         .map(|(prev, _)| prev)
         .collect();
     let wanted: Vec<String> = lines
-        .reached(&[subject], &HashSet::new(), true)
+        .reached(&[subject], &HashSet::new())
         .into_iter()
         .filter(|txid| *txid != subject)
         .filter(|txid| {
@@ -706,6 +749,15 @@ mod tests {
             assert_eq!(cut(&mut cut_beef, &[id(&subject)], &[]), want, "{name}");
             assert_eq!(cut_beef.txs().len() == 5, want == Cut::Contested, "{name}");
         }
+        // The rival's proof is carried and its entry names none.
+        let mut beef = of(false, false);
+        beef.merge_bump(bump(&rival, 850_000));
+        beef.set_bump_index(id(&rival), None).expect("an entry");
+        assert_eq!(
+            cut(&mut beef, &[id(&subject)], &[]),
+            Cut::Contested,
+            "the rival's proof carried"
+        );
         // An action not signed yet, over the parent's outputs.
         let held = bundle(&[(&mined, true), (&parent, false), (&rival, true)]);
         for (vout, want) in [(0, Cut::Contested), (1, Cut::Dropped)] {
