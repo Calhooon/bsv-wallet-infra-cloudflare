@@ -223,7 +223,7 @@ try {
   // parent this server holds with a proof the header service confirms, before any write; where it
   // holds none, or the script passes, the action is sent.
   const idOnly = p => Buffer.concat([Buffer.from([2]), hash(p)]), named = p => Buffer.concat([Buffer.from([1, 0]), p]), bare = p => Buffer.concat([Buffer.from([0]), p])
-  const storedBeef = (n, proven, ...entries) => p => Buffer.concat([proven ? bumped(p, 800000 + n) : Buffer.concat([u32(0xefbe0002), Buffer.from([0])]), Buffer.from([entries.length]), ...entries.map(e => e(p))])
+  const storedBeef = (n, proven, ...entries) => p => { if (proven) storedRoots.set(800000 + n, txid(p)); return Buffer.concat([proven ? bumped(p, 800000 + n) : Buffer.concat([u32(0xefbe0002), Buffer.from([0])]), Buffer.from([entries.length]), ...entries.map(e => e(p))]) }
   const OWN_SENDS = [
     ['its parent an id alone, the proof carried, a script that passes', false, true, [idOnly], true],
     // Refused: the parent is held here with its proof confirmed, and the script fails over it.
@@ -1540,6 +1540,7 @@ try {
   const action = async (n, { parentLock = TRUE, parent, beefHeight = 800000 + n, inputBeef, provenHeight = null, lockTime = 0, sequence = 0xffffffff, outputs = [TRUE], sign }) => {
     parent ??= tx([{ prev: Buffer.alloc(32, n % 256), vout: n, script: Buffer.alloc(0), sequence: 0xffffffff }], [parentLock], 0)
     const child = sign ? await sign(parent) : tx([{ prev: hash(parent), vout: 0, script: Buffer.alloc(0), sequence }], outputs, lockTime)
+    if (beefHeight !== null && !inputBeef) headerRoots.set(beefHeight, txid(parent))
     let provenId = null
     if (provenHeight !== null) {
       await sexec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)", txid(parent), provenHeight, '00'.repeat(32), txid(parent), storedPath(parent, provenHeight), parent)
