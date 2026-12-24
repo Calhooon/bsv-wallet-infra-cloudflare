@@ -54,11 +54,17 @@ struct Entry {
     spends_to: usize,
     /// It names a proof that carries it: a line ends here.
     proven: bool,
-    /// A proof carries it, named or not, and it is not of 64 bytes.
-    carried: bool,
+    /// The height of the first proof that carries it, named or not; none for
+    /// one of 64 bytes.
+    height: Option<u32>,
 }
 
 impl Entry {
+    /// Its bytes are here, and a proof carries it.
+    fn carried(&self) -> bool {
+        self.outputs.is_some() && self.height.is_some()
+    }
+
     /// Which copy stands for an id written more than once: a proven one, else
     /// one with bytes, else the id alone.
     fn rank(&self) -> u8 {
@@ -107,15 +113,15 @@ impl Record {
     }
 
     /// Note an entry with its bytes, from `offset` to `end`. `proven`: the
-    /// proof it names carries it; `carried`: a proof carries it, named or not,
-    /// and it is not of 64 bytes.
+    /// proof it names carries it; `height`: that of the first proof that
+    /// carries it, named or not, none for one of 64 bytes.
     pub fn transaction(
         &mut self,
         txid: Hash32,
         body: &TxBody,
         (offset, end): (u64, u64),
         proven: bool,
-        carried: bool,
+        height: Option<u32>,
     ) {
         let inputs = body.inputs.iter().map(|i| Spend {
             prev: i.prev,
@@ -129,13 +135,14 @@ impl Record {
             outputs: Some(body.outputs.len()),
             spends_to: 0,
             proven,
-            carried,
+            height,
         };
         self.note(entry, inputs);
     }
 
-    /// Note an entry that is an id alone, from `offset` to `end`.
-    pub fn id_alone(&mut self, txid: Hash32, (offset, end): (u64, u64)) {
+    /// Note an entry that is an id alone, from `offset` to `end`, `height`
+    /// that of the first proof that carries it.
+    pub fn id_alone(&mut self, txid: Hash32, (offset, end): (u64, u64), height: Option<u32>) {
         let entry = Entry {
             txid,
             offset,
@@ -143,7 +150,7 @@ impl Record {
             outputs: None,
             spends_to: 0,
             proven: false,
-            carried: false,
+            height,
         };
         self.note(entry, std::iter::empty());
     }
@@ -219,7 +226,11 @@ impl<'r> Facts<'r> {
             let ends = record.entries[*stands.get(&txid)?].proven;
             Some(parents(txid)?.take(if ends { 0 } else { usize::MAX }))
         });
-        let carried = record.entries.iter().filter(|e| e.carried).map(|e| e.txid);
+        let carried = record
+            .entries
+            .iter()
+            .filter(|e| e.carried())
+            .map(|e| e.txid);
         let shown = reach(carried.chain(mined.iter().copied()), parents);
         Some(Facts {
             members: members.into_iter().collect(),
@@ -240,10 +251,32 @@ impl<'r> Facts<'r> {
         self.members.contains(txid)
     }
 
-    /// Whether the bundle carries an entry the payment does not rest on, or one
-    /// written twice.
-    pub fn carries_more(&self) -> bool {
-        self.members.len() < self.record.entries.len()
+    /// Whether the bundle carries an entry the payment does not rest on, one
+    /// written twice, or a proof of none it rests on: `carried` names each
+    /// transaction a proof carries with that proof's place among the `proofs`.
+    pub fn carries_more(&self, carried: &HashSet<(Hash32, usize)>, proofs: usize) -> bool {
+        let used: HashSet<usize> = carried
+            .iter()
+            .filter(|(txid, _)| self.is_member(txid))
+            .map(|(_, at)| *at)
+            .collect();
+        self.members.len() < self.record.entries.len() || used.len() < proofs
+    }
+
+    /// Whether `txid`, not mined by what the bundle shows, can be of a block
+    /// below `height`: no transaction its inputs reach, each line ended at the
+    /// first a proof carries, is of a block at or above it. Whatever form its
+    /// parents are carried in, and whatever the order.
+    pub fn can_be_below(&self, height: u32, txid: Hash32) -> bool {
+        let proven = |of: &Hash32| self.record.entries[*self.stands.get(of)?].height;
+        let reached = reach([txid], |of| {
+            let at = *self.stands.get(&of)?;
+            let ends = of != txid && proven(&of).is_some();
+            let spends = self.record.spends_of(at).iter().map(|s| s.prev);
+            Some(spends.take(if ends { 0 } else { usize::MAX }))
+        });
+        let mut heights = reached.iter().filter(|of| **of != txid).filter_map(proven);
+        heights.all(|of| of < height)
     }
 
     /// The transaction of the entry whose bytes hold `offset`.
@@ -317,14 +350,32 @@ impl<'r> Facts<'r> {
         })
     }
 
-    /// The outsider a word on the whole bundle names, and where it stands: the
-    /// first by its id of those whose entry proves nothing, else of all.
+    /// The outsider a word on the whole bundle names, and where it stands: one
+    /// that spends an output a member spends, else one no other transaction of
+    /// the bundle spends, else (what lies above a proven member) any. Of
+    /// several, one whose entry proves nothing first, then the first by its id.
+    /// So one the payment spends, at any depth, is named only where nothing
+    /// else is beside it.
     pub fn outsider(&self) -> Option<(Hash32, u64)> {
+        let rivals = self.rivals.iter().filter(|spenders| {
+            let member = |s: &Input| self.is_member(&s.txid);
+            spenders.iter().any(member) && !spenders.iter().all(member)
+        });
+        let contests: HashSet<Hash32> = rivals.flatten().map(|s| s.txid).collect();
+        let spent: HashSet<Hash32> = self
+            .stands
+            .values()
+            .flat_map(|at| self.record.spends_of(*at))
+            .map(|spend| spend.prev)
+            .collect();
         self.stands
             .iter()
             .filter(|(txid, _)| !self.is_member(txid))
             .map(|(txid, at)| (&self.record.entries[*at], *txid))
-            .min_by_key(|(entry, txid)| (entry.proven, *txid))
+            .min_by_key(|(entry, txid)| {
+                let (contests, spent) = (contests.contains(txid), spent.contains(txid));
+                (!contests, spent, entry.proven, *txid)
+            })
             .map(|(entry, txid)| (txid, entry.offset))
     }
 

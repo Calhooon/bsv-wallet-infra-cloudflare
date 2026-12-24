@@ -541,6 +541,10 @@ struct Shape {
     /// Each transaction a carried proof is of, written with its bytes and not
     /// of 64 bytes, and each such a one spends, at any depth.
     mined: HashSet<usize>,
+    /// Those not members that spend an output a member spends.
+    contests: HashSet<usize>,
+    /// Those an entry of the bundle spends.
+    spent: HashSet<usize>,
 }
 
 impl Shape {
@@ -579,8 +583,23 @@ impl Shape {
         let proofs: Vec<usize> = (0..form.set.len())
             .filter(|k| carried(*k) && with_bytes(k))
             .collect();
+        let members = walk(vec![form.set.len() - 1], &|rank| rank == 2);
+        let whole: Vec<usize> = (0..form.set.len()).filter(with_bytes).collect();
+        let coins = |of: &dyn Fn(&usize) -> bool| -> HashSet<_> {
+            let of = whole.iter().filter(|k| of(k));
+            of.flat_map(|k| form.set[*k].spends.iter().copied())
+                .collect()
+        };
+        let own = coins(&|k| members.contains(k));
+        let contests = |k: &usize| form.set[*k].spends.iter().any(|coin| own.contains(coin));
         Shape {
-            members: walk(vec![form.set.len() - 1], &|rank| rank == 2),
+            contests: whole
+                .iter()
+                .copied()
+                .filter(|k| !members.contains(k) && contests(k))
+                .collect(),
+            spent: coins(&|_| true).into_iter().map(|(p, _)| p).collect(),
+            members,
             mined: walk(proofs, &|_| false),
             proven: stands
                 .iter()
@@ -606,12 +625,17 @@ impl Shape {
         }
     }
 
-    /// The answer on a payment that alone is taken: not judged, naming the
-    /// least by its txid of the others whose standing copy names no proof, else
-    /// of all.
+    /// The answer on a payment that alone is taken: not judged, naming one of
+    /// the others: one that spends a coin the payment spends, else one that no
+    /// entry spends, else any; of these one whose standing copy names no proof,
+    /// else any; the least by its txid.
     fn beside(&self) -> Option<A> {
         let outsiders = self.stands.keys().filter(|k| !self.members.contains(k));
-        let named = outsiders.min_by_key(|k| (self.proven.contains(k), self.ids[**k]))?;
+        let named = outsiders.min_by_key(|k| {
+            let spent = self.spent.contains(k);
+            let proven = self.proven.contains(k);
+            (!self.contests.contains(k), spent, proven, self.ids[**k])
+        })?;
         Some(A::Typed {
             code: "ERR_NOT_JUDGED".to_string(),
             cause: "other".to_string(),

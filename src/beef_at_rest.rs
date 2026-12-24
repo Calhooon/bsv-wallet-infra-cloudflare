@@ -807,9 +807,6 @@ struct Tee<'s, 'h, S, H> {
     subject: Option<(Hash32, TxBody)>,
     /// Every entry read, for what the whole bundle says ([`Facts`]).
     record: Record,
-    /// The unproven transactions with a pay-to-script-hash output whose
-    /// heights can lie before Genesis.
-    old_p2sh: HashSet<Hash32>,
     /// Each BUMP's offset, height and root.
     bumps: Vec<(u64, u64, Hash32)>,
     /// The height of the first BUMP that carries each txid.
@@ -880,7 +877,6 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             walking: true,
             subject: None,
             record: Record::default(),
-            old_p2sh: HashSet::new(),
             bumps: Vec::new(),
             proofs: HashMap::new(),
             carried: HashSet::new(),
@@ -928,9 +924,9 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                         self.subject = Some((txid, body.clone()));
                     }
                     let proven = self.claim(&txid, bump_index) == Claim::Proven;
-                    let carried = self.proven_at(&txid, &body).is_some();
+                    let height = self.proven_at(&txid, &body);
                     let place = (offset, self.decoder.offset());
-                    self.record.transaction(txid, &body, place, proven, carried);
+                    self.record.transaction(txid, &body, place, proven, height);
                     if self.walking {
                         self.decoded.push((offset, txid, body, bump_index));
                     }
@@ -947,7 +943,11 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                 Ok(Step::Element(Element::TxidOnly { offset, txid, .. })) => {
                     self.entries_begun = true;
                     let place = (offset, self.decoder.offset());
-                    self.record.id_alone(txid, place);
+                    let height = self
+                        .proofs
+                        .get(&txid)
+                        .map(|h| u32::try_from(*h).unwrap_or(0));
+                    self.record.id_alone(txid, place, height);
                 }
                 Ok(Step::NeedMore) | Ok(Step::Done) => break,
                 Err(e) => {
@@ -1213,16 +1213,6 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             // No checked height feeds a floor.
             Roots::Unchecked => None,
         };
-        let own = coin_era::interval(coin_era::Creator::Unproven { floor }, spend);
-        if !proven
-            && coin_era::Era::at(own.low, &self.chain) == coin_era::Era::BeforeGenesis
-            && body
-                .outputs
-                .iter()
-                .any(|o| pays_script_hash(&body.raw[o.script.clone()]))
-        {
-            self.old_p2sh.insert(txid);
-        }
         let creator = match self.proven_at(&txid, &body) {
             Some(h) => coin_era::Creator::Proven(h),
             None => coin_era::Creator::Unproven { floor },
@@ -1950,20 +1940,12 @@ fn refused_bytes(offset: u64, reason: &Reason) -> AtRestError {
     }
 }
 
-/// Whether a locking script is the pay-to-script-hash form.
-fn pays_script_hash(script: &[u8]) -> bool {
-    matches!(script, [0xa9, 0x14, hash @ .., 0x87] if hash.len() == 20)
-}
-
 /// A refusal's word held to what the bundle says of the transaction it names
-/// (`facts`, `old_p2sh`): one the bundle shows is mined owes no rule of one not
-/// mined, and one that can be of a block before Genesis may have the output
-/// that is refused later, so neither is refused, and neither is judged.
-fn of_one_not_mined(
-    word: AtRestError,
-    facts: &Facts<'_>,
-    old_p2sh: &HashSet<Hash32>,
-) -> AtRestError {
+/// (`facts`, its heights checked as `roots` says): one the bundle shows is
+/// mined owes no rule of one not mined, and one that can be of a block before
+/// Genesis may have the output that is refused later, so neither is refused,
+/// and neither is judged. No height nobody checked is a ground to refuse.
+fn of_one_not_mined(word: AtRestError, facts: &Facts<'_>, roots: Roots) -> AtRestError {
     let Some((named, offset, _)) = place_of(&word).filter(|_| refuses_a_spend(&word)) else {
         return word;
     };
@@ -1976,9 +1958,11 @@ fn of_one_not_mined(
     };
     let p2sh =
         matches!(&word, AtRestError::SpendRefused { rule, .. } if *rule == SpendRule::P2shOutput);
+    let genesis = bsv_sdk::block::ChainParams::mainnet().genesis_height;
+    let old = || roots == Roots::Unchecked || facts.can_be_below(genesis, named);
     if facts.is_mined(&named) {
         not_judged(MINED_TEXT, node_word::OTHER)
-    } else if p2sh && old_p2sh.contains(&named) {
+    } else if p2sh && old() {
         not_judged(P2SH_BEFORE_GENESIS_TEXT, node_word::BEFORE_GENESIS)
     } else {
         word
@@ -2064,16 +2048,16 @@ pub async fn read_own<B: Bytes, H: HeaderService>(
     if of_a_member && !facts.is_contested() {
         return match whole.word {
             Ok(reading) => Ok(AtRestReading {
-                carries_more: facts.carries_more(),
+                carries_more: facts.carries_more(&whole.carried, whole.proofs),
                 ..reading
             }),
-            Err(e) => Err(of_one_not_mined(e, &facts, &whole.old_p2sh)),
+            Err(e) => Err(of_one_not_mined(e, &facts, roots)),
         };
     }
     let kept = facts.kept();
     let alone = read_alone(&mut bytes, &kept, roots, whole.tip).await?;
     if let Err(e) = alone.word {
-        return Err(of_one_not_mined(e, &facts, &alone.old_p2sh));
+        return Err(of_one_not_mined(e, &facts, roots));
     }
     // A word on the whole that is not the payment's own is of an outsider.
     let (outsider, offset) = facts.outsider().unwrap_or((subject, 0));
@@ -2169,8 +2153,9 @@ struct Reading {
     /// The transaction the bundle is of, where its bytes name one.
     subject: Option<Hash32>,
     record: Record,
-    /// [`Tee::old_p2sh`].
-    old_p2sh: HashSet<Hash32>,
+    /// [`Tee::carried`], and how many BUMPs there are.
+    carried: HashSet<(Hash32, usize)>,
+    proofs: usize,
     /// The tip it judged at.
     tip: Option<ChainTip>,
 }
@@ -2229,7 +2214,8 @@ async fn read_once<S: AsyncByteSource, H: HeaderService>(
         word,
         subject: tee.decoder.subject(),
         record: tee.record,
-        old_p2sh: tee.old_p2sh,
+        carried: tee.carried,
+        proofs: tee.bumps.len(),
         tip,
     })
 }

@@ -14,10 +14,12 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
-use bsv_sdk::transaction::beef_stream::ChainTip;
+use bsv_sdk::script::flags::STACK_ELEMENT_OVERHEAD;
+use bsv_sdk::transaction::beef_stream::{ChainTip, SpendRefusal, Verdict};
+use bsv_sdk::transaction::{ChainTracker, ChainTrackerError};
 use rust_wallet_infra::beef_at_rest::{read_at_rest, Roots, TipFrom};
 use rust_wallet_infra::error::Error;
-use rust_wallet_infra::node_word::NodeWord;
+use rust_wallet_infra::node_word::{NodeWord, MEMORY_BUDGET, SCRIPT_MEMORY_BUDGET};
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
 use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
@@ -42,8 +44,11 @@ const RELAY: &[u8] = &[0x01, 0x01];
 const NEWER: &[u8] = &[0x52, 0x8d, 0x54, 0x87];
 /// `OP_0 OP_IF OP_VERIF OP_ENDIF OP_1`: passes for a coin before Chronicle.
 const OLDER: &[u8] = &[0x00, 0x63, 0x65, 0x68, 0x51];
-/// `OP_1 <8,000,000> OP_NUM2BIN OP_DROP OP_1`: past the memory budget.
+/// `OP_1 <8,000,000> OP_NUM2BIN OP_DROP OP_1`: past this server's memory
+/// budget, and sound under one that holds the element.
 const WIDE: &[u8] = &[0x51, 0x03, 0x00, 0x12, 0x7a, 0x80, 0x75, 0x51];
+/// The least memory budget that holds [`WIDE`]'s element.
+const HOLDS_WIDE: usize = 8_000_000 + STACK_ELEMENT_OVERHEAD;
 /// `OP_1 OP_NOP OP_NOP OP_NOP`: with one input and one output, 64 bytes.
 const FOUR: &[u8] = &[0x51, 0x61, 0x61, 0x61];
 /// `OP_HASH160 <20 bytes> OP_EQUAL`.
@@ -464,6 +469,7 @@ fn word_of(answer: Result<(), Error>) -> Word {
                     "beforeGenesis",
                     "coinEraUnsettled",
                     "memoryBudget",
+                    "needsTip",
                     "",
                 ];
                 all.into_iter()
@@ -662,14 +668,14 @@ fn forms_of_one_mined() -> Vec<Form> {
         .written(&[E::Proven("G"), E::Raw("A"), E::Raw("S")]),
         form(
             "43",
-            "an ancestor pays a script hash, and its height can lie before Genesis",
+            "an ancestor pays a script hash and its height can lie before Genesis, as the coin it spends does",
             vec![g(TRUE), old(), s(&[("A", 1)])],
             vec![proof("G", 600_000)],
             vec![W::NotJudged("beforeGenesis", "A")],
         ),
         form(
             "45",
-            "the same, and the bundle shows the ancestor is mined",
+            "the same, and the bundle shows the ancestor is mined: two grounds for not judging it",
             vec![g(TRUE), old(), tx("P", &[("A", 0)], &[TRUE]), s(&[("A", 1)])],
             vec![proof("G", 600_000), proof("P", 610_000)],
             vec![W::NotJudged("other", "A")],
@@ -683,11 +689,43 @@ fn forms_of_one_mined() -> Vec<Form> {
         ),
         form(
             "49",
-            "the payment pays a script hash, and its height can lie before Genesis",
+            "the payment pays a script hash and its height can lie before Genesis, as the coin it spends does",
             vec![g(TRUE), tx("S", &[("G", 0)], &[P2SH])],
             vec![proof("G", 600_000)],
             vec![W::NotJudged("beforeGenesis", "S")],
         ),
+        form(
+            "43, the parent by its id",
+            "the same as 43, the ancestor's own parent given by its id alone",
+            vec![g(TRUE), old(), s(&[("A", 1)])],
+            vec![proof("G", 600_000)],
+            vec![W::NotJudged("beforeGenesis", "A")],
+        )
+        .written(&[E::Id("G"), E::Raw("A"), E::Raw("S")]),
+        form(
+            "49, the parent by its id",
+            "the same as 49, the parent given by its id alone",
+            vec![g(TRUE), tx("S", &[("G", 0)], &[P2SH])],
+            vec![proof("G", 600_000)],
+            vec![W::NotJudged("beforeGenesis", "S")],
+        )
+        .written(&[E::Id("G"), E::Raw("S")]),
+        form(
+            "49, the parent by its id and by its bytes",
+            "the same as 49, the parent given by its id alone and again by its bytes with its proof",
+            vec![g(TRUE), tx("S", &[("G", 0)], &[P2SH])],
+            vec![proof("G", 600_000)],
+            vec![W::NotJudged("beforeGenesis", "S")],
+        )
+        .written(&[E::Id("G"), E::Raw("S"), E::Proven("G")]),
+        form(
+            "48, the parent by its id",
+            "the same as 48, the ancestor's own parent given by its id alone",
+            vec![g(TRUE), old(), s(&[("A", 1)])],
+            vec![proof("G", 620_538)],
+            vec![W::RefusedWhole("A")],
+        )
+        .written(&[E::Id("G"), E::Raw("A"), E::Raw("S")]),
     ]
 }
 
@@ -749,7 +787,7 @@ fn forms_of_the_whole_bundle() -> Vec<Form> {
             vec![of_g(), of_h()], vec![W::Refused("S", 0)]).beside(),
         form("14", "a mined transaction beside the payment spends nothing of the payment's",
             vec![g(TRUE), h(TRUE), over("X", &[("H", 0)]), s(&[("G", 0)])],
-            vec![of_g(), of_h(), later("X")], vec![W::Beside(&["H", "X"])]).beside(),
+            vec![of_g(), of_h(), later("X")], vec![W::NotJudged("other", "X")]).beside(),
         form("15", "a transaction beside the payment is not final",
             vec![g(TRUE), h(TRUE), over("X", &[("H", 0)]).not_final(), s(&[("G", 0)])],
             vec![of_g(), of_h()], vec![W::NotJudged("other", "X")]).beside(),
@@ -798,7 +836,7 @@ fn forms_of_the_whole_bundle() -> Vec<Form> {
             vec![of_g(), of_h()], vec![W::Refused("A", 0), W::NotFinal("B")]),
         form("29", "a mined payment beside another mined transaction",
             vec![g(TRUE), h(TRUE), s(&[("G", 0)]), over("X", &[("H", 0)])],
-            vec![of_g(), of_h(), later("S"), later("X")], vec![W::Beside(&["G", "H", "X"])]).beside(),
+            vec![of_g(), of_h(), later("S"), later("X")], vec![W::NotJudged("other", "X")]).beside(),
         form("30", "a transaction beside the payment spends the coin of an ancestor the bundle shows is mined",
             vec![g(TRUE), over("X", &[("G", 0)]), a2(), over("P", &[("A", 0)]), s(&[("P", 0), ("A", 1)])],
             vec![of_g(), later("P")], vec![W::NotJudged("other", "X")]).beside(),
@@ -823,7 +861,7 @@ fn forms_of_the_whole_bundle() -> Vec<Form> {
         form("41", "a relay rule refuses an ancestor the bundle shows is mined, and a script fails beside the payment",
             vec![g(RELAY), h(FALSE), a2(), over("P", &[("A", 0)]), over("X", &[("H", 0)]), s(&[("A", 1)])],
             vec![of_g(), of_h(), later("P")], vec![W::NotJudged("other", "A")]).beside(),
-        form("44", "an ancestor pays a script hash, its height can lie before Genesis, beside a sound transaction",
+        form("44", "an ancestor pays a script hash and its height can lie before Genesis, as the coin it spends does, beside a sound transaction",
             vec![g(TRUE), h(TRUE), tx("A", &[("G", 0)], &[P2SH, TRUE]), over("X", &[("H", 0)]), s(&[("A", 1)])],
             vec![proof("G", 600_000), of_h()], vec![W::NotJudged("beforeGenesis", "A")]).beside(),
         form("46", "a mined transaction spent the payment's coin, and the payment is not final",
@@ -887,7 +925,7 @@ fn forms_of_the_whole_bundle() -> Vec<Form> {
             vec![of_g(), later("A")], vec![W::Taken, W::NotJudged("other", "A")])
             .written(&[Proven("G"), Raw("A"), Proven("A"), Raw("S")]),
         form("64", "a coinbase written twice, once without its proof",
-            vec![bytes("G", coinbase()), s(&[("G", 0)])],
+            vec![bytes("G", raw_tx(&[([0; 32], u32::MAX)], &[TRUE], 64_000_000, None)), s(&[("G", 0)])],
             vec![of_g()], vec![W::Structure]).written(&[Raw("G"), Proven("G"), Raw("S")]).beside(),
         Form { after: vec![0], ..form("66", "the payment's script fails, and a byte follows the bundle",
             vec![g(FALSE), s(&[("G", 0)])],
@@ -908,6 +946,10 @@ fn forms_of_the_whole_bundle() -> Vec<Form> {
             vec![g(TRUE), s(&[("G", 0)])],
             vec![of_g()], vec![W::Taken, W::NotJudgedAt("other", "S", 0)])
             .written(&[Id("G"), Proven("G"), Raw("S")]),
+        form("80", "a payment not final, beside the id alone of a transaction no proof carries",
+            vec![g(TRUE), over("U", &[]), s(&[("G", 0)]).not_final()],
+            vec![of_g()], vec![W::NotFinal("S")])
+            .written(&[Proven("G"), Id("U"), Raw("S")]).beside(),
         form("79", "a transaction whose script fails, and the payment itself not carried",
             vec![g(FALSE), over("X", &[("G", 0)]), s(&[("G", 0)])],
             vec![of_g()], vec![W::Structure]).written(&[Proven("G"), Raw("X")]).beside(),
@@ -930,7 +972,7 @@ fn forms_of_the_whole_bundle() -> Vec<Form> {
             W::NotJudgedAt("beforeGenesis", "A", 0)),
         beside_a_fault("77", "a script past the memory budget beside a script that fails", WIDE, 950_000,
             W::NotJudgedAt("memoryBudget", "A", 0)),
-        form("78", "an ancestor that pays a script hash and can lie before Genesis beside a script that fails",
+        form("78", "an ancestor that pays a script hash and can lie before Genesis, as the coin it spends does, beside a script that fails",
             vec![g(TRUE), h(FALSE), tx("A", &[("G", 0)], &[P2SH, TRUE]), over("B", &[("H", 0)]), s(&[("A", 1), ("B", 0)])],
             vec![proof("G", 600_000), of_h()], vec![W::NotJudged("beforeGenesis", "A"), W::Refused("B", 0)]),
     ]);
@@ -938,12 +980,12 @@ fn forms_of_the_whole_bundle() -> Vec<Form> {
     let faults: [(&str, &str, Vec<u8>); 6] = [
         ("65, a coinbase", "an unproven coinbase beside the payment", coinbase()),
         ("65, no input", "a transaction with no input beside the payment", raw_tx(&[], &[TRUE], 5_000, None)),
-        ("65, no output", "a transaction with no output beside the payment", raw_tx(&one, &[], 0, None)),
-        ("65, a value", "a value past the money range beside the payment",
+        ("65, no output", "a transaction with no output beside the payment, its parent not carried", raw_tx(&one, &[], 0, None)),
+        ("65, a value", "a value past the money range beside the payment, its parent not carried",
             raw_tx(&one, &[TRUE], 2_100_000_000_000_001, None)),
-        ("65, a null input", "a null input among others beside the payment",
+        ("65, a null input", "a null input among others beside the payment, the others' parent not carried",
             raw_tx(&[one[0], ([0; 32], u32::MAX)], &[TRUE], 5_000, None)),
-        ("65, one input twice", "one input written twice beside the payment",
+        ("65, one input twice", "one input written twice beside the payment, its parent not carried",
             raw_tx(&[one[0], one[0]], &[TRUE], 5_000, None)),
     ];
     for (n, name, raw) in faults {
@@ -1084,6 +1126,21 @@ fn vectors() -> String {
                 "orders": if form.proof_orders { "proofs and entries" } else { "entries" },
                 "words": form.words.iter().map(|w| json_of(&built.word(w))).collect::<Vec<_>>(),
             });
+            // Its words turn on the memory budget: which one each is met under.
+            if form
+                .words
+                .iter()
+                .any(|w| built.word(w).cause == MEMORY_BUDGET)
+            {
+                line["memory_budget"] = SCRIPT_MEMORY_BUDGET.into();
+                for word in line["words"].as_array_mut().expect("words") {
+                    word["under"] = match word["cause"] == MEMORY_BUDGET {
+                        true => format!("a memory budget under {HOLDS_WIDE}"),
+                        false => "any memory budget".to_string(),
+                    }
+                    .into();
+                }
+            }
             if !form.after.is_empty() {
                 line["after"] = hex::encode(&form.after).into();
             }
@@ -1098,7 +1155,10 @@ fn vectors() -> String {
         answer; of two, one or the other by the order, and no third. `structure` is a refusal \
         of the bytes with no code; `no verdict` is no answer. Of two of the payment's own that \
         spend one output, and of several beside it, the least id (its bytes in wire order) is \
-        named. The transactions are made up.";
+        named. `memory_budget` is the bytes one script's stacks may hold, where the words \
+        turn on it, and `under` the budget each is met under: under one that holds the \
+        script's element the one answer is the word of any budget. The transactions are \
+        made up.";
     format!(
         "{{\"schema\": \"payment-forms/1\", \"count\": {}, \"read\": {},\n\"forms\": [\n{}\n]}}\n",
         lines.len(),
@@ -1142,12 +1202,19 @@ fn signer(form: &Form) -> &'static str {
         .collect();
     let stored = beef(V2, &bumps, &entries);
     let word = NodeWord::at(Some(ChainTip::new(form.tip, MTP)));
-    match block_on(judgment_before_send(
+    let headers = Headers::of(form);
+    let judged = block_on(judgment_before_send(
         &stored,
         built.raw("S"),
         &word,
-        Some(&Headers::of(form)),
-    )) {
+        Some(&headers),
+    ));
+    let refused = matches!(judged, Some(SendJudgment::Refused(_)));
+    assert!(
+        refused || headers.asked.get() <= form.proofs.len(),
+        "a root is asked once"
+    );
+    match judged {
         Some(SendJudgment::Taken) => "sent",
         Some(SendJudgment::NotJudged(_)) => "sent, not judged",
         Some(SendJudgment::Refused(_)) => "refused",
@@ -1204,4 +1271,103 @@ fn an_own_action_is_ended_only_over_proofs_the_header_service_confirms() {
         form.proofs[0].header = Header::Denied;
         assert_eq!(signer(&form), "refused", "form {n}");
     }
+}
+
+/// What a payment does not rest on is never named among what it does: whoever
+/// drops the transaction named, each time, is left with the payment, taken.
+#[test]
+fn dropping_the_transaction_named_ends_at_the_payment() {
+    for n in ["1", "2", "5", "12", "14", "29", "32", "36"] {
+        let mut form = every_form().into_iter().find(|f| f.form == n).unwrap();
+        let built = form.build();
+        let mut rests_on = BTreeSet::new();
+        let mut next = vec!["S"];
+        while let Some(name) = next.pop() {
+            if rests_on.insert(name) {
+                let made = form.txs.iter().find(|t| t.name == name).unwrap();
+                next.extend(made.spends.iter().map(|(from, _)| *from));
+            }
+        }
+        loop {
+            let every = |k: usize| (0..k).collect::<Vec<_>>();
+            let bytes = built.bytes(&form, &every(form.proofs.len()), &every(form.entries.len()));
+            let word = inline(&bytes, &Headers::of(&form), Roots::Checked, form.tip);
+            if word.code == TAKEN {
+                break;
+            }
+            let (txid, _) = word
+                .names
+                .unwrap_or_else(|| panic!("form {n}: {}", word.code));
+            let named = built.made.iter().find(|(_, raw)| display(&id(raw)) == txid);
+            let named = named.expect("one of the form").0;
+            assert!(
+                !rests_on.contains(named),
+                "form {n} names {named}, which the payment rests on"
+            );
+            let is = |e: &E| match *e {
+                E::Raw(name) | E::Proven(name) | E::False(name) | E::Id(name) => name == named,
+            };
+            form.entries.retain(|e| !is(e));
+            form.proofs.retain(|p| p.of != named);
+        }
+        let left = form.entries.len();
+        assert!(left <= rests_on.len(), "form {n}: {left} entries left");
+    }
+}
+
+struct Tracker(ChainTip);
+
+#[async_trait::async_trait]
+impl ChainTracker for Tracker {
+    async fn is_valid_root_for_height(&self, _: &str, _: u32) -> Result<bool, ChainTrackerError> {
+        Ok(true)
+    }
+
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Ok(self.0.height)
+    }
+
+    async fn mining_tip(&self) -> Result<Option<ChainTip>, ChainTrackerError> {
+        Ok(Some(self.0))
+    }
+}
+
+/// Form 77's first word is one of a budget below its element: under the least
+/// that holds it, that script is sound and the other's failure is the one
+/// answer, whatever the order.
+#[test]
+fn a_memory_budget_that_holds_the_element_gives_one_answer() {
+    let form = every_form().into_iter().find(|f| f.form == "77").unwrap();
+    let built = form.build();
+    let tip = ChainTip::new(form.tip, MTP);
+    let mut met = [BTreeSet::new(), BTreeSet::new()];
+    for (proofs, entries) in written(&form) {
+        let bytes = built.bytes(&form, &proofs, &entries);
+        for (budget, met) in [HOLDS_WIDE - 1, HOLDS_WIDE].into_iter().zip(&mut met) {
+            let mut verifier = NodeWord::at(Some(tip)).verifier();
+            verifier.set_memory_limit(Some(budget));
+            let mut source = Chunked {
+                inner: &bytes[..],
+                size: 1 << 16,
+            };
+            let verdict = block_on(verifier.run(&mut source, &Tracker(tip))).expect("read");
+            met.insert(match verdict {
+                Verdict::SpendRefused { txid, why, .. } => match why {
+                    SpendRefusal::Resource(_) => ("the budget", display(&txid)),
+                    _ => ("refused", display(&txid)),
+                },
+                other => panic!("{other:?}"),
+            });
+        }
+    }
+    let (a, b) = (display(&built.id("A")), display(&built.id("B")));
+    let refused = BTreeSet::from([("refused", b)]);
+    assert_eq!(met[1], refused);
+    assert_eq!(
+        met[0],
+        BTreeSet::from([("the budget", a)])
+            .union(&refused)
+            .cloned()
+            .collect()
+    );
 }
