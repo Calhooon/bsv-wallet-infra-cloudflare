@@ -291,6 +291,15 @@ print(json.dumps(statements))
     say(`body of ${body.length} bytes declared: 413 ERR_BODY_TOO_LARGE before a byte of it was sent`)
   }
 
+  // 6b. The array items of a request together: more than 1,500,000 is a 413, though no one
+  // array passes 1,000,000.
+  {
+    const r = await call(client, 'listOutputs', [{ identityKey: '' }, { basket: 'default', tags: new Array(800000).fill(0), labels: new Array(800000).fill(0) }])
+    assert.equal(r.status, 413, JSON.stringify(r.body))
+    assert.deepEqual(r.body, { status: 'error', code: 'ERR_PARAMS_TOO_LARGE', description: 'The request parameters exceed the endpoint limit.' })
+    say('two arrays of 800,000 items in one request: 413 ERR_PARAMS_TOO_LARGE')
+  }
+
   // 7. A D1 fault answers WERR_INTERNAL's text, never the database's.
   {
     await db.prepare('ALTER TABLE certificates RENAME TO certificates_away').run()

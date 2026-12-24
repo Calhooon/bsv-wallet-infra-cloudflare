@@ -586,6 +586,12 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
         return sign_refusal(&too_large, &session);
     }
 
+    // The bound on the request's array items together, counted from the bytes:
+    // past it the body is refused before it becomes a value.
+    if let Err(too_large) = door::bounds::prescan_body(&request_body) {
+        return sign_refusal(&too_large, &session);
+    }
+
     // Parse JSON-RPC request. A payment's argument, named or positional, is
     // decoded no further than the payment budget (`door::payment`, the
     // setting MAX_PAYMENT_BYTES, read above): over it, the call is refused as

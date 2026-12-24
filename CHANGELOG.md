@@ -40,6 +40,11 @@ form and what this server does with it.
 - **`inputs[].inputDescription` is kept** with the coin the action spends and
   answered as the input's `spendingDescription`.
 
+### Payments, bundles and the request's size
+
+- **A request's arrays are counted together before the body is parsed**: past
+  1,500,000 items the answer is `413`, `ERR_PARAMS_TOO_LARGE`.
+
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 
 ### The key library and the work budget
