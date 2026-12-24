@@ -23,8 +23,9 @@
 //! the proof that the payment cannot be mined, and who reads the bundle must
 //! still find it.
 //!
-//! Stored rows are never rewritten for this: their bytes are cut where they
-//! are written out. What a payment door takes or refuses for given bytes is
+//! No stored row is rewritten for this but by the monitor's compaction of a
+//! completed request, which adds proofs and drops what they end: the bytes are
+//! cut where they are written out. What a payment door takes or refuses for given bytes is
 //! not decided here ([`crate::beef_at_rest`]): its judgment reads both words by
 //! the one walk here ([`reach`]).
 

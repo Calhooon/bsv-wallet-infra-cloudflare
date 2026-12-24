@@ -1545,7 +1545,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 };
                 // A merge with a proof is accepted once a request stands for
                 // the monitor to complete the row from; with none, the call
-                // answers an error and a later presentation finishes it.
+                // answers an error and a later presentation finishes a row that
+                // is not completed.
                 if heal && has_proof && !self.request_stands(&txid).await? {
                     return Err(Error::InternalError(format!(
                         "internalize: no request stands for {txid} after its write"

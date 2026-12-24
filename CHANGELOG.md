@@ -20,9 +20,12 @@ form and what this server does with it.
 - **The transactions are answered as `BEEF`, an array of byte numbers**, in
   both request forms. `include: "entire transactions"` alone is answered the
   same bundle as `beef`, one hex text, beside it, for the clients on bsv-rs
-  0.8; `includeTransactions: true`, with the word or without it, is answered
-  `BEEF` alone, and so carries a larger bundle under the response bound. Past
-  the bound the answer is `413`, `-32005`, whole.
+  0.8: the bundle twice, about 2.8 times the text of `beef` alone, so the
+  largest bundle it carries under the 8 MiB response bound is about 1.4 MB.
+  `includeTransactions: true`, with the word or without it, is answered `BEEF`
+  alone, up to about 2.1 MB. Past the bound the answer is `413`, `-32005`,
+  whole, and its message says to ask for fewer outputs a call (`listActions`:
+  fewer actions).
 - **A locking script is answered whole whatever its length**: by
   `listOutputs`, by `listActions`, and as `createAction`'s
   `sourceLockingScript`. One that cannot be read is an internal error for the
@@ -43,10 +46,23 @@ form and what this server does with it.
 
 ### Payments, bundles and the request's size
 
-- **A request's arrays are counted together before the body is parsed**: past
-  1,500,000 items the answer is `413`, `ERR_PARAMS_TOO_LARGE`.
+- **A request's arrays are counted together before the body is parsed**: one
+  whose arrays pass 1,500,000 items together, each within its own bound, is
+  answered `413`, `ERR_PARAMS_TOO_LARGE`. The members of its objects are
+  counted beside them, to 300,000.
 - **A payment presented again is finished whether or not the presentation
-  carries its proof.**
+  carries its proof**, and is answered by its row as it stands when the call
+  ends: accepted only where the row is completed or a broadcast request stands
+  for it; one refused meanwhile is answered that refusal (`ERR_TX_REFUSED`);
+  one that cannot be finished is an internal error (`-32603`): present the
+  same payment again.
+- **The roots a request confirms are asked of the header service together**,
+  each height once: `POST /findHeaderHexForHeights`, at most 1,000 heights a
+  question. A header service without that route is read one height at a time.
+  A height not answered is no verdict (`-32603`): present the call again.
+- **`createAction` holds the locking scripts of all its inputs to the response
+  bound together**: past it the answer is `413`, `-32005`, and the coins it
+  named are free.
 - **A bundle this server writes carries what its subject rests on**: each line
   of its ancestry to the first proven transaction, each direct input's parent
   by its bytes wherever the store holds them, and a transaction the store
@@ -54,12 +70,13 @@ form and what this server does with it.
   `inputBeef`, `listOutputs`'s bundle, `getBeefForTxid`'s `beef`, the bundle
   an action or a payment is sent with, the one a payment is stored with, and
   the monitor's sends and compaction. A payment that carries nothing more is
-  stored as it came. One bundle stays whole: where a mined transaction on none
-  of those lines spends a coin the subject needs, so that whoever reads the
-  bundle finds it. The definition and the cut are one module,
-  `src/rests_on.rs`. This cut changes nothing a payment door takes or refuses
-  for given bytes (the judgment is told below), and stored rows are not
-  rewritten.
+  stored as it came. One thing more is carried: a mined transaction on none of
+  those lines that spends a coin the subject needs, with what shows it is
+  mined, so that whoever reads the bundle finds it. The definition and the cut
+  are one module, `src/rests_on.rs`. This cut changes nothing a payment door
+  takes or refuses for given bytes (the judgment is told below), and no stored
+  row is rewritten but by the monitor's compaction of a completed request,
+  which adds proofs and drops what they end.
 - **`processAction` refuses, before anything is written, an own action whose
   input fails over a parent the server holds**, `ERR_SPEND_REFUSED` naming the
   input, also where the action's stored bundle gives that parent by its id
@@ -72,20 +89,31 @@ form and what this server does with it.
   fails, more than 400 distinct parents in a call) is not judged: the action
   is sent and the network judges it. The check of an action stored with no
   bundle reads its parents by the same rule.
+- **A refusal of an own action that rests on a proof its stored bundle carries
+  is made only where the header service confirms that proof's root then**: a
+  root it denies or does not answer, and the action is sent. An own action
+  over a transaction the bundle shows is mined, or over an unproven one with a
+  pay-to-script-hash output whose height can lie before Genesis, is sent too,
+  and the network judges it.
 - **`getBeefForTxid` answers an unproven transaction its caller holds with the
   bundle it rests on**: `beef`, a BEEF as one hex text, the transaction and
   its ancestors back to proofs, checked before it is answered. One whose
   ancestors do not reach proofs here (one is not found, or lies more than
   eleven steps back) is refused `-32602`, `parameter` `txid`, `data`
-  `{code: "ERR_BEEF_UNVERIFIED", txid}`; an answer past the response bound is
+  `{code: "ERR_BEEF_UNVERIFIED", txid}`; where a root on the way has no answer
+  from the header service it is an internal error (`-32603`), no verdict on
+  the transaction: ask again; an answer past the response bound is
   `413`, `-32005`. A proven transaction is answered as before, and who is
   answered is unchanged.
 
 ### The judgment of a payment whose bundle carries more than the payment
 
-Nothing is taken that was not. A payment's bundle is read to its end before it
-is answered, and one with at most one fault of its own has one answer at a
-door whatever the order of its transactions.
+Every payment taken passes the verifier and this server's settlement, with no
+mined conflict and no duplicate spend among what the payment rests on. A
+payment's bundle is read to its end before it is answered, and a payment with
+at most one fault of its own, no ground for not judged beside it, and one entry
+per transaction id has one answer at a door whatever the order of its
+transactions.
 
 - **A refusal of a spend names the payment or a transaction it rests on**,
   never another of the bundle.
@@ -96,14 +124,16 @@ door whatever the order of its transactions.
   names an output its parent does not have, refuse it**: `ERR_SPEND_REFUSED`.
 - **A fault beside the payment is not the payment's**: it is judged once more,
   alone, and where nothing is found against it the answer is `ERR_NOT_JUDGED`,
-  `cause` `other`, `data.txid` a transaction the payment does not rest on,
-  `data.input` null. The remedy: the same payment again with only what it rests
+  `cause` `other`, `data.txid` a transaction the payment does not rest on (one
+  that spends a coin the payment spends, else one nothing in the bundle
+  spends), `data.input` null. The remedy: the same payment again with only what it rests
   on.
 - **A transaction the bundle shows is mined is not refused by a rule for
   transactions not yet mined**: `ERR_NOT_JUDGED`, `cause` `other`, asking for
   its own proof.
 - **An unproven transaction with a pay-to-script-hash output whose height can
-  lie before Genesis** is `ERR_NOT_JUDGED`, `cause` `beforeGenesis`.
+  lie before Genesis** is `ERR_NOT_JUDGED`, `cause` `beforeGenesis`, whether its
+  parent is carried by its bytes or by its id alone.
 - **In a bundle of more than 32,768 transactions and inputs together, no spend
   is refused**: `ERR_NOT_JUDGED`, `cause` `other` (issue #98).
 - **A root the header service cannot answer, or whose height it does not hold,
@@ -123,9 +153,13 @@ door whatever the order of its transactions.
   opens the same bytes again, in place of one source (a closure returning a
   source is one); `SpendRule` gains `P2shOutput`, and `Output` also means an
   output another transaction spent; `BESIDE_THE_PAYMENT_TEXT` replaces
-  `TAKEN_BY_A_STRANGER_TEXT`; `bundle` is a new module.
+  `TAKEN_BY_A_STRANGER_TEXT`; `bundle` is a new module;
+  `tracker_rule::judgment_before_send` takes the header service, and
+  `HeaderService` gains `gather`; `RootCache` and `FallbackChainTracker` are
+  gone, `RootLedger` in their place.
 - `tests/fixtures/payment-forms.json` holds the forms of a bundle with the
-  answer of each, for another implementation to read.
+  answer of each, for another implementation to read, and the memory budget an
+  answer turns on where one does.
 
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 

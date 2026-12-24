@@ -240,8 +240,8 @@ pub enum SendJudgment {
 /// only where `headers` confirms, when it is made, the root of every proof it
 /// rests on ([`Outgoing::grounds`]): one denied, or not answered, and the
 /// action is sent. No root is asked of an action that is not refused. `None`
-/// when the input BEEF and the
-/// signed transaction do not make one BEEF, so there is no BEEF to judge.
+/// when the input BEEF and the signed transaction do not make one BEEF, so
+/// there is no BEEF to judge.
 pub async fn judgment_before_send<H: HeaderService>(
     input_beef: &[u8],
     raw_tx: &[u8],
