@@ -51,6 +51,13 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+/// The storage's error, answered where the Worker's own is expected.
+impl From<Error> for worker::Error {
+    fn from(e: Error) -> Self {
+        worker::Error::from(e.to_string())
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]

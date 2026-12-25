@@ -225,6 +225,27 @@ pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = j
          ELSE json_object('previous', history) END, \
     '$.broadcastTaken', json_object('when', ?, 'by', ?)) WHERE txid = ?";
 
+/// The place in the monitor's queue of a waiting request (`unsent`), kept
+/// under the history's own `queuedAt` key as a time (seconds): when a user
+/// queued it, later by 3 seconds for each other request of that user's that
+/// waits (a pass is 300 seconds and sends 100). `send_waiting` sends in that
+/// order, so one user's many leave room for each other user, and a request
+/// that has waited comes up whatever is queued after it. A second user who
+/// queues it can only bring it forward. Reads the caller's own sent or waiting
+/// transactions and the request of each. Binds: user_id, txid, txid.
+pub(crate) const QUEUED_AT_SQL: &str = "UPDATE proven_tx_reqs SET history = (\
+    WITH place AS (SELECT CAST(strftime('%s', 'now') AS INTEGER) + 3 * COUNT(*) AS at \
+         FROM transactions t CROSS JOIN proven_tx_reqs w ON w.txid = t.txid \
+         WHERE t.user_id = ? AND t.status IN ('sending', 'unproven') \
+           AND w.status IN ('unsent', 'sending') AND w.txid != ?) \
+    SELECT json_set(\
+        CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
+             ELSE json_object('previous', history) END, \
+        '$.queuedAt', MIN(place.at, COALESCE(\
+            CASE WHEN json_valid(history) THEN json_extract(history, '$.queuedAt') END, place.at))) \
+      FROM place) \
+     WHERE txid = ? AND status = 'unsent'";
+
 /// Why a broadcast request was marked refused (`invalid`, `doubleSpend`),
 /// under the history's own `refusal` key: `{when, by, outcome, detail,
 /// secondSource}`. `outcome` is `invalidTx`, `doubleSpend` or `aborted`;
@@ -436,8 +457,27 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         .await
     }
 
+    /// Give the caller's request for `txid`, if it waits on a send, its place
+    /// in the monitor's queue (`QUEUED_AT_SQL`). An error is logged, never
+    /// answered: the request waits all the same.
+    pub(super) async fn take_place_in_queue(&self, user_id: i64, txid: &str) {
+        let placed = Query::new(QUEUED_AT_SQL)
+            .bind(user_id)
+            .bind(txid)
+            .bind(txid)
+            .execute(self.db)
+            .await;
+        if let Err(e) = placed {
+            worker::console_error!("the queue place of {} was not written: {}", txid, e);
+        }
+    }
+
+    /// Append a hint to the request for `txid`; with `retry`, a request in
+    /// flight or waiting waits for the monitor's send. The attempt is counted
+    /// where no other user holds the transaction: it is that user's place too.
     pub(super) async fn record_hint(
         &self,
+        user_id: i64,
         txid: &str,
         what: &str,
         outcome: &str,
@@ -459,7 +499,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             ],
         )?;
         if retry {
-            batch.add("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE txid = ? AND status IN ('unsent', 'sending', 'unprocessed')", vec![QVal::Text(Utc::now().to_rfc3339()), QVal::Text(txid.into())])?;
+            batch.add("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + (NOT EXISTS (SELECT 1 FROM transactions o WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed')), updated_at = ? WHERE txid = ? AND status IN ('unsent', 'sending', 'unprocessed')", vec![QVal::Int(user_id), QVal::Text(Utc::now().to_rfc3339()), QVal::Text(txid.into())])?;
         }
         batch.execute().await?;
         Ok(())
@@ -482,6 +522,12 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         // A checked proof or an earlier host retirement stands. All book writes
         // share the same status guard, in one D1 batch.
         const IDS: &str = "SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ? AND status IN ('unsigned', 'unprocessed', 'sending', 'nosend', 'nonfinal') AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.txid = transactions.txid AND r.status IN ('completed', 'doubleSpend'))";
+        super::holders::pass_to_spender(
+            &mut batch,
+            IDS,
+            &[QVal::Text(txid.into()), QVal::Int(user_id)],
+            &now,
+        )?;
         batch.add(&format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by IN ({IDS}) AND basket_id IS NOT NULL"), vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
         batch.add(
             &format!(

@@ -4,7 +4,7 @@
 //! This is the legacy provider -- ARC is the primary provider.
 
 use super::{
-    BroadcastError, BroadcastResult, BroadcastService, ProofResult, ProofService, SpentStatus,
+    BroadcastError, BroadcastResult, BroadcastService, Kept, ProofResult, ProofService, SpentStatus,
 };
 use crate::services::chaintracker::RetryConfig;
 use bsv_sdk::transaction::{MerklePath, MerklePathLeaf};
@@ -117,6 +117,8 @@ pub struct WocProvider {
     /// The most bytes of a proof or a raw transaction read from an answer
     /// (`crate::door::payment`, the setting `MAX_PAYMENT_BYTES`).
     payment_budget: u64,
+    /// What the post answered (`BroadcastService::answers`).
+    answers: super::Answers,
 }
 
 impl Default for WocProvider {
@@ -132,6 +134,7 @@ impl WocProvider {
             api_key,
             chaintracks_url: None,
             payment_budget: crate::door::payment::DEFAULT_MAX_PAYMENT_BYTES,
+            answers: super::Answers::default(),
         }
     }
 
@@ -153,7 +156,14 @@ impl WocProvider {
 // BroadcastService
 // =============================================================================
 
+/// The name of this service in a request's `posts` record.
+const WOC_INSTANCE: &str = "api.whatsonchain.com";
+
 impl BroadcastService for WocProvider {
+    fn answers(&self) -> Vec<(String, Kept)> {
+        self.answers.take()
+    }
+
     /// Broadcast a raw transaction hex via WoC `POST /tx/raw`.
     ///
     /// Classification:
@@ -184,6 +194,7 @@ impl BroadcastService for WocProvider {
 
         let request = worker::Request::new_with_init(&url, &init)
             .map_err(|e| BroadcastError::ServiceError(e.to_string()))?;
+        self.answers.note(WOC_INSTANCE, Kept::Unsaid);
         let mut response = worker::Fetch::Request(request)
             .send()
             .await
@@ -211,6 +222,7 @@ impl BroadcastService for WocProvider {
         if status == 200 {
             // WoC returns the txid as the response body on success.
             let txid = text.trim().replace('"', "");
+            self.answers.note(WOC_INSTANCE, Kept::Taken);
             return Ok(BroadcastResult {
                 txid,
                 tx_status: "sent".to_string(),
@@ -232,6 +244,7 @@ impl BroadcastService for WocProvider {
         if status >= 400 {
             // "Transaction already in the mempool" or similar -- already broadcast, OK
             if text.contains("already") || text.contains("mempool") || text.contains("known") {
+                self.answers.note(WOC_INSTANCE, Kept::Taken);
                 return Ok(BroadcastResult {
                     txid: String::new(),
                     tx_status: "sent".to_string(),
@@ -245,6 +258,7 @@ impl BroadcastService for WocProvider {
                 || lower.contains("missing inputs")
                 || lower.contains("already spent")
             {
+                self.answers.note(WOC_INSTANCE, Kept::Nothing);
                 return Err(BroadcastError::DoubleSpend(format!(
                     "WoC {} : {}",
                     status,
@@ -255,6 +269,7 @@ impl BroadcastService for WocProvider {
                 || lower.contains("bad-txns")
                 || lower.contains("scriptnumber overflow")
             {
+                self.answers.note(WOC_INSTANCE, Kept::Nothing);
                 return Err(BroadcastError::InvalidTx(format!(
                     "WoC {} : {}",
                     status,

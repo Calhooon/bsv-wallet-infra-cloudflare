@@ -26,6 +26,7 @@ use worker::{D1Database, D1PreparedStatement};
 /// - Vec<u8>/&[u8] → serde_wasm_bindgen (→ Array of numbers for BLOB)
 /// - Option<T> → JsValue::null() or inner value
 /// - DateTime<Utc> → ISO 8601 string
+#[derive(Clone)]
 pub enum QVal {
     Null,
     Int(i64),

@@ -11,7 +11,7 @@
 //! 5. Build input BEEF (recursive ancestor lookup from proven_txs/transactions)
 //! 6. Return unsigned transaction template for wallet SDK to sign
 
-use crate::d1::Query;
+use crate::d1::{QVal, Query};
 use crate::error::{Error, Result};
 use crate::storage::internalize_action::generate_reference;
 use crate::types::{
@@ -100,18 +100,6 @@ struct TxLookupRow {
 struct ProvenTxReqLookupRow {
     proven_tx_req_id: Option<f64>,
     raw_tx_hex: Option<String>,
-    input_beef_hex: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TxInputBeefRow {
-    transaction_id: Option<f64>,
-    input_beef_hex: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ProvenTxReqInputBeefRow {
-    proven_tx_req_id: Option<f64>,
     input_beef_hex: Option<String>,
 }
 
@@ -661,7 +649,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // =====================================================================
             // Step 12: Build input BEEF (ancestor proof chain)
             // =====================================================================
-            let input_beef = self.build_input_beef(&input_txids).await?;
+            let input_beef = self.build_input_beef(user_id, &input_txids).await?;
             bench.borrow_mut().lap_with("build_beef", input_txids.len());
 
             // Store input BEEF on the transaction record.
@@ -763,7 +751,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // reservation counts as free (expiry is the reservation's only
         // automatic release path; no cron needed). Explicitly-named inputs
         // (step 7a) bypass this gate — see the comment there.
-        let rows: Vec<UtxoRow> = Query::new(
+        // A coin that other signed bytes can still spend, or did
+        // (`holders::withheld`), is not picked; an input the caller names is
+        // the caller's own choice (step 7a).
+        let rows: Vec<UtxoRow> = Query::new(format!(
             r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?
                WHERE output_id = (
                    SELECT o.output_id
@@ -774,6 +765,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                      AND (o.reserved_until IS NULL
                           OR datetime(o.reserved_until) <= datetime('now'))
                      AND t.status IN ('completed', 'unproven', 'nosend', 'sending')
+                     AND NOT {}
                    ORDER BY CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
                             ABS(o.satoshis - ?) ASC
                    LIMIT 1
@@ -783,7 +775,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                RETURNING output_id, satoshis, txid, vout,
                          hex(locking_script) as locking_script,
                          derivation_prefix, derivation_suffix, sender_identity_key"#,
-        )
+            super::holders::withheld()
+        ))
         .bind(tx_id)
         .bind(now)
         .bind(user_id)
@@ -944,7 +937,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }))
     }
 
-    pub(crate) async fn build_input_beef(&self, input_txids: &[String]) -> Result<Option<Vec<u8>>> {
+    pub(crate) async fn build_input_beef(
+        &self,
+        user_id: i64,
+        input_txids: &[String],
+    ) -> Result<Option<Vec<u8>>> {
         if input_txids.is_empty() {
             return Ok(None);
         }
@@ -961,7 +958,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let mut beef = Beef::new();
 
         let mut bench = crate::bench::BenchTimer::new("build_input_beef");
-        self.beef_bfs_walk(&mut beef, &mut pending_txids, &mut processed_txids)
+        self.beef_bfs_walk(user_id, &mut beef, &mut pending_txids, &mut processed_txids)
             .await?;
         bench.lap_with("bfs_walk", beef.txs().len());
 
@@ -1256,6 +1253,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// 5. Direct input (depth 0) miss → hard error. Ancestor miss → warn.
     async fn beef_bfs_walk(
         &self,
+        user_id: i64,
         beef: &mut Beef,
         pending_txids: &mut Vec<(String, usize)>,
         processed_txids: &mut HashSet<String>,
@@ -1294,7 +1292,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // all its txids processed (treat as terminal). This matches reference
             // lines 1772-1794: stored BEEF is authoritative for its subtree.
             if !has_proof {
-                if let Some(mut stored_beef) = self.get_stored_beef(&txid).await? {
+                if let Some(mut stored_beef) = self
+                    .get_stored_beef(user_id, &txid, tx_data_opt.as_ref().map(|d| &d.raw_tx[..]))
+                    .await?
+                {
                     self.compact_stored_beef(&mut stored_beef).await?;
 
                     let stored_valid = self
@@ -1531,62 +1532,77 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(None)
     }
 
-    /// Fetch a stored input_beef blob by txid (transactions table first, then proven_tx_reqs).
+    /// The stored input BEEF of `txid`, for `user_id`: the one the caller's own
+    /// transaction keeps; else the request's, whole where it is the
+    /// caller's own (`super::proven_tx_reqs::BEEF_ANSWERED`); any other, cut to what the
+    /// transaction rests on ([`cut_to_ancestry`]).
     ///
     /// Ported from reference `get_stored_beef` (lines 2509-2556).
-    async fn get_stored_beef(&self, txid: &str) -> Result<Option<Beef>> {
+    async fn get_stored_beef(
+        &self,
+        user_id: i64,
+        txid: &str,
+        raw_tx: Option<&[u8]>,
+    ) -> Result<Option<Beef>> {
+        #[derive(Deserialize)]
+        struct StoredBeefRow {
+            id: f64,
+            input_beef_hex: Option<String>,
+            whole: f64,
+        }
         let store = crate::r2::BlobStore::new(self.blobs);
-
-        let row: Option<TxInputBeefRow> = Query::new(
-            r#"SELECT transaction_id, hex(input_beef) as input_beef_hex
-               FROM transactions WHERE txid = ?"#,
-        )
-        .bind(txid)
-        .fetch_optional(self.db)
-        .await?;
-
-        if let Some(r) = row {
-            let id = r.transaction_id.map(|v| v as i64).unwrap_or(0);
-            let bytes = decode_blob_with_r2(
-                &store,
+        for (table, sql, binds) in [
+            (
                 "transactions",
-                id,
-                "input_beef",
-                r.input_beef_hex.as_deref(),
-            )
-            .await?;
-            if let Some(b) = bytes {
-                if let Ok(beef) = Beef::from_binary(&b) {
-                    return Ok(Some(beef));
-                }
+                "SELECT transaction_id AS id, hex(input_beef) AS input_beef_hex, 1 AS whole \
+                 FROM transactions WHERE txid = ? AND user_id = ? ORDER BY transaction_id"
+                    .to_string(),
+                vec![QVal::Text(txid.into()), QVal::Int(user_id)],
+            ),
+            (
+                "proven_tx_reqs",
+                format!(
+                    "SELECT r.proven_tx_req_id AS id, hex(r.input_beef) AS input_beef_hex, {} AS whole \
+                     FROM proven_tx_reqs r WHERE r.txid = ?",
+                    super::proven_tx_reqs::BEEF_ANSWERED
+                ),
+                vec![
+                    QVal::Int(user_id),
+                    QVal::Int(user_id),
+                    QVal::Text(txid.into()),
+                ],
+            ),
+            (
+                "transactions",
+                "SELECT transaction_id AS id, hex(input_beef) AS input_beef_hex, 0 AS whole \
+                 FROM transactions WHERE txid = ? AND user_id != ? ORDER BY transaction_id LIMIT 1"
+                    .to_string(),
+                vec![QVal::Text(txid.into()), QVal::Int(user_id)],
+            ),
+        ] {
+            let mut query = Query::new(sql);
+            for bind in binds {
+                query = query.bind(bind);
             }
-        }
-
-        let row: Option<ProvenTxReqInputBeefRow> = Query::new(
-            r#"SELECT proven_tx_req_id, hex(input_beef) as input_beef_hex
-               FROM proven_tx_reqs WHERE txid = ?"#,
-        )
-        .bind(txid)
-        .fetch_optional(self.db)
-        .await?;
-
-        if let Some(r) = row {
-            let id = r.proven_tx_req_id.map(|v| v as i64).unwrap_or(0);
+            let Some(row) = query.fetch_optional::<StoredBeefRow>(self.db).await? else {
+                continue;
+            };
             let bytes = decode_blob_with_r2(
                 &store,
-                "proven_tx_reqs",
-                id,
+                table,
+                row.id as i64,
                 "input_beef",
-                r.input_beef_hex.as_deref(),
+                row.input_beef_hex.as_deref(),
             )
             .await?;
-            if let Some(b) = bytes {
-                if let Ok(beef) = Beef::from_binary(&b) {
-                    return Ok(Some(beef));
-                }
+            let Some(mut beef) = bytes.and_then(|b| Beef::from_binary(&b).ok()) else {
+                continue;
+            };
+            if row.whole == 0.0 {
+                cut_to_ancestry(&mut beef, txid, raw_tx);
             }
+            return Ok(Some(beef));
         }
-
         Ok(None)
     }
 
@@ -1885,6 +1901,33 @@ fn held(beef: &Beef, txid: &str) -> bool {
         .ok()
         .and_then(|t| beef.find_txid(t))
         .is_some()
+}
+
+/// Cut a stored BEEF to what `txid` rests on: its own entry, the transactions
+/// its inputs name (from `raw_tx`, where the BEEF holds only its ancestors),
+/// and theirs, a line ending at a proven transaction; and the BUMPs those
+/// entries point to. A `txid` that is none empties it.
+fn cut_to_ancestry(beef: &mut Beef, txid: &str, raw_tx: Option<&[u8]>) {
+    let mut pending: Vec<String> = vec![txid.to_string()];
+    pending.extend(parse_input_txids(raw_tx.unwrap_or_default()));
+    let mut kept: HashSet<String> = HashSet::new();
+    let mut bumps: HashSet<usize> = HashSet::new();
+    while let Some(next) = pending.pop() {
+        if !kept.insert(next.clone()) {
+            continue;
+        }
+        let Some(entry) = Txid::from_hex(&next).ok().and_then(|t| beef.find_txid(t)) else {
+            continue;
+        };
+        match entry.bump_index() {
+            Some(bump) => {
+                bumps.insert(bump);
+            }
+            None => pending.extend(parse_input_txids(entry.raw_tx().unwrap_or_default())),
+        }
+    }
+    beef.retain_txs(|entry| kept.contains(&entry.txid().to_string()));
+    beef.retain_bumps(|at, _| bumps.contains(&at));
 }
 
 /// The transaction `txid` as a stored BEEF holds it in full, with the BUMP

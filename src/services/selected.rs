@@ -20,8 +20,8 @@
 use super::arcade::{ArcadeFailure, ArcadeProvider};
 use super::multi::MultiProvider;
 use super::{
-    BroadcastError, BroadcastResult, BroadcastService, ProofResult, ProofService, SpentStatus,
-    TxStatusDetail,
+    BroadcastError, BroadcastResult, BroadcastService, Kept, ProofResult, ProofService,
+    SpentStatus, TxStatusDetail,
 };
 
 // =============================================================================
@@ -121,6 +121,17 @@ fn fallback_or_error(failure: ArcadeFailure) -> std::result::Result<String, Broa
 }
 
 impl BroadcastService for SelectedProvider {
+    fn answers(&self) -> Vec<(String, Kept)> {
+        match self {
+            SelectedProvider::Arc(m) => m.answers(),
+            SelectedProvider::Arcade { arcade, fallback } => {
+                let mut all = arcade.answers();
+                all.extend(fallback.answers());
+                all
+            }
+        }
+    }
+
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,

@@ -26,7 +26,7 @@ use bsv_sdk::primitives::Writer;
 use bsv_sdk::script::UnlockingScript;
 use bsv_sdk::transaction::{Beef, Transaction, TransactionOutput};
 
-use super::{BroadcastError, BroadcastResult};
+use super::{BroadcastError, BroadcastResult, Kept};
 
 /// Default live mainnet endpoint. Override with the `ARCADE_URL` env var.
 pub const ARCADE_URL_DEFAULT: &str = "https://arcade-v2-us-1.bsvblockchain.tech";
@@ -443,6 +443,8 @@ pub struct ArcadeProvider {
     /// The payment figure (`crate::door::payment`, MAX_PAYMENT_BYTES): a stored
     /// record is read no further than its answer bound.
     payment_budget: u64,
+    /// What this instance answered (`BroadcastService::answers`).
+    answers: super::Answers,
 }
 
 impl ArcadeProvider {
@@ -457,6 +459,7 @@ impl ArcadeProvider {
             callback: None,
             policy: std::cell::OnceCell::new(),
             payment_budget: crate::door::payment::DEFAULT_MAX_PAYMENT_BYTES,
+            answers: super::Answers::default(),
         }
     }
 
@@ -481,6 +484,16 @@ impl ArcadeProvider {
             Some((_, token)) => token,
             None => subject_txid,
         }
+    }
+
+    /// Note what this instance keeps of what it was posted.
+    fn kept(&self, kept: Kept) {
+        self.answers.note(&self.instance(), kept);
+    }
+
+    /// What this instance answered since the last call.
+    pub fn answers(&self) -> Vec<(String, Kept)> {
+        self.answers.take()
     }
 
     /// The instance a hint names: the host of `base_url`.
@@ -631,6 +644,7 @@ impl ArcadeProvider {
 
             let request = worker::Request::new_with_init(endpoint, &init)
                 .map_err(|e| ArcadeFailure::Outage(format!("Arcade submit request: {e}")))?;
+            self.kept(Kept::Unsaid);
             let mut response = match worker::Fetch::Request(request).send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -668,6 +682,10 @@ impl ArcadeProvider {
                 return Ok(());
             }
             last_error = format!("Arcade submit HTTP {status}: {text}");
+            if is_structural_reject(status) {
+                // The submission itself was refused: the instance keeps nothing.
+                self.kept(Kept::Nothing);
+            }
             if beef_path {
                 if let Some((code, name)) = super::policy_refusal::arcade_policy_code(status, &text)
                 {
@@ -739,6 +757,7 @@ impl ArcadeProvider {
 
             let request = worker::Request::new_with_init(endpoint, &init)
                 .map_err(|e| ArcadeFailure::Outage(format!("Arcade submit request: {e}")))?;
+            self.kept(Kept::Unsaid);
             let mut response = match worker::Fetch::Request(request).send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -775,6 +794,10 @@ impl ArcadeProvider {
                 return Ok(());
             }
             last_error = format!("Arcade raw submit HTTP {status}: {text}");
+            if is_structural_reject(status) {
+                // The submission itself was refused: the instance keeps nothing.
+                self.kept(Kept::Nothing);
+            }
             if is_structural_reject(status) {
                 // The raw (non-EF) path is an Arcade capability limit, not a tx verdict —
                 // fall back so ARC/WoC classify it exactly as they do today.
@@ -854,7 +877,7 @@ impl ArcadeProvider {
             futures_util::future::Either::Right((r, _)) => r,
         };
 
-        match outcome {
+        let answer = match outcome {
             Ok(SseVerdict::Reached(status)) => Ok(BroadcastResult {
                 txid: subject_txid.to_string(),
                 tx_status: status.clone(),
@@ -897,7 +920,19 @@ impl ArcadeProvider {
                     ))),
                 }
             }
-        }
+        };
+        // `REJECTED` of the subject itself is kept nowhere; a competing spend
+        // seen, an ancestor's verdict or no verdict does not say.
+        self.kept(match &answer {
+            Ok(_) => Kept::Taken,
+            Err(ArcadeFailure::Permanent(BroadcastError::InvalidTx(why)))
+                if why.contains(&format!("the subject {subject_txid}")) =>
+            {
+                Kept::Nothing
+            }
+            Err(_) => Kept::Unsaid,
+        });
+        answer
     }
 
     /// `GET /tx/{txid}` → the current `txStatus`, if Arcade knows the tx.

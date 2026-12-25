@@ -4,6 +4,111 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.6, 2026-12-24: what a caller's word moves of a transaction two users hold
+
+One transaction may be held by several users of a server: its maker, a
+payee, a co-signer. A call moves its caller's own rows. Evidence of the
+transaction moves every holder's row alike. The broadcast request the
+holders share follows the rules below. No migration; no wire shape changes.
+
+### What each method answers
+
+- **`abortAction`** ends the caller's own action and frees its inputs; the
+  other holders' rows stay as they are. Once the transaction's signed bytes
+  have left the wallet it is refused, `-32602`, with nothing written, in one
+  text: "Cannot abort: the signed bytes of transaction {txid} have left the
+  wallet". They have left when either holds:
+  - a send of it, by whichever holder, has no answer yet from an instance
+    (one broadcaster endpoint), or an instance took it, or an instance's
+    answer does not say that it keeps nothing. Where every instance refused
+    the transaction itself, they have not. Each send is recorded before it
+    is made.
+  - a payee on the same server holds it as received. That holds the abort for
+    370,800 seconds (103 hours) from the payment's presentation, no longer.
+  An action that reads `unproven` or `completed` is refused by its status.
+- **What a maker meets after that refusal**: the action stays listed as it is
+  and its inputs stay held. No clock ends that wait: the transaction's proof
+  completes the action, or the maker aborts again once neither line above
+  holds. Of a transaction in flight, the monitor's finding that another one
+  the network knows spent an input fails it and offers its other inputs again.
+- **`abortAction`**: the broadcast request ends with the last holder; a send
+  the caller had queued is taken back with the caller's action.
+- **An aborted action** carries the label "ended by abortAction".
+- **A coin of an aborted action** is not picked by `createAction` while
+  another holder, or an instance, still has the transaction that spends it.
+  It is picked again when the last holder aborts and every instance keeps
+  nothing. A coin the caller names as an input is the caller's choice and is
+  not held back.
+- **A transaction the network has**, however the server hears of it (an answer
+  to a send, a status, a report by
+  `updateTransactionStatusAfterBroadcast`), is in flight for every holder: an
+  action that had ended, by an abort or a refusal, is `unproven` again, its
+  outputs are offered and its free inputs are spent by it. Its user reads the
+  label "its end was undone: the network took it".
+- **A transaction's own proof**, fetched, called back or brought to
+  `internalizeAction`, completes it for every holder, an ended action
+  included, whose user reads the label "its end was undone: its proof is
+  held". `internalizeAction` with that proof sends nothing.
+- **A coin spent by a transaction the network has** is not picked, for any
+  user of the server. One that another live action holds stays with that
+  action; if that action ends, the coin is spent, not free.
+- **`processAction`** takes a signed transaction that spends the inputs of its
+  own action, each once, and no other. Any other is refused, `-32602`, "rawTx
+  inputs not equal to the inputs of the action.", with nothing written, and
+  the action can still be signed.
+- **`processAction`** moves the waiting request of a transaction that another
+  user also holds only forward, counts no attempt on it, and keeps the input
+  BEEF it stores. A completed request stays completed.
+- **`processAction`** signs and sends a transaction whose request had ended:
+  it is posted and judged afresh. One already proven completes at once, with
+  nothing sent.
+- **`processAction`** with `sendWith` queues a transaction for a caller whose
+  own action of it stands. One the caller has aborted is answered `failed`
+  and is not queued by that caller.
+- **`internalizeAction`** of a transaction whose request had ended, or whose
+  payment to the caller had failed, sends it and answers by what that send
+  meets.
+- **`internalizeAction`**, with no proof, of a transaction the caller holds
+  unsent and another user holds too, queues it for the monitor's send.
+- **`internalizeAction`** of a payment presented again, with no broadcast
+  request standing, offers the caller's own outputs when the send is taken.
+- **`createAction`** and **`listOutputs`**: the BEEF answered for a coin is the
+  one the caller's own transaction or request keeps; from any other it carries
+  what the coin's transaction rests on and nothing else.
+- **`findProvenTxReqs`**: `inputBeef` is answered to the user whose call stored
+  it, whoever else comes to hold the transaction; otherwise `null`. Where a
+  request names no call, it is answered to the transaction's first holder.
+- **`relinquishCertificate`** by `certificateId` acts only on the caller's own
+  certificates: `1` for one relinquished, `0` for any other number.
+- **`updateTransactionStatusAfterBroadcast`** with `success` false counts an
+  attempt only on a request no other user holds.
+- **The monitor's send** takes waiting requests by their attempts, then by the
+  place each took when it was queued: the time, and 3 seconds more for each
+  other request of the same user's that waited. One user's many leave room in
+  each pass of 100 for each other user, and a request that waits comes up in
+  its turn. What is answered does not change.
+- **The monitor's proof pass** also asks for the transactions whose abort is
+  refused, and those aborted while another user held them: by their own txid,
+  in every state. The load: one status request a pass for up to 10 of them,
+  and one proof request for each that is mined, inside the 50 the pass asks
+  for in all. It counts no attempt and ends nothing.
+- **`/monitor/audit`** frees no coin of a failed action whose transaction an
+  instance may still have.
+
+### Tests
+
+- `tests/worker_two_users.mjs`: two users of one store, through the compiled
+  Worker; each property above. Its table plants a transaction in 167 states
+  (its maker's row, another user's row or none, its request, its sends),
+  makes each of 32 calls on it where the call applies, and checks each
+  property after each.
+- `src/storage/holders.rs`: the record of a send, and the keys by which a
+  coin's rows are found.
+- `src/storage/relinquish_rows.rs`: a certificate id finds the caller's own
+  row alone.
+- `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have
+  their rows.
+
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 
 ### The key library and the work budget

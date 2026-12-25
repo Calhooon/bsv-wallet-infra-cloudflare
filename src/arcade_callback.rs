@@ -29,12 +29,6 @@ use worker::*;
 use crate::d1::Query;
 use crate::services::chaintracker::HeaderService;
 
-/// The proven_tx_reqs statuses that still await a proof — mirror of the monitor's
-/// `check_for_proofs` candidate set. A webhook for any other row (already completed,
-/// failed, or unknown to these books) is acknowledged and ignored.
-const PENDING_STATUSES: &str =
-    "('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg')";
-
 #[derive(serde::Deserialize)]
 struct ReqRow {
     proven_tx_req_id: Option<f64>,
@@ -179,11 +173,12 @@ async fn handle_one(
         return Ok(false);
     }
 
-    // Only txs these books are actually waiting on — mirror of check_for_proofs.
-    let req: Option<ReqRow> = Query::new(format!(
+    // Any request not `completed`, whatever its word: a checked proof is a
+    // fact about the transaction, and is stored for every holder.
+    let req: Option<ReqRow> = Query::new(
         "SELECT proven_tx_req_id, hex(raw_tx) as raw_tx FROM proven_tx_reqs \
-         WHERE txid = ? AND status IN {PENDING_STATUSES}"
-    ))
+         WHERE txid = ? AND status != 'completed'",
+    )
     .bind(ev.txid.as_str())
     .fetch_optional(db)
     .await

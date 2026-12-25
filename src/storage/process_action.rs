@@ -54,6 +54,8 @@ struct OutputForProcessRow {
 
 #[derive(Debug, Deserialize)]
 struct ProvenTxReqIdRow {
+    has_beef: f64,
+    shared: f64,
     proven_tx_req_id: Option<f64>,
     status: Option<String>,
 }
@@ -200,6 +202,31 @@ pub fn check_signed_output(
         ))),
     }
 }
+
+/// The signed transaction spends what its action allocated: the outpoints
+/// its inputs name are those of the outputs `createAction` locked for it
+/// (named or selected; an action has no other input), each once.
+pub fn check_signed_inputs(raw_tx: &[u8], mut allocated: Vec<(String, u32)>) -> Result<()> {
+    let mut signed = crate::monitor::parse_input_outpoints(raw_tx);
+    // An input of the null id is in no list of outpoints; it is counted.
+    let inputs = raw_tx
+        .get(4..)
+        .and_then(|rest| from_var_int(rest).ok())
+        .map(|(n, _)| n);
+    signed.sort();
+    allocated.sort();
+    if signed == allocated && inputs == Some(signed.len() as u64) {
+        return Ok(());
+    }
+    Err(Error::ValidationError(
+        "rawTx inputs not equal to the inputs of the action.".to_string(),
+    ))
+}
+
+/// Holds where no other user holds the request's transaction, their row not
+/// failed: the request is one row for every user who holds it. Binds: user_id.
+const CALLER_ALONE: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
+     WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed')";
 
 /// Where `createAction` kept an output's script, read from its row: in the
 /// row; in the bucket (the row's column NULL and the length it records over
@@ -459,6 +486,27 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             check_signed_output(raw_tx, &output_scripts, vout, stored.as_deref())?;
         }
 
+        // And every input against the outputs locked for this action.
+        #[derive(Deserialize)]
+        struct AllocatedRow {
+            txid: Option<String>,
+            vout: f64,
+        }
+        let allocated: Vec<AllocatedRow> = Query::new(
+            "SELECT DISTINCT txid, vout FROM outputs WHERE spent_by = ? AND user_id = ?",
+        )
+        .bind(tx_id)
+        .bind(user_id)
+        .fetch_all(self.db)
+        .await?;
+        check_signed_inputs(
+            raw_tx,
+            allocated
+                .into_iter()
+                .map(|o| (o.txid.unwrap_or_default(), o.vout as u32))
+                .collect(),
+        )?;
+
         bench.lap("setup");
 
         // =====================================================================
@@ -580,11 +628,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // Step 10: Create or update proven_tx_req for broadcast tracking
         // =====================================================================
         let existing_req: Option<ProvenTxReqIdRow> =
-            Query::new("SELECT proven_tx_req_id, status FROM proven_tx_reqs WHERE txid = ?")
+            Query::new("SELECT proven_tx_req_id, status, input_beef IS NOT NULL AS has_beef, EXISTS (SELECT 1 FROM transactions o WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ?) AS shared FROM proven_tx_reqs WHERE txid = ?")
+                .bind(user_id)
                 .bind(provided_txid)
                 .fetch_optional(self.db)
                 .await?;
 
+        // The request names the transaction of the call that stores its BEEF.
+        let notify_json = format!("{{\"transactionIds\":[{tx_id}]}}");
         if let Some(req) = existing_req {
             let req_id = req.proven_tx_req_id.map(|v| v as i64).unwrap_or(0);
             let existing_status = req.status.as_deref().unwrap_or("unknown");
@@ -592,14 +643,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // raw_tx is NOT NULL in schema AND always present — bind directly
             // (matches reference, keeps constraint honest). Only input_beef
             // (nullable, potentially huge) goes through BlobStore.
+            // A request another user's transaction also rests on keeps the
+            // BEEF it stores.
+            let keeps_beef = req.shared != 0.0
+                && (req.has_beef != 0.0
+                    || self
+                        .blobs
+                        .head(crate::r2::r2_key("proven_tx_reqs", req_id, "input_beef"))
+                        .await
+                        .map_err(|e| Error::InternalError(e.to_string()))?
+                        .is_some());
             let req_ib_d1 = match input_beef_bytes.as_deref() {
-                Some(bytes) => {
+                Some(bytes) if !keeps_beef => {
                     store
                         .put("proven_tx_reqs", req_id, "input_beef", bytes)
                         .await?
                         .0
                 }
-                None => None,
+                _ => None,
             };
 
             // Update with raw_tx + input_beef even if status is terminal.
@@ -610,23 +671,35 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             if matches!(existing_status, "completed" | "unmined" | "unproven") {
                 // Terminal state — preserve status but fill in missing data
                 Query::new(
-                    "UPDATE proven_tx_reqs SET raw_tx = ?, input_beef = ?, updated_at = ? WHERE proven_tx_req_id = ?",
+                    "UPDATE proven_tx_reqs SET raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, updated_at = ? WHERE proven_tx_req_id = ?",
                 )
                 .bind(raw_tx)
+                .bind(i64::from(keeps_beef))
                 .bind(req_ib_d1)
+                .bind(i64::from(keeps_beef))
+                .bind(notify_json.as_str())
                 .bind(now)
                 .bind(req_id)
                 .execute(self.db)
                 .await?;
             } else {
-                Query::new(
-                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = ?, attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
-                )
+                // While another user holds it too, the request moves only
+                // forward, from one that waits on nobody's send, and counts
+                // no attempt of the caller's.
+                Query::new(format!(
+                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + ({CALLER_ALONE}), updated_at = ? WHERE proven_tx_req_id = ? AND (status IN ('nosend', 'invalid', 'doubleSpend') OR (status = 'unprocessed' AND ? = 'unsent') OR {CALLER_ALONE})"
+                ))
                 .bind(req_status)
                 .bind(raw_tx)
+                .bind(i64::from(keeps_beef))
                 .bind(req_ib_d1)
+                .bind(i64::from(keeps_beef))
+                .bind(notify_json.as_str())
+                .bind(user_id)
                 .bind(now)
                 .bind(req_id)
+                .bind(req_status)
+                .bind(user_id)
                 .execute(self.db)
                 .await?;
             }
@@ -634,7 +707,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // Two-phase: INSERT with blob columns = NULL to reserve the PK,
             // then BlobStore.put() with the assigned req_id, then UPDATE to
             // fill in either the inline blobs or the R2-routed NULLs.
-            let notify_json = format!("{{\"transactionIds\":[{}]}}", tx_id);
 
             // Single-phase INSERT for raw_tx (NOT NULL, always available here —
             // the client's signed tx). Reference binds raw_tx directly; we do
@@ -668,6 +740,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .await?;
             }
         }
+        // A transaction already proven is completed for the caller too: its
+        // proof is held, and nothing is posted.
+        let proven = Query::new(
+            "UPDATE transactions SET status = 'completed', updated_at = ?, proven_tx_id = \
+                 (SELECT r.proven_tx_id FROM proven_tx_reqs r WHERE r.txid = transactions.txid) \
+             WHERE transaction_id = ? AND EXISTS (SELECT 1 FROM proven_tx_reqs r \
+                 WHERE r.txid = transactions.txid AND r.status = 'completed' AND r.proven_tx_id IS NOT NULL)",
+        )
+        .bind(now)
+        .bind(tx_id)
+        .execute(self.db)
+        .await?
+        .changes
+            > 0;
         bench.lap("write_batch_and_req");
 
         // With no judgment above (a held or delayed transaction, or no input
@@ -719,7 +805,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // What the broadcaster answered in this call, for the answer below:
         // `None` when the call sent nothing.
         let mut sent_word: Option<ReviewActionResultStatus> = None;
-        if tx_status == "sending" && !args.is_delayed {
+        if proven {
+            sent_word = Some(ReviewActionResultStatus::Success);
+        } else if tx_status == "sending" && !args.is_delayed {
             let beef_hex_opt: Option<String> = input_beef_bytes.as_ref().and_then(|ib| {
                 use bsv_sdk::transaction::Beef;
                 match Beef::from_binary(ib).and_then(|mut beef| {
@@ -739,10 +827,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             });
 
             let broadcast_result = match &beef_hex_opt {
-                Some(beef_hex) => self.broadcast.broadcast_beef(beef_hex).await,
+                Some(beef_hex) => {
+                    self.recorded_post(provided_txid, self.broadcast.broadcast_beef(beef_hex))
+                        .await
+                }
                 None => {
                     let raw_tx_hex = hex::encode(raw_tx);
-                    self.broadcast.broadcast_raw_tx(&raw_tx_hex).await
+                    self.recorded_post(provided_txid, self.broadcast.broadcast_raw_tx(&raw_tx_hex))
+                        .await
                 }
             };
 
@@ -760,6 +852,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         );
                     }
                     self.record_hint(
+                        user_id,
                         provided_txid,
                         "immediateBroadcastHint",
                         "success",
@@ -767,25 +860,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         false,
                     )
                     .await?;
-                    // Update to unproven/unmined (broadcast succeeded)
-                    let mut bcast_batch = BatchCollector::new(self.db);
-                    let _ = bcast_batch.add(
-                        "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
-                        vec![QVal::Text(now_str.clone()), QVal::Int(tx_id)],
-                    );
-                    let _ = bcast_batch.add(
-                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ?",
-                        vec![QVal::Text(now_str.clone()), QVal::Text(provided_txid.to_string())],
-                    );
-                    let _ = bcast_batch.add(
-                        super::tracker_rule::RECORD_TAKEN_SQL,
-                        vec![
-                            QVal::Text(now_str.clone()),
-                            QVal::Text("processAction".to_string()),
-                            QVal::Text(provided_txid.to_string()),
-                        ],
-                    );
-                    let _ = bcast_batch.execute().await;
+                    // Taken: in flight for every holder. Best-effort: the
+                    // request still waits where this is not written.
+                    if let Err(e) = super::holders::take(
+                        self.db,
+                        provided_txid,
+                        &hex::encode(raw_tx),
+                        "processAction",
+                    )
+                    .await
+                    {
+                        worker::console_error!(
+                            "processAction: the take of {} was not written: {}",
+                            provided_txid,
+                            e
+                        );
+                    }
                     sent_word = Some(ReviewActionResultStatus::Success);
                 }
                 Err(error) => {
@@ -810,6 +900,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         crate::services::BroadcastError::PolicyRefusal(r) => r.outcome(),
                     };
                     self.record_hint(
+                        user_id,
                         provided_txid,
                         "immediateBroadcastHint",
                         outcome,
@@ -820,6 +911,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             }
         }
+        self.take_place_in_queue(user_id, provided_txid).await;
         bench.lap("broadcast");
 
         // =====================================================================
@@ -842,14 +934,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
             // Process send_with txids (batch broadcast)
             for sw_txid in &args.send_with {
+                // An action its own user aborted is not sent.
+                let ended = self.ended_by_own_abort(user_id, sw_txid).await?;
                 send_results.push(SendWithResult {
                     txid: sw_txid.clone(),
-                    status: "sending".to_string(),
+                    status: if ended { "failed" } else { "sending" }.to_string(),
                 });
+                if ended {
+                    continue;
+                }
 
-                // Update the send_with transaction's status
+                // Update the send_with transaction's status. One the caller
+                // has ended stays so while another user holds it.
                 Query::new(
-                    "UPDATE transactions SET status = 'sending', updated_at = ? WHERE txid = ? AND user_id = ?",
+                    "UPDATE transactions SET status = 'sending', updated_at = ? WHERE txid = ? AND user_id = ? \
+                       AND (status != 'failed' OR NOT EXISTS (SELECT 1 FROM transactions o \
+                             WHERE o.txid = transactions.txid AND o.user_id != transactions.user_id \
+                               AND o.status != 'failed'))",
                 )
                 .bind(now)
                 .bind(sw_txid.as_str())
@@ -869,13 +970,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
                      WHERE txid = ? AND status = 'nosend' \
                        AND EXISTS (SELECT 1 FROM transactions tx \
-                                   WHERE tx.txid = proven_tx_reqs.txid AND tx.user_id = ?)",
+                                   WHERE tx.txid = proven_tx_reqs.txid AND tx.user_id = ? \
+                                     AND tx.status != 'failed')",
                 )
                 .bind(now)
                 .bind(sw_txid.as_str())
                 .bind(user_id)
                 .execute(self.db)
                 .await?;
+                self.take_place_in_queue(user_id, sw_txid).await;
             }
         }
         bench.done();
@@ -898,6 +1001,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }),
             log: None,
         })
+    }
+
+    /// Whether the caller's own action for `txid` reads ended by its own
+    /// `abortAction` (`holders::ENDED_BY_ABORT`).
+    pub(super) async fn ended_by_own_abort(&self, user_id: i64, txid: &str) -> Result<bool> {
+        Ok(Query::new(
+            "SELECT 1 AS one FROM transactions t \
+             JOIN tx_labels_map m ON m.transaction_id = t.transaction_id AND m.is_deleted = 0 \
+             JOIN tx_labels l ON l.tx_label_id = m.tx_label_id AND l.label = ? \
+             WHERE t.txid = ? AND t.user_id = ? AND t.status = 'failed' LIMIT 1",
+        )
+        .bind(super::holders::ENDED_BY_ABORT)
+        .bind(txid)
+        .bind(user_id)
+        .fetch_optional::<serde_json::Value>(self.db)
+        .await?
+        .is_some())
     }
 
     /// The judgment of the caller's held transaction `txid` as a `sendWith`
@@ -975,6 +1095,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             super::tracker_rule::append_note(self.db, txid, note).await?;
         }
         self.record_hint(
+            user_id,
             txid,
             "clientBroadcastHint",
             if success { "success" } else { "unknown" },
@@ -1019,20 +1140,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         if !matches!(net_status.as_deref(), Some("known" | "mined")) {
             return Ok(());
         }
-        let now = Utc::now().to_rfc3339();
-        let mut batch = BatchCollector::new(self.db);
-        batch.add("UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND user_id = ? AND status NOT IN ('completed', 'failed')", vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
-        batch.add("UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')", vec![QVal::Text(now.clone()), QVal::Text(txid.into())])?;
-        // The network holds it: a take, recorded.
-        batch.add(
-            super::tracker_rule::RECORD_TAKEN_SQL,
-            vec![
-                QVal::Text(now),
-                QVal::Text("updateTransactionStatusAfterBroadcast".into()),
-                QVal::Text(txid.into()),
-            ],
-        )?;
-        batch.execute().await?;
+        // The network holds it: a take, recorded for every holder. A row that
+        // keeps no bytes here takes them from the request.
+        #[derive(Deserialize)]
+        struct Bytes {
+            raw_tx: String,
+        }
+        let bytes: Option<Bytes> =
+            Query::new("SELECT hex(raw_tx) AS raw_tx FROM proven_tx_reqs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(self.db)
+                .await?;
+        super::holders::take(
+            self.db,
+            txid,
+            &bytes.map_or(row.raw_tx, |b| b.raw_tx),
+            "updateTransactionStatusAfterBroadcast",
+        )
+        .await?;
         Ok(())
     }
 }
