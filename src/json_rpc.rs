@@ -260,6 +260,24 @@ mod tests {
         }
     }
 
+    /// An answer's text, read as raw JSON, is written by `serde_json`'s
+    /// writer (the signing layer's) as the same bytes: member order, spacing,
+    /// escapes and numbers as they stand.
+    #[test]
+    fn a_raw_answer_is_read_and_written_as_the_same_bytes() {
+        let answer = success_text(
+            &json!("x"),
+            &json!({"b": [255, 0, 0.1, 1e300], "a": "quote \" tab \t é 𝄞 </script>", "n": null}),
+        )
+        .unwrap();
+        let spaced = r#"{"z" : 1.50, "a":[ 1E2,-0, "\u00e9\/" ],"z":{ } }"#;
+        for text in [answer.as_str(), spaced, "[]", "\"s\"", "null"] {
+            let held = raw(text).unwrap();
+            assert_eq!(held.get(), text);
+            assert_eq!(serde_json::to_vec(&held).unwrap(), text.as_bytes());
+        }
+    }
+
     // =========================================================================
     // JsonRpcError serialization
     // =========================================================================
