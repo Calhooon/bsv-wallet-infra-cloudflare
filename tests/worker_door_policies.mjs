@@ -302,6 +302,53 @@ print(json.dumps(statements))
     say(`D1 fault (no such table): -32603 "${r.error.message}"`)
   }
 
+  // 7b. Nested parameters, each body within the body bound: up to 64 levels are
+  // served, 65 to 126 are refused as an argument (-32602), 127 and more are a
+  // parse error (-32700, id null). Brackets inside a string are text, no level,
+  // and are served at every length. An ordinary call after each is served.
+  {
+    const alternating = levels => {
+      let open = '', close = ''
+      for (let k = 0; k < levels; k++) open += k % 2 ? '{"a":' : '['
+      for (let k = levels; k-- > 0;) close += k % 2 ? '}' : ']'
+      return `${open}1${close}`
+    }
+    const listOfArrays = levels => {
+      let open = '', close = ''
+      for (let k = 1; k < levels; k++) { open += '['; close += ']' }
+      return `{"list":${open}1${close}}`
+    }
+    const listOfText = length => {
+      let text = ''
+      for (let k = 0; k < length; k++) text += '['
+      return `{"list":"${text}"}`
+    }
+    const send = async params => {
+      const body = `{"jsonrpc":"2.0","method":"beginStorageTransaction","id":${++id},"params":${params}}`
+      assert.ok(body.length <= 8 * 1024 * 1024, `a body of ${body.length} bytes`)
+      const response = await client.fetch(new URL('/', base).toString(), {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body,
+      })
+      const text = await response.text()
+      assert.equal(response.status, 200, text)
+      return { sent: id, answer: JSON.parse(text) }
+    }
+    const served = sent => ({ id: sent, jsonrpc: '2.0', result: { token: 0 } })
+    const argument = sent => ({ id: sent, jsonrpc: '2.0', error: { code: -32602, message: 'RPC parameter nesting exceeds 64 levels', isError: true, name: 'WERR_INVALID_PARAMETER' } })
+    const parse = () => ({ id: null, jsonrpc: '2.0', error: { code: -32700, message: 'Parse error', isError: true, name: 'WERR_BAD_REQUEST' } })
+    const rule = levels => levels <= 64 ? served : levels <= 126 ? argument : parse
+    const depths = [1, 2, 64, 65, 126, 127, 128, 1000, 100000, 1000000]
+    for (const [shape, expected] of [[alternating, rule], [listOfArrays, rule], [listOfText, () => served]]) {
+      for (const depth of depths) {
+        const { sent, answer } = await send(shape(depth))
+        assert.deepEqual(answer, expected(depth)(sent), `${shape.name} ${depth}: ${JSON.stringify(answer).slice(0, 300)}`)
+        const next = await rpc('beginStorageTransaction', [])
+        assert.deepEqual(next, served(id), `the call after ${shape.name} ${depth}`)
+      }
+    }
+    say(`nested parameters (${depths.join(', ')} levels): up to 64 served, 65 to 126 -32602, 127 and more -32700; as many brackets inside a string served; the call after each served`)
+  }
+
   // 8. The in-flight ceiling: 30 requests at once, 24 held in flight, 6 refused 503.
   {
     let release
