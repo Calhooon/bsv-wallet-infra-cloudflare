@@ -522,6 +522,12 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         // A checked proof or an earlier host retirement stands. All book writes
         // share the same status guard, in one D1 batch.
         const IDS: &str = "SELECT transaction_id FROM transactions WHERE txid = ? AND user_id = ? AND status IN ('unsigned', 'unprocessed', 'sending', 'nosend', 'nonfinal') AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.txid = transactions.txid AND r.status IN ('completed', 'doubleSpend'))";
+        super::holders::pass_to_spender(
+            &mut batch,
+            IDS,
+            &[QVal::Text(txid.into()), QVal::Int(user_id)],
+            &now,
+        )?;
         batch.add(&format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by IN ({IDS}) AND basket_id IS NOT NULL"), vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
         batch.add(
             &format!(

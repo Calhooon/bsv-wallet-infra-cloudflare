@@ -3,7 +3,7 @@
 //! Implements `BroadcastService` and `ProofService` using the ARC REST API
 //! with round-robin failover across multiple endpoints.
 
-use super::{BroadcastError, BroadcastResult, BroadcastService, ProofResult, ProofService};
+use super::{BroadcastError, BroadcastResult, BroadcastService, Kept, ProofResult, ProofService};
 use serde::Deserialize;
 
 // =============================================================================
@@ -131,6 +131,8 @@ pub struct ArcProvider {
     /// The most bytes of a merkle proof read from an answer
     /// (`crate::door::payment`, the setting `MAX_PAYMENT_BYTES`).
     payment_budget: u64,
+    /// What each endpoint posted to answered (`BroadcastService::answers`).
+    answers: super::Answers,
 }
 
 impl ArcProvider {
@@ -138,6 +140,7 @@ impl ArcProvider {
         Self {
             api_key,
             payment_budget: crate::door::payment::DEFAULT_MAX_PAYMENT_BYTES,
+            answers: super::Answers::default(),
         }
     }
 
@@ -408,7 +411,7 @@ async fn arc_broadcast_with_failover(
     provider: &ArcProvider,
     json_body: &str,
 ) -> std::result::Result<BroadcastResult, BroadcastError> {
-    arc_race(|base_url| {
+    arc_race(&provider.answers, |base_url| {
         provider.post_tx(
             base_url,
             wasm_bindgen::JsValue::from_str(json_body),
@@ -418,8 +421,32 @@ async fn arc_broadcast_with_failover(
     .await
 }
 
+/// What an endpoint keeps by its answer: a refusal in ARC's own status, or a
+/// transaction it answers `REJECTED`, is kept nowhere; any other answer than
+/// a take does not say.
+fn kept_of(
+    status: u16,
+    text: &str,
+    answer: &std::result::Result<BroadcastResult, BroadcastResponseError>,
+) -> Kept {
+    let refused = !(200..300).contains(&status)
+        && serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|a| a.get("status").and_then(serde_json::Value::as_u64))
+            .is_some_and(|code| (460..=475).contains(&code));
+    match answer {
+        Ok(_) => Kept::Taken,
+        Err(_) if refused => Kept::Nothing,
+        Err(BroadcastResponseError::InvalidTx(_)) => Kept::Nothing,
+        Err(_) => Kept::Unsaid,
+    }
+}
+
 /// The race over [`ARC_ENDPOINTS`], each asked by `post`.
-async fn arc_race<F, Fut>(post: F) -> std::result::Result<BroadcastResult, BroadcastError>
+async fn arc_race<F, Fut>(
+    answers: &super::Answers,
+    post: F,
+) -> std::result::Result<BroadcastResult, BroadcastError>
 where
     F: Fn(&'static str) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<(u16, String), String>>,
@@ -433,6 +460,7 @@ where
         .map(|&base_url| async move {
             let host = base_url.strip_prefix("https://").unwrap_or(base_url);
             let t0 = js_sys::Date::now();
+            answers.note(host, Kept::Unsaid);
             let post_result = post(base_url).await;
             let post_ms = js_sys::Date::now() - t0;
             (host, post_ms, post_result)
@@ -449,7 +477,9 @@ where
                     status,
                     post_ms
                 );
-                match process_broadcast_response(status, &text) {
+                let answer = process_broadcast_response(status, &text);
+                answers.note(host, kept_of(status, &text, &answer));
+                match answer {
                     Ok(result) => {
                         worker::console_log!(
                             "BENCH arc.race_winner[{}]: {:.0} ms (race total)",
@@ -488,6 +518,10 @@ where
 }
 
 impl BroadcastService for ArcProvider {
+    fn answers(&self) -> Vec<(String, Kept)> {
+        self.answers.take()
+    }
+
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
@@ -503,7 +537,7 @@ impl BroadcastService for ArcProvider {
         let (body, content_type) = arc_beef_request(beef_hex)?;
         worker::console_log!("BENCH broadcast.arc[beef-bytes,bytes={}]", body.len());
         let body = &body;
-        arc_race(|base_url| async move {
+        arc_race(&self.answers, |base_url| async move {
             let bytes = js_sys::Uint8Array::from(body.as_slice());
             self.post_tx(base_url, bytes.into(), content_type).await
         })
@@ -547,7 +581,7 @@ impl crate::broadcast_at_rest::StreamBroadcast<wasm_bindgen::JsValue> for ArcPro
         length: u64,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         worker::console_log!("BENCH broadcast.arc[beef-stream,bytes={}]", length);
-        arc_race(|base_url| async move {
+        arc_race(&self.answers, |base_url| async move {
             let body = stored.body_from(offset).await?;
             self.post_tx(base_url, body, "application/octet-stream")
                 .await

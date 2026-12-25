@@ -4,6 +4,7 @@ pub mod abort_action;
 pub mod beef_verification;
 pub mod certificates;
 pub mod create_action;
+pub mod holders;
 pub mod internalize_action;
 pub mod process_action;
 pub mod proven_tx_reqs;

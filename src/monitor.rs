@@ -26,6 +26,10 @@ use crate::d1::batch::BatchCollector;
 use crate::d1::{QVal, Query};
 use crate::services::chaintracker::HeaderService;
 use crate::services::{BroadcastService, ProofService, SpentStatus};
+use crate::storage::holders::{
+    add_proof_words, add_take, name_spender, pass_to_spender, post_answered, post_opens, take,
+    HANDED_OVER,
+};
 
 pub mod deep_reorg;
 
@@ -79,43 +83,6 @@ pub(crate) const PROOF_MARK_SPENT_INPUT_SQL: &str = "UPDATE outputs SET spendabl
        AND (spent_by IS NULL OR spent_by = \
             (SELECT t.transaction_id FROM transactions t \
              WHERE t.txid = ? AND t.user_id = outputs.user_id))";
-
-/// The mark of a coin of a user who holds a transactions row for the spender
-/// itself, when the broadcaster takes that spender: the rows a call's own
-/// internalize restored while the post was held, or the user's own abort
-/// freed before another holder sent it. The row of a user who holds none is
-/// left to the proof's store (`PROOF_MARK_SPENT_INPUT_SQL`).
-/// Binds: spender txid, updated_at, prev_txid, prev_vout, spender txid.
-pub(crate) const TAKEN_MARK_OWN_INPUT_SQL: &str = "UPDATE outputs SET spendable = 0, \
-        spent_by = (SELECT t.transaction_id FROM transactions t \
-             WHERE t.txid = ? AND t.user_id = outputs.user_id), \
-        updated_at = ? \
-     WHERE txid = ? AND vout = ? AND spendable = 1 AND spent_by IS NULL \
-       AND EXISTS (SELECT 1 FROM transactions t \
-             WHERE t.txid = ? AND t.user_id = outputs.user_id)";
-
-/// Adds to a take's `batch` the mark of each input of the taken transaction
-/// (`TAKEN_MARK_OWN_INPUT_SQL`).
-pub(crate) fn mark_inputs_at_take(
-    batch: &mut BatchCollector,
-    txid: &str,
-    raw_tx_hex: &str,
-    now: &str,
-) -> crate::error::Result<()> {
-    for (prev_txid, prev_vout) in outpoints_spent_by(&Some(raw_tx_hex.to_string()), txid) {
-        batch.add(
-            TAKEN_MARK_OWN_INPUT_SQL,
-            vec![
-                QVal::Text(txid.to_string()),
-                QVal::Text(now.to_string()),
-                QVal::Text(prev_txid),
-                QVal::Int(prev_vout as i64),
-                QVal::Text(txid.to_string()),
-            ],
-        )?;
-    }
-    Ok(())
-}
 
 /// The outpoints a proven transaction spends, read from its own bytes, and
 /// only when those bytes hash to the txid the proof is for: no bytes, or
@@ -710,7 +677,19 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                     blobs,
                     crate::r2::r2_key("proven_tx_reqs", req_id, "input_beef"),
                 );
-                match post_stored(&stored, broadcast, &txid).await {
+                let opened = match post_opens(db, &txid, true).await {
+                    Ok(true) => true,
+                    // It no longer waits: its last holder ended it, or it
+                    // went out by another call.
+                    Ok(false) => continue,
+                    Err(e) => {
+                        error_msgs.push(format!("{}: the post was not recorded: {}", txid, e));
+                        continue;
+                    }
+                };
+                let posted = post_stored(&stored, broadcast, &txid).await;
+                post_answered(db, &txid, opened, broadcast.answers()).await;
+                match posted {
                     Ok(posted) => posted,
                     Err(e) => {
                         // The store did not answer: the row waits for the
@@ -763,10 +742,27 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                     _ => None,
                 };
 
-                if let Some(ref beef_hex) = merged_beef_hex {
-                    broadcast.broadcast_beef(beef_hex).await
-                } else if let Some(raw_hex) = raw_tx_hex {
-                    broadcast.broadcast_raw_tx(raw_hex).await
+                if merged_beef_hex.is_some() || raw_tx_hex.is_some() {
+                    // Recorded before the bytes leave; a row it cannot be
+                    // recorded on waits for the next cycle as it is.
+                    let opened = match post_opens(db, &txid, true).await {
+                        Ok(true) => true,
+                        Ok(false) => continue,
+                        Err(e) => {
+                            error_msgs.push(format!("{}: the post was not recorded: {}", txid, e));
+                            continue;
+                        }
+                    };
+                    let answer = match (&merged_beef_hex, raw_tx_hex) {
+                        (Some(beef_hex), _) => broadcast.broadcast_beef(beef_hex).await,
+                        (None, raw) => {
+                            broadcast
+                                .broadcast_raw_tx(raw.map(String::as_str).unwrap_or_default())
+                                .await
+                        }
+                    };
+                    post_answered(db, &txid, opened, broadcast.answers()).await;
+                    answer
                 } else {
                     // Nothing broadcastable (no raw_tx). Bump attempts so the row
                     // sinks in the ordering instead of clogging the window forever
@@ -794,32 +790,19 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
                 console_log!("send_waiting: broadcast OK txid={}", txid);
                 let now = Utc::now().to_rfc3339();
                 let mut batch = BatchCollector::new(db);
-                let _ = batch.add(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?",
+                batch.add(
+                    "UPDATE proven_tx_reqs SET attempts = ?, updated_at = ? WHERE proven_tx_req_id = ?",
                     vec![QVal::Int(attempts + 1), QVal::Text(now.clone()), QVal::Int(req_id)],
-                );
-                let _ = batch.add(
-                    "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND status IN ('sending', 'nosend', 'unprocessed')",
-                    vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
-                );
-                let _ = batch.add(
-                    crate::storage::tracker_rule::RECORD_TAKEN_SQL,
-                    vec![
-                        QVal::Text(now.clone()),
-                        QVal::Text("monitor".to_string()),
-                        QVal::Text(txid.clone()),
-                    ],
-                );
-                let _ = batch.add(
-                    REMARK_FREED_OUTPUTS_SQL,
-                    vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
-                );
-                // Taken: the inputs of a user who holds this transaction
-                // are spent by it again (an internalize held on a policy
-                // refusal restored them).
+                )?;
                 let raw_tx = row.raw_tx.as_deref().unwrap_or_default();
-                let _ = mark_inputs_at_take(&mut batch, &txid, raw_tx, &now);
-                let _ = batch.execute().await;
+                add_take(&mut batch, &txid, raw_tx, "monitor", &now)?;
+                if let Err(e) = batch.execute().await {
+                    // The row still waits: the next cycle posts it again and
+                    // reads the same take.
+                    error_msgs.push(format!("{}: the take was not written: {}", txid, e));
+                    errors += 1;
+                    continue;
+                }
                 sent += 1;
             }
             Err(error) => {
@@ -922,8 +905,10 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
         }
     }
 
+    let looked = look_for_held(db, blobs, proof_service, headers, current_tip).await?;
+
     let rows: Vec<PendingProofRow> = Query::new(
-        // LIMIT 50: paced at 1000ms per get_proof (~1/sec, safely under
+        // LIMIT 50 (less what `look_for_held` asked): paced at 1000ms per get_proof (~1/sec, safely under
         // WoC free-tier 3/sec cap). Per-cycle budget: 50 × ~1.5s ≈ 75s —
         // about 25% of the 5-min cron spacing so cycles never overlap.
         // Throughput: 50 × 288 = 14,400 txs/day — 40% above the 10k target
@@ -939,14 +924,15 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
          FROM proven_tx_reqs \
          WHERE status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg') \
          ORDER BY attempts ASC, created_at DESC \
-         LIMIT 50",
+         LIMIT ?",
     )
+    .bind(PROOF_ROWS_PER_PASS - looked)
     .fetch_all(db)
     .await
     .map_err(|e| Error::from(e.to_string()))?;
 
     let mut found = 0u32;
-    let mut checked = 0u32;
+    let mut checked = looked as u32;
     let mut proof_errors: Vec<String> = Vec::new();
 
     // Collect all valid txids for batch triage
@@ -1191,6 +1177,112 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
     Ok((found, checked, proof_errors))
 }
 
+/// The rows of requests a pass asks proofs for.
+const PROOF_ROWS_PER_PASS: i64 = 50;
+
+/// How many of them are of transactions no pass has in flight (`HELD_SQL`).
+const HELD_ROWS_PER_PASS: i64 = 10;
+
+/// The requests that wait or are held, of a transaction that may be on the
+/// network all the same: its signed bytes have left, another user holds it as
+/// received beside its maker, or a maker's abort of it was granted while
+/// another user held it. The longest not asked first. Binds: limit.
+fn held_sql() -> String {
+    format!(
+        "SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, hex(r.raw_tx) AS raw_tx \
+         FROM proven_tx_reqs r \
+         WHERE r.status IN ('nosend', 'unsent', 'unprocessed') \
+           AND ({HANDED_OVER} \
+                OR EXISTS (SELECT 1 FROM transactions m JOIN transactions g ON g.txid = m.txid \
+                     WHERE m.txid = r.txid AND m.is_outgoing = 1 AND m.status != 'failed' \
+                       AND g.user_id != m.user_id AND g.is_outgoing = 0 AND g.status != 'failed') \
+                OR EXISTS (SELECT 1 FROM transactions e \
+                     WHERE e.txid = r.txid AND e.is_outgoing = 1 AND e.status = 'failed')) \
+         ORDER BY COALESCE(CASE WHEN json_valid(r.history) \
+                  THEN json_extract(r.history, '$.lookedAt') END, 0) ASC, r.proven_tx_req_id ASC \
+         LIMIT ?"
+    )
+}
+
+/// The time each request of a JSON array of txids was last looked for, kept
+/// under its history's `lookedAt`. Binds: txids.
+const LOOKED_AT_SQL: &str = "UPDATE proven_tx_reqs SET history = json_set(\
+    CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
+         ELSE json_object('previous', history) END, \
+    '$.lookedAt', CAST(strftime('%s', 'now') AS INTEGER)) \
+     WHERE txid IN (SELECT value FROM json_each(?))";
+
+/// Ask for a transaction's own proof, by its txid alone, while its request
+/// waits or is held (`held_sql`): one ask of all their statuses, and a proof
+/// fetched where the answer is mined. A transaction the network knows is a
+/// take. It counts no attempt, ends nothing, and asks nobody who spent an
+/// input. Returns how many rows it asked for.
+async fn look_for_held<P: ProofService, H: HeaderService>(
+    db: &D1Database,
+    blobs: &worker::Bucket,
+    proof_service: &P,
+    headers: &H,
+    current_tip: Option<u32>,
+) -> Result<i64> {
+    let rows: Vec<PendingProofRow> = Query::new(held_sql())
+        .bind(HELD_ROWS_PER_PASS)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
+    let txids: Vec<String> = rows.iter().filter_map(|r| r.txid.clone()).collect();
+    if txids.is_empty() {
+        return Ok(0);
+    }
+    Query::new(LOOKED_AT_SQL)
+        .bind(serde_json::json!(txids).to_string())
+        .execute(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
+    let statuses = match proof_service.get_status_for_txids(&txids).await {
+        Ok(statuses) => statuses,
+        Err(e) => {
+            console_error!("look_for_held: no status: {}", e);
+            return Ok(txids.len() as i64);
+        }
+    };
+    for row in &rows {
+        let Some(txid) = row.txid.as_deref() else {
+            continue;
+        };
+        let status = statuses
+            .iter()
+            .find(|s| s.txid == txid)
+            .map_or("unknown", |s| s.status.as_str());
+        if !matches!(status, "known" | "mined") {
+            continue;
+        }
+        if status == "mined" {
+            let proof = proof_service.get_proof(txid).await;
+            worker::Delay::from(std::time::Duration::from_millis(1000)).await;
+            match proof {
+                Ok(Some(proof)) if current_tip.is_none_or(|tip| proof.block_height <= tip) => {
+                    let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
+                    let stored =
+                        store_proof_result(db, blobs, headers, txid, req_id, &row.raw_tx, &proof)
+                            .await?;
+                    if stored {
+                        continue;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => console_error!("look_for_held: get_proof({}): {}", txid, e),
+            }
+        }
+        // Known, or mined with no proof stored yet: in flight for every
+        // holder, and the pass goes on asking for its proof.
+        let raw_tx = row.raw_tx.as_deref().unwrap_or_default();
+        take(db, txid, raw_tx, "monitor")
+            .await
+            .map_err(|e| Error::from(e.to_string()))?;
+    }
+    Ok(txids.len() as i64)
+}
+
 /// Chain-truth escalation for a req the network has reported "unknown" for at
 /// least UNKNOWN_ESCALATION_ATTEMPTS block-clocked attempts (the tx should
 /// have been SEEN by now if the original broadcast propagated).
@@ -1287,6 +1379,17 @@ async fn escalate_unknown_req<P: ProofService>(
                 txid,
                 spending_txid
             );
+            // The rows and coins move only with the request, from in flight:
+            // one a proof, a take or a word has moved since is left as it is.
+            const MOVED: &str =
+                " AND EXISTS (SELECT 1 FROM proven_tx_reqs WHERE proven_tx_req_id = ? AND status = 'doubleSpend')";
+            let moved = || {
+                vec![
+                    QVal::Text(now.clone()),
+                    QVal::Text(txid.to_string()),
+                    QVal::Int(req_id),
+                ]
+            };
             let mut batch = BatchCollector::new(db);
             let _ = batch.add(
                 "UPDATE proven_tx_reqs SET status = 'doubleSpend', updated_at = ? WHERE proven_tx_req_id = ? \
@@ -1306,17 +1409,34 @@ async fn escalate_unknown_req<P: ProofService>(
                 ),
             );
             let _ = batch.add(
-                "UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ?",
-                vec![QVal::Text(now.clone()), QVal::Text(txid.to_string())],
+                &format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE txid = ?{MOVED}"),
+                moved(),
             );
-            let _ = batch.add(
-                FAIL_RELEASE_INPUTS_SQL,
-                vec![QVal::Text(now.clone()), QVal::Text(txid.to_string())],
-            );
-            let _ = batch.add(
-                FAIL_DERECOGNIZE_CREATED_SQL,
-                vec![QVal::Text(now), QVal::Text(txid.to_string())],
-            );
+            // The coin the provider named is not offered; the others are.
+            let named = input_spends.iter().find_map(|(prev, vout, s)| match s {
+                SpentStatus::Spent { spending_txid: by } if by == spending_txid => {
+                    Some((prev, vout))
+                }
+                _ => None,
+            });
+            if let Some((prev, vout)) = named {
+                name_spender(
+                    &mut batch,
+                    spending_txid,
+                    "o.vout = ? AND o.transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+                       AND EXISTS (SELECT 1 FROM proven_tx_reqs WHERE proven_tx_req_id = ? AND status = 'doubleSpend')",
+                    &[QVal::Int(*vout as i64), QVal::Text(prev.clone()), QVal::Int(req_id)],
+                )?;
+            }
+            pass_to_spender(
+                &mut batch,
+                "SELECT t.transaction_id FROM transactions t JOIN proven_tx_reqs m ON m.txid = t.txid \
+                 WHERE t.txid = ? AND m.status = 'doubleSpend'",
+                &[QVal::Text(txid.to_string())],
+                &now,
+            )?;
+            let _ = batch.add(&format!("{FAIL_RELEASE_INPUTS_SQL}{MOVED}"), moved());
+            let _ = batch.add(&format!("{FAIL_DERECOGNIZE_CREATED_SQL}{MOVED}"), moved());
             batch
                 .execute()
                 .await
@@ -1506,6 +1626,7 @@ pub(crate) async fn store_proof_result<H: HeaderService>(
         )
         .map_err(|e| Error::from(e.to_string()))?;
 
+    add_proof_words(&mut batch, txid, raw_tx_hex.as_deref().unwrap_or_default())?;
     batch
         .add(
             "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
@@ -1681,6 +1802,7 @@ async fn fail_abandoned(db: &D1Database) -> Result<u32> {
 
         let mut batch = BatchCollector::new(db);
 
+        pass_to_spender(&mut batch, "?", &[QVal::Int(tx_id)], &now)?;
         batch
             .add(
                 "UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ?",
@@ -1742,6 +1864,12 @@ macro_rules! review_still_refused {
            WHERE r.txid = t.txid AND r.status IN ('invalid', 'doubleSpend'))"
     };
 }
+
+/// The transaction the review ends, while it does. Binds: transaction_id.
+const REVIEW_ENDS_SQL: &str = concat!(
+    "SELECT t.transaction_id FROM transactions t WHERE t.transaction_id = ? AND ",
+    review_still_refused!()
+);
 
 /// The inputs a refused transaction holds, freed; the guards of every other
 /// fail path beside the review's: a relinquished row (no basket) stays gone,
@@ -1881,6 +2009,7 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
         }
 
         let mut batch = BatchCollector::new(db);
+        pass_to_spender(&mut batch, REVIEW_ENDS_SQL, &[QVal::Int(tx_id)], &now)?;
         for sql in [
             REVIEW_FREE_INPUTS_SQL,
             REVIEW_ZERO_OUTPUTS_SQL,
@@ -2198,20 +2327,9 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     .map(|s| s.status)
                     .unwrap_or_else(|| "unavailable".to_string());
                 if net_status == "known" || net_status == "mined" {
-                    let _ = Query::new(
-                        "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
-                    )
-                    .bind(now.as_str())
-                    .bind(req_id)
-                    .execute(db)
-                    .await;
-                    // The network holds it: a take, recorded.
-                    let _ = Query::new(crate::storage::tracker_rule::RECORD_TAKEN_SQL)
-                        .bind(now.as_str())
-                        .bind("monitor")
-                        .bind(txid.as_str())
-                        .execute(db)
-                        .await;
+                    // The network holds it: a take, recorded for every holder.
+                    let raw_tx = row.raw_tx.as_deref().unwrap_or_default();
+                    take(db, &txid, raw_tx, "monitor").await?;
                     console_log!(
                         "Unfail: txid={} is {} on network but unproven — demoted to unmined (never invalid)",
                         txid,
@@ -2364,34 +2482,9 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     .map(|s| s.status)
                     .unwrap_or_else(|| "unavailable".to_string());
                 if net_status == "known" || net_status == "mined" {
-                    let mut batch = BatchCollector::new(db);
-                    let _ = batch.add(
-                        "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
-                        vec![QVal::Text(now.clone()), QVal::Int(req_id)],
-                    );
-                    let _ = batch.add(
-                        "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND status = 'failed'",
-                        vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
-                    );
-                    // The network holds it: a take, recorded.
-                    let _ = batch.add(
-                        crate::storage::tracker_rule::RECORD_TAKEN_SQL,
-                        vec![
-                            QVal::Text(now.clone()),
-                            QVal::Text("monitor".to_string()),
-                            QVal::Text(txid.clone()),
-                        ],
-                    );
-                    // Re-enable our own created outputs (change/derivation) —
-                    // the tx is network-final (SEEN = final on BSV).
-                    let _ = batch.add(
-                        REMARK_FREED_OUTPUTS_SQL,
-                        vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
-                    );
-                    // Re-mark the tx's consumed inputs as spent (they were
-                    // released when the tx was failed) — TaskUnFail.ts:118-129.
-                    let _ = batch.execute().await;
-                    remark_inputs_spent(db, &txid, &row.raw_tx, &now).await;
+                    // The network holds it: a take, recorded for every holder.
+                    let raw_tx = row.raw_tx.as_deref().unwrap_or_default();
+                    take(db, &txid, raw_tx, "monitor").await?;
                     recovered += 1;
                     canary_hits.push(txid.clone());
                     console_error!(
@@ -2570,6 +2663,7 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
         )
         .map_err(|e| Error::from(e.to_string()))?;
 
+    add_proof_words(&mut batch, txid, raw_tx_hex.as_deref().unwrap_or_default())?;
     batch
         .add(
             "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",

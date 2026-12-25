@@ -102,8 +102,52 @@ impl std::fmt::Debug for BroadcastError {
 // Broadcast trait
 // =============================================================================
 
+/// What an instance a transaction was posted to keeps of it, by its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// It took the transaction.
+    Taken,
+    /// It refused the transaction itself: it keeps nothing.
+    Nothing,
+    /// It gave no answer, or one that does not say.
+    Unsaid,
+}
+
+impl Kept {
+    /// The word a request's `posts` record keeps.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kept::Taken => "taken",
+            Kept::Nothing => "none",
+            Kept::Unsaid => "unsaid",
+        }
+    }
+}
+
+/// The instances a provider posted to since it was last asked, each with its
+/// latest answer. An instance is entered, `Unsaid`, before the bytes leave.
+#[derive(Default)]
+pub struct Answers(std::cell::RefCell<Vec<(String, Kept)>>);
+
+impl Answers {
+    pub fn note(&self, instance: &str, kept: Kept) {
+        let mut all = self.0.borrow_mut();
+        match all.iter_mut().find(|(i, _)| i == instance) {
+            Some(entry) => entry.1 = kept,
+            None => all.push((instance.to_string(), kept)),
+        }
+    }
+
+    pub fn take(&self) -> Vec<(String, Kept)> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
 /// Transaction broadcast service.
 pub trait BroadcastService {
+    /// What each instance posted to since the last call answered.
+    fn answers(&self) -> Vec<(String, Kept)>;
+
     /// Broadcast a raw transaction hex. Returns txid and propagation status.
     fn broadcast_raw_tx(
         &self,

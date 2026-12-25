@@ -687,7 +687,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // forward, from one that waits on nobody's send, and counts
                 // no attempt of the caller's.
                 Query::new(format!(
-                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + ({CALLER_ALONE}), updated_at = ? WHERE proven_tx_req_id = ? AND (status IN ('nosend', 'invalid', 'doubleSpend') OR {CALLER_ALONE})"
+                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + ({CALLER_ALONE}), updated_at = ? WHERE proven_tx_req_id = ? AND (status IN ('nosend', 'invalid', 'doubleSpend') OR (status = 'unprocessed' AND ? = 'unsent') OR {CALLER_ALONE})"
                 ))
                 .bind(req_status)
                 .bind(raw_tx)
@@ -698,6 +698,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(user_id)
                 .bind(now)
                 .bind(req_id)
+                .bind(req_status)
                 .bind(user_id)
                 .execute(self.db)
                 .await?;
@@ -739,6 +740,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .await?;
             }
         }
+        // A transaction already proven is completed for the caller too: its
+        // proof is held, and nothing is posted.
+        let proven = Query::new(
+            "UPDATE transactions SET status = 'completed', updated_at = ?, proven_tx_id = \
+                 (SELECT r.proven_tx_id FROM proven_tx_reqs r WHERE r.txid = transactions.txid) \
+             WHERE transaction_id = ? AND EXISTS (SELECT 1 FROM proven_tx_reqs r \
+                 WHERE r.txid = transactions.txid AND r.status = 'completed' AND r.proven_tx_id IS NOT NULL)",
+        )
+        .bind(now)
+        .bind(tx_id)
+        .execute(self.db)
+        .await?
+        .changes
+            > 0;
         bench.lap("write_batch_and_req");
 
         // With no judgment above (a held or delayed transaction, or no input
@@ -790,7 +805,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // What the broadcaster answered in this call, for the answer below:
         // `None` when the call sent nothing.
         let mut sent_word: Option<ReviewActionResultStatus> = None;
-        if tx_status == "sending" && !args.is_delayed {
+        if proven {
+            sent_word = Some(ReviewActionResultStatus::Success);
+        } else if tx_status == "sending" && !args.is_delayed {
             let beef_hex_opt: Option<String> = input_beef_bytes.as_ref().and_then(|ib| {
                 use bsv_sdk::transaction::Beef;
                 match Beef::from_binary(ib).and_then(|mut beef| {
@@ -810,10 +827,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             });
 
             let broadcast_result = match &beef_hex_opt {
-                Some(beef_hex) => self.broadcast.broadcast_beef(beef_hex).await,
+                Some(beef_hex) => {
+                    self.recorded_post(provided_txid, self.broadcast.broadcast_beef(beef_hex))
+                        .await
+                }
                 None => {
                     let raw_tx_hex = hex::encode(raw_tx);
-                    self.broadcast.broadcast_raw_tx(&raw_tx_hex).await
+                    self.recorded_post(provided_txid, self.broadcast.broadcast_raw_tx(&raw_tx_hex))
+                        .await
                 }
             };
 
@@ -839,31 +860,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         false,
                     )
                     .await?;
-                    // Update to unproven/unmined (broadcast succeeded)
-                    let mut bcast_batch = BatchCollector::new(self.db);
-                    let _ = bcast_batch.add(
-                        "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
-                        vec![QVal::Text(now_str.clone()), QVal::Int(tx_id)],
-                    );
-                    let _ = bcast_batch.add(
-                        "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status != 'completed'",
-                        vec![QVal::Text(now_str.clone()), QVal::Text(provided_txid.to_string())],
-                    );
-                    let _ = bcast_batch.add(
-                        super::tracker_rule::RECORD_TAKEN_SQL,
-                        vec![
-                            QVal::Text(now_str.clone()),
-                            QVal::Text("processAction".to_string()),
-                            QVal::Text(provided_txid.to_string()),
-                        ],
-                    );
-                    let _ = crate::monitor::mark_inputs_at_take(
-                        &mut bcast_batch,
+                    // Taken: in flight for every holder. Best-effort: the
+                    // request still waits where this is not written.
+                    if let Err(e) = super::holders::take(
+                        self.db,
                         provided_txid,
                         &hex::encode(raw_tx),
-                        &now_str,
-                    );
-                    let _ = bcast_batch.execute().await;
+                        "processAction",
+                    )
+                    .await
+                    {
+                        worker::console_error!(
+                            "processAction: the take of {} was not written: {}",
+                            provided_txid,
+                            e
+                        );
+                    }
                     sent_word = Some(ReviewActionResultStatus::Success);
                 }
                 Err(error) => {
@@ -922,10 +934,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
             // Process send_with txids (batch broadcast)
             for sw_txid in &args.send_with {
+                // An action its own user aborted is not sent.
+                let ended = self.ended_by_own_abort(user_id, sw_txid).await?;
                 send_results.push(SendWithResult {
                     txid: sw_txid.clone(),
-                    status: "sending".to_string(),
+                    status: if ended { "failed" } else { "sending" }.to_string(),
                 });
+                if ended {
+                    continue;
+                }
 
                 // Update the send_with transaction's status. One the caller
                 // has ended stays so while another user holds it.
@@ -984,6 +1001,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }),
             log: None,
         })
+    }
+
+    /// Whether the caller's own action for `txid` reads ended by its own
+    /// `abortAction` (`holders::ENDED_BY_ABORT`).
+    pub(super) async fn ended_by_own_abort(&self, user_id: i64, txid: &str) -> Result<bool> {
+        Ok(Query::new(
+            "SELECT 1 AS one FROM transactions t \
+             JOIN tx_labels_map m ON m.transaction_id = t.transaction_id AND m.is_deleted = 0 \
+             JOIN tx_labels l ON l.tx_label_id = m.tx_label_id AND l.label = ? \
+             WHERE t.txid = ? AND t.user_id = ? AND t.status = 'failed' LIMIT 1",
+        )
+        .bind(super::holders::ENDED_BY_ABORT)
+        .bind(txid)
+        .bind(user_id)
+        .fetch_optional::<serde_json::Value>(self.db)
+        .await?
+        .is_some())
     }
 
     /// The judgment of the caller's held transaction `txid` as a `sendWith`
@@ -1106,20 +1140,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         if !matches!(net_status.as_deref(), Some("known" | "mined")) {
             return Ok(());
         }
-        let now = Utc::now().to_rfc3339();
-        let mut batch = BatchCollector::new(self.db);
-        batch.add("UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND user_id = ? AND status NOT IN ('completed', 'failed')", vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
-        batch.add("UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status NOT IN ('completed', 'invalid', 'doubleSpend')", vec![QVal::Text(now.clone()), QVal::Text(txid.into())])?;
-        // The network holds it: a take, recorded.
-        batch.add(
-            super::tracker_rule::RECORD_TAKEN_SQL,
-            vec![
-                QVal::Text(now),
-                QVal::Text("updateTransactionStatusAfterBroadcast".into()),
-                QVal::Text(txid.into()),
-            ],
-        )?;
-        batch.execute().await?;
+        // The network holds it: a take, recorded for every holder. A row that
+        // keeps no bytes here takes them from the request.
+        #[derive(Deserialize)]
+        struct Bytes {
+            raw_tx: String,
+        }
+        let bytes: Option<Bytes> =
+            Query::new("SELECT hex(raw_tx) AS raw_tx FROM proven_tx_reqs WHERE txid = ?")
+                .bind(txid)
+                .fetch_optional(self.db)
+                .await?;
+        super::holders::take(
+            self.db,
+            txid,
+            &bytes.map_or(row.raw_tx, |b| b.raw_tx),
+            "updateTransactionStatusAfterBroadcast",
+        )
+        .await?;
         Ok(())
     }
 }

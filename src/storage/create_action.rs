@@ -751,7 +751,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // reservation counts as free (expiry is the reservation's only
         // automatic release path; no cron needed). Explicitly-named inputs
         // (step 7a) bypass this gate — see the comment there.
-        let rows: Vec<UtxoRow> = Query::new(
+        // A coin that other signed bytes can still spend, or did
+        // (`holders::withheld`), is not picked; an input the caller names is
+        // the caller's own choice (step 7a).
+        let rows: Vec<UtxoRow> = Query::new(format!(
             r#"UPDATE outputs SET spendable = 0, spent_by = ?, updated_at = ?
                WHERE output_id = (
                    SELECT o.output_id
@@ -762,6 +765,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                      AND (o.reserved_until IS NULL
                           OR datetime(o.reserved_until) <= datetime('now'))
                      AND t.status IN ('completed', 'unproven', 'nosend', 'sending')
+                     AND NOT {}
                    ORDER BY CASE WHEN o.satoshis >= ? THEN 0 ELSE 1 END,
                             ABS(o.satoshis - ?) ASC
                    LIMIT 1
@@ -771,7 +775,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                RETURNING output_id, satoshis, txid, vout,
                          hex(locking_script) as locking_script,
                          derivation_prefix, derivation_suffix, sender_identity_key"#,
-        )
+            super::holders::withheld()
+        ))
         .bind(tx_id)
         .bind(now)
         .bind(user_id)

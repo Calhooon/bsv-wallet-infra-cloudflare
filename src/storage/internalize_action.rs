@@ -10,7 +10,7 @@
 //! semantics for the write phase.
 
 use crate::beef_at_rest::{AtRestBucket, BeefAtRest};
-use crate::d1::{batch::BatchCollector, Query};
+use crate::d1::Query;
 use crate::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::error::{Error, Result};
 use crate::types::{
@@ -156,28 +156,17 @@ const STANDING_REQ_SQL: &str = "SELECT CASE \
     ELSE 'open' END AS standing, r.status AS status \
     FROM proven_tx_reqs r WHERE r.txid = ?";
 
-/// A standing request this call's own send was taken for: in flight now
-/// (`send_waiting`'s take, `monitor.rs`). Binds: updated_at, txid.
-const STANDING_TAKEN_REQ_SQL: &str =
-    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
-     WHERE txid = ? AND status IN ('nosend', 'unsent', 'sending', 'unprocessed')";
-
-/// The rows of the transaction that were waiting on its send: sent.
+/// A standing request that waited on nobody's send, or had ended, which this
+/// call's own send left without a take: queued for the monitor's send.
 /// Binds: updated_at, txid.
-const STANDING_TAKEN_TX_SQL: &str = "UPDATE transactions SET status = 'unproven', updated_at = ? \
-     WHERE txid = ? AND status IN ('sending', 'nosend', 'unprocessed')";
-
-/// A refused standing request whose transaction the second source says the
-/// network holds: in flight. Binds: updated_at, txid.
-const STANDING_KNOWN_REQ_SQL: &str =
-    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? \
-     WHERE txid = ? AND status IN ('invalid', 'doubleSpend')";
-
-/// A standing `nosend` request this call's own send left without a take:
-/// queued for the monitor's send. Binds: updated_at, txid.
 const STANDING_QUEUED_REQ_SQL: &str =
     "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
-     WHERE txid = ? AND status = 'nosend'";
+     WHERE txid = ? AND status IN ('nosend', 'invalid', 'doubleSpend')";
+
+/// The ended request of a transaction this call presented afresh, refused
+/// again. Binds: updated_at, txid.
+const REFUSED_AGAIN_SQL: &str = "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
+     WHERE txid = ? AND status IN ('invalid', 'doubleSpend')";
 
 /// The held request (`nosend`) of a transaction its holder presents as a
 /// payment: in flight with a checked proof or where the caller alone holds
@@ -452,6 +441,8 @@ struct Subject {
     /// The BEEF carries a BUMP for the subject itself and the subject is not
     /// 64 bytes long (`crate::beef_at_rest::bump_proves_subject`).
     has_proof: bool,
+    /// The subject's own merkle path, where the BEEF is in hand.
+    proof: Option<crate::services::ProofResult>,
 }
 
 /// Where the whole BEEF is: in the argument, or at rest in R2 (NL-7).
@@ -746,6 +737,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     &raw_tx,
                     beef.find_bump(subject_id).is_some(),
                 ),
+                proof: beef.find_bump(subject_id).and_then(|bump| {
+                    Some(crate::services::ProofResult {
+                        txid: txid.clone(),
+                        merkle_path_binary: bump.to_binary().ok()?,
+                        block_height: bump.block_height,
+                        block_hash: String::new(),
+                        merkle_root: String::new(),
+                        provider: "internalizeAction",
+                    })
+                }),
                 raw_tx,
                 txid,
             }
@@ -819,6 +820,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             lock_time: reading.lock_time,
             outputs: reading.outputs,
             has_proof: reading.has_proof,
+            proof: None,
         };
         if reference.size <= crate::r2::THRESHOLD as u64 {
             // Small enough for D1: verified above, stored and broadcast the
@@ -862,6 +864,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             lock_time: tx_lock_time,
             outputs: extracted_outputs,
             has_proof,
+            proof,
         } = subject;
         let tx_outputs_count = extracted_outputs.len();
 
@@ -869,13 +872,32 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let change_basket = self.find_or_create_default_basket(user_id).await?;
         let change_basket_id = change_basket.basket_id;
 
+        // The transaction's own proof, brought by this call, is a fact about
+        // it for every user who holds it: stored first, whatever its request
+        // reads, and nothing is posted.
+        if has_proof {
+            self.store_presented_proof(
+                &txid,
+                &raw_tx,
+                proof,
+                matches!(beef, BeefBlob::AtRest { .. }),
+            )
+            .await;
+        }
+
         // Step 3: Check for existing transaction (READ phase)
         let existing_tx = self.find_existing_transaction(user_id, &txid).await?;
         let is_merge = existing_tx.is_some();
 
-        if let Some(ref etx) = existing_tx {
+        // A payment the caller received whose row had ended is judged afresh:
+        // the row lives again and the transaction is sent as a first
+        // presentation's is.
+        let revive = existing_tx
+            .as_ref()
+            .is_some_and(|e| matches!(e.status, TransactionStatus::Failed) && !e.is_outgoing);
+        if let Some(etx) = existing_tx.as_ref().filter(|_| !revive) {
             match validate_merge_status(&etx.status) {
-                // The caller's own row failed: its transaction was refused.
+                // The caller's own action ended: it is not sent again.
                 Err(_) if matches!(etx.status, TransactionStatus::Failed) => {
                     return Err(self.tx_refused(&txid).await);
                 }
@@ -904,6 +926,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // and the transaction sent or queued. What it writes that the
         // monitor frees is held, and stays held until the take offers it.
         let heal = match &existing_tx {
+            _ if revive => true,
             Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
                 Query::new(REQ_STANDS_SQL)
                     .bind(txid.as_str())
@@ -1002,6 +1025,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     if od.existing_output_id.is_some()
                         && od.existing_basket_id == Some(change_basket_id)
                         && od.existing_is_change
+                        && !revive
                     {
                         // Already a change output — no change
                     } else {
@@ -1033,6 +1057,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .bind(tx_id)
             .execute(self.db)
             .await?;
+
+            if revive {
+                Query::new(
+                    "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ? AND status = 'failed'",
+                )
+                .bind(now)
+                .bind(tx_id)
+                .execute(self.db)
+                .await?;
+            }
 
             // nosend lifecycle advance (ts-stack 2.4.0
             // internalizeAction.ts:526-553): someone internalizing a payment
@@ -1120,6 +1154,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     lock_time: tx_lock_time,
                     outputs: extracted_outputs,
                     has_proof,
+                    proof: None,
                 };
                 return Box::pin(self.internalize_subject(user_id, args, subject, beef, true))
                     .await;
@@ -1879,7 +1914,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         #[derive(Deserialize)]
         struct StandingRow {
             standing: String,
-            status: String,
         }
 
         let standing: Option<StandingRow> = Query::new(STANDING_REQ_SQL)
@@ -1888,52 +1922,36 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .await?;
 
         // A request standing for the txid answers a payment with no proof
-        // when it records a proof, a broadcaster's take, or the network's
-        // refusal; otherwise this call sends the transaction itself, below.
+        // when it records a proof or a broadcaster's take; otherwise, one that
+        // has ended included, this call sends the transaction itself, below.
         if let Some(standing) = &standing {
             if has_verified_proof {
                 return Ok(PostOutcome::Sent);
             }
-            match standing.standing.as_str() {
-                "proven" => return Ok(PostOutcome::Sent),
-                "refused" => {
-                    // The second source is asked once: a transaction the
-                    // network holds is answered as one a broadcaster took,
-                    // and its request is set in flight with the take.
-                    if self.network_knows_txid(txid).await == NetworkWord::Knows {
-                        let now = Utc::now();
-                        let taken = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
-                            .bind(now.to_rfc3339())
-                            .bind("internalizeAction")
-                            .bind(txid)
-                            .execute(self.db)
-                            .await;
-                        written_after_take(txid, "the take", taken);
-                        let moved = Query::new(STANDING_KNOWN_REQ_SQL)
-                            .bind(now)
-                            .bind(txid)
-                            .execute(self.db)
-                            .await;
-                        written_after_take(txid, "the request's status", moved);
-                        return Ok(PostOutcome::Sent);
-                    }
-                    worker::console_log!(
-                        "internalize: {} refused; its broadcast request reads {}",
-                        txid,
-                        standing.status
-                    );
-                    return Ok(PostOutcome::Rejected(None));
-                }
-                _ => {}
+            if standing.standing == "proven" {
+                return Ok(PostOutcome::Sent);
+            }
+            // An ended request is no answer: the second source is asked once,
+            // and what it does not know is posted and judged afresh.
+            if standing.standing == "refused"
+                && self.network_knows_txid(txid).await == NetworkWord::Knows
+            {
+                let taken =
+                    super::holders::take(self.db, txid, &hex::encode(raw_tx), "internalizeAction")
+                        .await;
+                written_after_take(txid, "the take", taken);
+                return Ok(PostOutcome::Sent);
             }
             // A refusal held on the standing request, with nothing credited:
             // this call's rows are held as that call's were, and it is
             // answered the same.
-            if let Some(answer) = self
-                .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, transaction_id)
-                .await?
-            {
-                return Ok(PostOutcome::RefusalHeld(answer));
+            if standing.standing != "refused" {
+                if let Some(answer) = self
+                    .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, transaction_id)
+                    .await?
+                {
+                    return Ok(PostOutcome::RefusalHeld(answer));
+                }
             }
             if standing.standing == "taken" {
                 return Ok(PostOutcome::Sent);
@@ -1973,6 +1991,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             match input_beef {
                 // ARC is handed the BEEF behind the AtomicBEEF's prefix, as
                 // bytes (`arc_beef_request`, bsv-stack-lean #63); Arcade, EF.
+                // Recorded on the standing request before the bytes leave; with
+                // none, what the instances answered is recorded on the request
+                // this call writes.
+                BeefBlob::Inline(bytes) if standing.is_some() => {
+                    let hex = hex::encode(bytes);
+                    self.recorded_post(txid, self.broadcast.broadcast_beef(&hex))
+                        .await
+                }
                 BeefBlob::Inline(bytes) => self.broadcast.broadcast_beef(&hex::encode(bytes)).await,
                 // A BEEF at rest is never made whole to be posted (NL-7). The
                 // subject the network already holds needs no broadcast; one it
@@ -2136,53 +2162,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 stored?;
             }
         }
+        self.record_unrecorded_answers(txid).await;
         if let Some(note) = policy_hint {
             super::tracker_rule::append_note(self.db, txid, note).await?;
         }
         if taken && !has_verified_proof {
-            // This call's own send was taken: recorded on the request, and a
-            // request that stood waiting on a send, with the rows waiting on
-            // it, is now in flight, as the monitor's take leaves them.
-            let recorded = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
-                .bind(now.to_rfc3339())
-                .bind("internalizeAction")
-                .bind(txid)
-                .execute(self.db)
-                .await;
+            // This call's own send was taken: in flight for every holder, as
+            // any take leaves them.
+            let recorded =
+                super::holders::take(self.db, txid, &hex::encode(raw_tx), "internalizeAction")
+                    .await;
             written_after_take(txid, "the take", recorded);
-            if standing.is_some() {
-                let moved = Query::new(STANDING_TAKEN_REQ_SQL)
-                    .bind(now)
-                    .bind(txid)
-                    .execute(self.db)
-                    .await;
-                written_after_take(txid, "the request's status", moved);
-                let moved = Query::new(STANDING_TAKEN_TX_SQL)
-                    .bind(now)
-                    .bind(txid)
-                    .execute(self.db)
-                    .await;
-                written_after_take(txid, "the waiting rows' status", moved);
-                let mut marks = BatchCollector::new(self.db);
-                let marked = crate::monitor::mark_inputs_at_take(
-                    &mut marks,
-                    txid,
-                    &hex::encode(raw_tx),
-                    &now.to_rfc3339(),
-                );
-                let marked = match marked {
-                    Ok(()) => marks.execute().await.map(|_| ()),
-                    Err(e) => Err(e),
-                };
-                written_after_take(txid, "the holders' inputs", marked);
-            }
         } else if standing.is_some()
             && matches!(
                 post,
                 PostOutcome::Transient | PostOutcome::PolicyHeld | PostOutcome::Queued
             )
         {
-            // No take: a standing `nosend` request is queued for the
+            // No take: a standing request that waits on nobody is queued for the
             // monitor's send, as a request this call would have written is.
             Query::new(STANDING_QUEUED_REQ_SQL)
                 .bind(now)
@@ -2209,6 +2206,64 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
 
         Ok(post)
+    }
+
+    /// Store the subject's own checked proof, brought by this call, for every
+    /// user who holds it (`monitor::store_proof_result`, which checks its root
+    /// against the headers first). A BEEF at rest is checked and its path not
+    /// kept: its transaction is in flight for all, and the monitor fetches the
+    /// proof. Best-effort: with nothing stored the call goes on as it would.
+    async fn store_presented_proof(
+        &self,
+        txid: &str,
+        raw_tx: &[u8],
+        proof: Option<crate::services::ProofResult>,
+        at_rest: bool,
+    ) {
+        #[derive(Deserialize)]
+        struct Row {
+            proven_tx_req_id: f64,
+        }
+        let row: Result<Option<Row>> = Query::new(
+            "SELECT proven_tx_req_id FROM proven_tx_reqs WHERE txid = ? AND status != 'completed'",
+        )
+        .bind(txid)
+        .fetch_optional(self.db)
+        .await;
+        let raw = hex::encode(raw_tx);
+        let stored = match (row, proof, self.header_provider) {
+            (Ok(Some(row)), Some(proof), Some(headers)) => crate::monitor::store_proof_result(
+                self.db,
+                self.blobs,
+                headers,
+                txid,
+                row.proven_tx_req_id as i64,
+                &Some(raw),
+                &proof,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+            (Ok(Some(_)), None, _) if at_rest => {
+                super::holders::take(self.db, txid, &raw, "internalizeAction")
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            (Err(e), ..) => Err(e.to_string()),
+            _ => Ok(()),
+        };
+        if let Err(e) = stored {
+            worker::console_error!("internalize: the proof of {} was not stored: {}", txid, e);
+        }
+    }
+
+    /// What the instances answered a post made while no request stood for
+    /// `txid`, recorded on the one written since.
+    async fn record_unrecorded_answers(&self, txid: &str) {
+        let answers = self.broadcast.answers();
+        if !answers.is_empty() {
+            super::holders::post_answered(self.db, txid, false, answers).await;
+        }
     }
 
     /// The answer of a refusal held on the request for `txid`, for the
@@ -2314,10 +2369,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .bind(txid)
             .execute(self.db)
             .await;
+        let refused_again = Query::new(REFUSED_AGAIN_SQL)
+            .bind(now)
+            .bind(txid)
+            .execute(self.db)
+            .await;
+        self.record_unrecorded_answers(txid).await;
         // The request this compensation wrote `invalid` keeps why: the
         // broadcaster's refusal of this call's own send, and the second
         // source's word that the network does not know it.
-        if let (Ok(meta), Some(own)) = (&written, own) {
+        if let (Ok(_), Ok(meta), Some(own)) = (&written, &refused_again, own) {
             if meta.changes > 0 {
                 super::tracker_rule::record_refusal(
                     self.db,

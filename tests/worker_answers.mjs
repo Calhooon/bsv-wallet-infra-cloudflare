@@ -477,18 +477,25 @@ try {
       } finally { arcade = 'accept' }
     })
   }
-  await check('v2 a payment whose maker aborted it: data.refusal aborted and its message on both presentations', async () => {
+  await check('v2 a payment whose maker aborted it is judged afresh: refused by the broadcaster it answers that refusal, and taken it is accepted and credited, its maker\'s action in flight again', async () => {
     const n = 6503, { atomic, subject, t } = payment(n)
     await w.exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'user A', ?, ?)", userA, `held-${n}`, t, subject)
     await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", t, subject)
     const a = await w.rpc('abortAction', [{}, { reference: `held-${n}` }]); assert.ok(a.result, JSON.stringify(a))
-    for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, 'aborted'), ABORTED)
+    arcade = 'invalid'
+    try { for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, 'invalidTx'), REFUSED) } finally { arcade = 'accept' }
+    const got = await internalizeB(n, atomic); assert.ok(got.result?.accepted, JSON.stringify(got))
+    const rows = (await w.db.prepare('SELECT status FROM transactions WHERE txid = ?').bind(t).all()).results.map(x => x.status)
+    assert.deepEqual([rows, (await refusalOf(t)).status], [['unproven', 'unproven'], 'unmined'])
+    assert.equal((await w.db.prepare('SELECT spendable FROM outputs WHERE txid = ?').bind(t).first()).spendable, 1)
   })
-  for (const [n, status, refusal, message] of [[6504, 'invalid', 'unrecorded', UNRECORDED], [6505, 'doubleSpend', 'doubleSpend', REFUSED]]) {
-    await check(`v3 a request marked ${status} with no record of why: data.refusal ${refusal} and its message on both presentations`, async () => {
+  for (const [n, status] of [[6504, 'invalid'], [6505, 'doubleSpend']]) {
+    await check(`v3 a payment whose request reads ${status} with no record of why is sent and judged afresh: taken, it is accepted and credited`, async () => {
       const { atomic, subject, t } = payment(n)
       await w.exec('INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, ?)', t, subject, status)
-      for (let k = 0; k < 2; k++) assert.match(refusedWith(await internalizeB(n, atomic), t, refusal), message)
+      const got = await internalizeB(n, atomic); assert.ok(got.result?.accepted, JSON.stringify(got))
+      assert.equal((await refusalOf(t)).status, 'unmined')
+      assert.equal((await w.db.prepare('SELECT spendable FROM outputs WHERE txid = ?').bind(t).first()).spendable, 1)
     })
   }
   // Payments presented at rest (past the D1 line), the second source not knowing them: held.

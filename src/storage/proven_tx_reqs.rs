@@ -96,14 +96,14 @@ pub(super) const BEEF_ANSWERED: &str = "CASE \
 /// of any length binds as one JSON array. A request is one row for every user
 /// who holds its transaction, and is answered to each of them: its `notify`
 /// names the caller's own transactions of that txid, and its `history` is
-/// answered without its `notes`, its `refusal` and `refusalHeld` records and
-/// its `queuedAt`; its other keys stay. Its `input_beef` is answered where
+/// answered without its `notes`, its `refusal`, `refusalHeld` and `posts`
+/// records, its `queuedAt` and its `lookedAt`; its other keys stay. Its `input_beef` is answered where
 /// `BEEF_ANSWERED` holds, else null.
 pub(crate) fn find_sql(
     user_id: i64,
     args: &FindProvenTxReqsArgs,
 ) -> (String, Vec<crate::d1::QVal>) {
-    let mut sql = format!("SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, CASE WHEN json_valid(r.history) THEN json_remove(r.history, '$.notes', '$.refusal', '$.refusalHeld', '$.queuedAt') ELSE '{{}}' END AS history, r.notified, (SELECT json_object('transactionIds', json_group_array(own.transaction_id)) FROM (SELECT t.transaction_id FROM transactions t WHERE t.txid = r.txid AND t.user_id = ? ORDER BY t.transaction_id) own) AS notify, hex(r.raw_tx) AS raw_tx, hex(r.input_beef) AS input_beef, {BEEF_ANSWERED} AS beef_answered, r.proven_tx_id, r.batch, r.created_at, r.updated_at FROM proven_tx_reqs r WHERE EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.user_id = ?)");
+    let mut sql = format!("SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, CASE WHEN json_valid(r.history) THEN json_remove(r.history, '$.notes', '$.refusal', '$.refusalHeld', '$.queuedAt', '$.posts', '$.lookedAt') ELSE '{{}}' END AS history, r.notified, (SELECT json_object('transactionIds', json_group_array(own.transaction_id)) FROM (SELECT t.transaction_id FROM transactions t WHERE t.txid = r.txid AND t.user_id = ? ORDER BY t.transaction_id) own) AS notify, hex(r.raw_tx) AS raw_tx, hex(r.input_beef) AS input_beef, {BEEF_ANSWERED} AS beef_answered, r.proven_tx_id, r.batch, r.created_at, r.updated_at FROM proven_tx_reqs r WHERE EXISTS (SELECT 1 FROM transactions t WHERE t.txid = r.txid AND t.user_id = ?)");
     // The user of `notify`, of `beef_answered` twice, then of the scope.
     let mut values: Vec<crate::d1::QVal> = (0..4).map(|_| user_id.into()).collect();
     for (column, filter) in [

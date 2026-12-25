@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use chrono::Utc;
 use serde::Deserialize;
 
+use super::holders::{add_label_to, bytes_not_left, name_spender, pass_to_spender, ENDED_BY_ABORT};
 use super::StorageD1;
 
 // =============================================================================
@@ -38,20 +39,11 @@ const HELD_BY_CALLER_ALONE: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
      WHERE o.txid = (SELECT a.txid FROM transactions a WHERE a.transaction_id = ?) \
        AND o.user_id != ? AND o.status != 'failed')";
 
-/// Holds unless another user holds the aborted transaction as received, or
-/// has sent it or queued its send: its bytes have left the caller's hands. A
-/// condition of the abort's writes to the caller's own rows, so all of them
-/// are made or none. Binds: transaction_id, user_id.
-const BYTES_NOT_LEFT: &str = "NOT EXISTS (SELECT 1 FROM transactions o \
-     WHERE o.txid = (SELECT a.txid FROM transactions a WHERE a.transaction_id = ?) \
-       AND o.user_id != ? AND o.status != 'failed' \
-       AND (o.is_outgoing = 0 OR o.status != 'nosend'))";
-
-/// The refusal of an abort whose transaction's bytes have left the caller's
-/// hands: one text, whatever the abort learned it from.
-fn already_sent(txid: &str, word: &str) -> Error {
+/// The refusal of an abort whose transaction's signed bytes have left: one
+/// text, whatever the abort learned it from. It says no more than that.
+fn bytes_have_left(txid: &str) -> Error {
     Error::ValidationError(format!(
-        "Cannot abort: transaction {txid} is already {word} on the network"
+        "Cannot abort: the signed bytes of transaction {txid} have left the wallet"
     ))
 }
 
@@ -103,21 +95,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             #[derive(serde::Deserialize)]
             struct ReqStatusRow {
                 status: Option<String>,
+                txid: Option<String>,
             }
             let req_row: Option<ReqStatusRow> = Query::new(
-                "SELECT status FROM proven_tx_reqs WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = ?)",
+                "SELECT status, txid FROM proven_tx_reqs WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = ?)",
             )
             .bind(tx_id)
             .fetch_optional(self.db)
             .await?;
-            let req_status = req_row.and_then(|r| r.status);
-            match req_status.as_deref() {
-                None | Some("unsent") | Some("nosend") => { /* never posted — abortable */ }
-                Some(other) => {
-                    return Err(Error::ValidationError(format!(
-                        "Cannot abort 'sending' transaction: its broadcast request is already '{}'",
-                        other
-                    )));
+            if let Some(ReqStatusRow {
+                status: Some(status),
+                txid,
+            }) = req_row
+            {
+                if !matches!(status.as_str(), "unsent" | "nosend") {
+                    return Err(bytes_have_left(&txid.unwrap_or_default()));
                 }
             }
         } else if !is_abortable(status) {
@@ -152,7 +144,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .map(|s| s.status)
                     .unwrap_or_else(|| "unavailable".to_string());
                 if net_status == "known" || net_status == "mined" {
-                    return Err(already_sent(&txid, &net_status));
+                    return Err(bytes_have_left(&txid));
                 }
                 // The second source answered the txid's entry with an error:
                 // the abort is refused as for a transaction it knows.
@@ -197,6 +189,25 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .and_then(|r| r.txid);
 
         let mut batch = BatchCollector::new(self.db);
+        let kept_back = bytes_not_left();
+
+        // The bytes signed for these coins can still be sent by any other user
+        // who holds them: while a request for them stands, the coins freed
+        // below are not picked (`holders::withheld`).
+        if let Some(txid) = abort_txid.as_deref() {
+            name_spender(
+                &mut batch,
+                txid,
+                &format!("o.spent_by = ? AND {kept_back}"),
+                &[QVal::Int(tx_id), QVal::Int(tx_id)],
+            )?;
+        }
+        pass_to_spender(
+            &mut batch,
+            &format!("SELECT x.transaction_id FROM transactions x WHERE x.transaction_id = ? AND {kept_back}"),
+            &[QVal::Int(tx_id), QVal::Int(tx_id)],
+            &now_str,
+        )?;
 
         // The binds of each write: updated_at, transaction_id, then the
         // condition's.
@@ -205,8 +216,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 QVal::Text(now_str.clone()),
                 QVal::Int(tx_id),
                 QVal::Int(tx_id),
-                QVal::Int(user_id),
             ]
+        };
+        // With no other user's live row, the request is the caller's alone.
+        let alone = || {
+            let mut binds = binds();
+            binds.push(QVal::Int(user_id));
+            binds
         };
 
         // Release locked inputs (outputs that were marked as spent by this transaction).
@@ -217,16 +233,25 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // (basket NULL + spendable 0, e.g. spent externally on-chain) from
         // being resurrected to spendable=1 by this release.
         batch.add(
-            &format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by = ? AND basket_id IS NOT NULL AND {BYTES_NOT_LEFT}"),
+            &format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by = ? AND basket_id IS NOT NULL AND {kept_back}"),
             binds(),
         )?;
 
         // Mark the transaction as failed
         let marked_failed = batch.len();
         batch.add(
-            &format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ? AND {BYTES_NOT_LEFT}"),
+            &format!("UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = ? AND {kept_back}"),
             binds(),
         )?;
+        // What the user reads on its own ended action.
+        if abort_txid.is_some() {
+            add_label_to(
+                &mut batch,
+                "t.transaction_id = ? AND t.status = 'failed'",
+                &[QVal::Int(tx_id)],
+                ENDED_BY_ABORT,
+            )?;
+        }
 
         // Kill the proven_tx_req so the monitor can never broadcast an
         // aborted transaction (reference: StorageProvider.ts:279-286 sets
@@ -240,21 +265,27 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 "UPDATE proven_tx_reqs SET status = 'invalid', updated_at = ? \
              WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = ?) \
                AND status IN ('unsent', 'nosend', 'sending', 'unprocessed', 'unmined', 'unknown', 'unconfirmed', 'callback') \
-               AND {HELD_BY_CALLER_ALONE}"
+               AND {HELD_BY_CALLER_ALONE} AND {kept_back}"
             ),
-            binds(),
+            {
+                let mut binds = alone();
+                binds.push(QVal::Int(tx_id));
+                binds
+            },
         )?;
-        // Where another user holds it too (unsent, or the abort is refused),
-        // a send the caller had queued is taken back.
+        // Where another user holds it too, a send the caller had queued is
+        // taken back, unless that user waits on the send.
         batch.add(
             &format!(
                 "UPDATE proven_tx_reqs SET status = 'nosend', updated_at = ? \
              WHERE txid = (SELECT txid FROM transactions WHERE transaction_id = ?) \
                AND status IN ('unsent', 'sending', 'unprocessed') \
-               AND NOT ({HELD_BY_CALLER_ALONE}) AND {BYTES_NOT_LEFT}"
+               AND NOT ({HELD_BY_CALLER_ALONE}) AND {kept_back} \
+               AND NOT EXISTS (SELECT 1 FROM transactions o WHERE o.txid = proven_tx_reqs.txid \
+                    AND o.user_id != ? AND o.status NOT IN ('failed', 'nosend'))"
             ),
             {
-                let mut binds = binds();
+                let mut binds = alone();
                 binds.extend([QVal::Int(tx_id), QVal::Int(user_id)]);
                 binds
             },
@@ -285,7 +316,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             None => 0,
         };
         if failed == 0 {
-            return Err(already_sent(&abort_txid.unwrap_or_default(), "known"));
+            return Err(bytes_have_left(&abort_txid.unwrap_or_default()));
         }
 
         Ok(true)

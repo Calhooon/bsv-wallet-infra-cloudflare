@@ -178,13 +178,18 @@ async fn check_locked_by_failed(
     summary: &mut AuditSummary,
     issues: &mut Vec<AuditIssue>,
 ) {
-    let rows: Vec<LockedByFailedRow> = match Query::new(
+    // A failed transaction whose bytes the instances have, or may have, still
+    // spends its coins: they stay as they are until a take or a proof.
+    let rows: Vec<LockedByFailedRow> = match Query::new(format!(
         "SELECT o.output_id, o.txid, o.spent_by, t.status as tx_status \
          FROM outputs o \
          JOIN transactions t ON t.transaction_id = o.spent_by \
          WHERE t.status = 'failed' \
-         AND o.spent_by IS NOT NULL",
-    )
+         AND o.spent_by IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.txid = t.txid \
+              AND r.status != 'doubleSpend' AND {})",
+        crate::storage::holders::HANDED_OVER
+    ))
     .fetch_all(db)
     .await
     {
@@ -221,9 +226,11 @@ async fn check_locked_by_failed(
             auto_repaired: true,
         });
 
+        let _ =
+            crate::storage::holders::pass_to_spender(&mut batch, "?", &[QVal::Int(spent_by)], &now);
         let _ = batch.add(
-            "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? WHERE output_id = ?",
-            vec![QVal::Text(now.clone()), QVal::Int(output_id)],
+            "UPDATE outputs SET spendable = 1, spent_by = NULL, updated_at = ? WHERE output_id = ? AND spent_by = ?",
+            vec![QVal::Text(now.clone()), QVal::Int(output_id), QVal::Int(spent_by)],
         );
 
         repaired += 1;

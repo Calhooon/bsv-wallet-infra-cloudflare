@@ -91,6 +91,12 @@ impl MultiProvider {
 // =============================================================================
 
 impl BroadcastService for MultiProvider {
+    fn answers(&self) -> Vec<(String, super::Kept)> {
+        let mut all = self.arc.answers();
+        all.extend(self.woc.answers());
+        all
+    }
+
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
