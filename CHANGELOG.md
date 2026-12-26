@@ -4,6 +4,24 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.6, 2026-12-26: the lock holds serde_json 1.0.157 and ecdsa 0.17.1
+
+- **serde_json 1.0.157**, the requirement and the lock; **ecdsa 0.17.1**, the
+  lock.
+
+### Tests
+
+- `src/door/payment.rs`, `tests/worker_door_policies.mjs` (7b), in the shapes
+  they send, a level being an array or an object, the parameters themselves
+  the first: parameters nested 127 levels or more are `-32700`; short of
+  that, a value inside more than 64 levels, an empty array or object too, is
+  refused `-32602`; the rest pass the door (three methods) and are served
+  (`beginStorageTransaction`). The strings of 1 to 1,000,000 brackets they
+  send, and an ordinary call after each, pass the door (three methods) and
+  are served (`beginStorageTransaction`).
+- `src/json_rpc.rs`: five texts, one of them an answer the server's own writer
+  wrote, read as raw JSON, are written as the same bytes.
+
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 
 ### The key library and the work budget
