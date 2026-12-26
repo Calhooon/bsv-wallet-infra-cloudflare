@@ -260,11 +260,11 @@ mod tests {
         }
     }
 
-    /// An answer's text, read as raw JSON, is written by `serde_json`'s
-    /// writer (the signing layer's) as the same bytes: member order, spacing,
-    /// escapes and numbers as they stand.
+    /// Each of the five texts below, read as raw JSON, is written by
+    /// `serde_json`'s writer (the signing layer's) as the same bytes: its
+    /// member order, spacing, escapes and numbers as they stand.
     #[test]
-    fn a_raw_answer_is_read_and_written_as_the_same_bytes() {
+    fn these_texts_read_as_raw_json_are_written_as_the_same_bytes() {
         let answer = success_text(
             &json!("x"),
             &json!({"b": [255, 0, 0.1, 1e300], "a": "quote \" tab \t é 𝄞 </script>", "n": null}),

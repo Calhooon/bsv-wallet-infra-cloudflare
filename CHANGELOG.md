@@ -11,12 +11,15 @@ are named by their program and their date, and the manifest then read 0.1.0.
 
 ### Tests
 
-- `src/door/payment.rs`, `tests/worker_door_policies.mjs` (7b): a call's
-  parameters nested to 64 levels are served, 65 to 126 are refused `-32602`,
-  127 and more are `-32700`; brackets inside a string are text and are served;
-  the call after each is served.
-- `src/json_rpc.rs`: an answer's text, read as raw JSON, is written as the
-  same bytes.
+- `src/door/payment.rs`, `tests/worker_door_policies.mjs` (7b), in the shapes
+  they send, a level being an array or an object, the parameters themselves
+  the first: parameters nested 127 levels or more are `-32700`; short of
+  that, a value inside more than 64 levels, an empty array or object too, is
+  refused `-32602`; the rest pass the door (three methods) and are served
+  (`beginStorageTransaction`). The strings of 1 to 1,000,000 brackets they
+  send are served, and so is an ordinary call after each.
+- `src/json_rpc.rs`: five texts, one of them an answer the server's own writer
+  wrote, read as raw JSON, are written as the same bytes.
 
 ## 0.8.5, 2026-12-24: bsv-rs 0.9.15; refusals' words pinned; no outside-spend scan
 

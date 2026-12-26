@@ -996,12 +996,16 @@ mod tests {
         assert_eq!(declared_length(None), None);
     }
 
-    /// Nested parameters at the door, for a method that takes a payment and
-    /// one that takes none. A level is an array or an object, the parameters
-    /// themselves the first; brackets inside a string are text, no level.
+    /// Nested parameters at the door, in the shapes below, for two methods
+    /// that take a payment and one that takes none. A level is an array or an
+    /// object, the parameters themselves the first. Parameters nested 127
+    /// levels or more are a parse error; short of that, a value inside more
+    /// than 64 levels, an empty array or object too, is an argument refusal;
+    /// the rest pass the door. The brackets of the string sent are no level.
     #[test]
-    fn params_to_64_levels_pass_65_to_126_are_an_argument_refusal_127_or_more_a_parse_error() {
-        fn alternating(levels: usize) -> String {
+    fn a_value_inside_over_64_levels_is_an_argument_refusal_and_127_levels_or_more_a_parse_error() {
+        /// `value` inside `levels` levels, arrays and objects by turns.
+        fn alternating(levels: usize, value: &str) -> String {
             let (mut open, mut close) = (String::new(), String::new());
             for k in 0..levels {
                 open.push_str(if k % 2 == 0 { "[" } else { "{\"a\":" });
@@ -1009,15 +1013,16 @@ mod tests {
             for k in (0..levels).rev() {
                 close.push(if k % 2 == 0 { ']' } else { '}' });
             }
-            format!("{open}1{close}")
+            format!("{open}{value}{close}")
         }
-        fn list_of_arrays(levels: usize) -> String {
+        /// `value` inside `levels` levels, an object and then arrays.
+        fn list_of_arrays(levels: usize, value: &str) -> String {
             let (mut open, mut close) = (String::new(), String::new());
             for _ in 1..levels {
                 open.push('[');
                 close.push(']');
             }
-            format!("{{\"list\":{open}1{close}}}")
+            format!("{{\"list\":{open}{value}{close}}}")
         }
         fn list_of_text(length: usize) -> String {
             let mut text = String::new();
@@ -1046,18 +1051,34 @@ mod tests {
             "internalizeAction",
             "processAction",
         ] {
-            for depth in [1, 2, 64, 65, 126, 127, 128, 1_000, 100_000, 1_000_000] {
+            for depth in [1, 2, 64, 65, 125, 126, 127, 128, 1_000, 100_000, 1_000_000] {
                 let expected = match depth {
                     0..=64 => None,
                     65..=126 => Some(-32602),
                     _ => Some(-32700),
                 };
-                for params in [alternating(depth), list_of_arrays(depth)] {
+                for params in [alternating(depth, "1"), list_of_arrays(depth, "1")] {
                     assert_eq!(refusal(method, &params), expected, "{method} {depth}");
                 }
                 let text = list_of_text(depth);
                 assert_eq!(refusal(method, &text), None, "{method} {depth}");
                 assert_eq!(refusal(method, "[]"), None, "{method} after {depth}");
+            }
+            // An empty array or object is a value inside the levels around it
+            // and one level more itself: 65 levels pass, 66 to 126 are an
+            // argument refusal, 127 a parse error.
+            for (around, expected) in [
+                (64, None),
+                (65, Some(-32602)),
+                (125, Some(-32602)),
+                (126, Some(-32700)),
+            ] {
+                for empty in ["[]", "{}"] {
+                    for params in [alternating(around, empty), list_of_arrays(around, empty)] {
+                        let got = refusal(method, &params);
+                        assert_eq!(got, expected, "{method} {empty} inside {around}");
+                    }
+                }
             }
         }
     }

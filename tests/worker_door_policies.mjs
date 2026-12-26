@@ -302,21 +302,24 @@ print(json.dumps(statements))
     say(`D1 fault (no such table): -32603 "${r.error.message}"`)
   }
 
-  // 7b. Nested parameters, each body within the body bound: up to 64 levels are
-  // served, 65 to 126 are refused as an argument (-32602), 127 and more are a
-  // parse error (-32700, id null). Brackets inside a string are text, no level,
-  // and are served at every length. An ordinary call after each is served.
+  // 7b. Nested parameters of beginStorageTransaction in the shapes below, each
+  // body within the body bound. A level is an array or an object, the parameters
+  // themselves the first. Parameters nested 127 levels or more are a parse error
+  // (-32700, id null); short of that, a value inside more than 64 levels, an
+  // empty array or object too, is refused as an argument (-32602); the rest are
+  // served. The brackets of the string sent here are no level: it is served at
+  // each length sent. An ordinary call after each is served.
   {
-    const alternating = levels => {
+    const alternating = (levels, value = '1') => {
       let open = '', close = ''
       for (let k = 0; k < levels; k++) open += k % 2 ? '{"a":' : '['
       for (let k = levels; k-- > 0;) close += k % 2 ? '}' : ']'
-      return `${open}1${close}`
+      return `${open}${value}${close}`
     }
-    const listOfArrays = levels => {
+    const listOfArrays = (levels, value = '1') => {
       let open = '', close = ''
       for (let k = 1; k < levels; k++) { open += '['; close += ']' }
-      return `{"list":${open}1${close}}`
+      return `{"list":${open}${value}${close}}`
     }
     const listOfText = length => {
       let text = ''
@@ -337,7 +340,7 @@ print(json.dumps(statements))
     const argument = sent => ({ id: sent, jsonrpc: '2.0', error: { code: -32602, message: 'RPC parameter nesting exceeds 64 levels', isError: true, name: 'WERR_INVALID_PARAMETER' } })
     const parse = () => ({ id: null, jsonrpc: '2.0', error: { code: -32700, message: 'Parse error', isError: true, name: 'WERR_BAD_REQUEST' } })
     const rule = levels => levels <= 64 ? served : levels <= 126 ? argument : parse
-    const depths = [1, 2, 64, 65, 126, 127, 128, 1000, 100000, 1000000]
+    const depths = [1, 2, 64, 65, 125, 126, 127, 128, 1000, 100000, 1000000]
     for (const [shape, expected] of [[alternating, rule], [listOfArrays, rule], [listOfText, () => served]]) {
       for (const depth of depths) {
         const { sent, answer } = await send(shape(depth))
@@ -346,7 +349,19 @@ print(json.dumps(statements))
         assert.deepEqual(next, served(id), `the call after ${shape.name} ${depth}`)
       }
     }
-    say(`nested parameters (${depths.join(', ')} levels): up to 64 served, 65 to 126 -32602, 127 and more -32700; as many brackets inside a string served; the call after each served`)
+    // An empty array or object is a value inside the levels around it and one
+    // level more itself: 65 levels are served, 66 to 126 refused, 127 a parse error.
+    for (const [around, expected] of [[64, served], [65, argument], [125, argument], [126, parse]]) {
+      for (const empty of ['[]', '{}']) {
+        for (const shape of [alternating, listOfArrays]) {
+          const { sent, answer } = await send(shape(around, empty))
+          assert.deepEqual(answer, expected(sent), `${shape.name} ${empty} inside ${around}: ${JSON.stringify(answer).slice(0, 300)}`)
+          const next = await rpc('beginStorageTransaction', [])
+          assert.deepEqual(next, served(id), `the call after ${shape.name} ${empty} inside ${around}`)
+        }
+      }
+    }
+    say(`nested parameters, a number inside ${depths.join(', ')} levels and an empty array or object inside 64, 65, 125, 126: nested 127 levels or more -32700; short of that, a value inside more than 64 levels -32602, the rest served; a string of as many brackets served; the call after each served`)
   }
 
   // 8. The in-flight ceiling: 30 requests at once, 24 held in flight, 6 refused 503.
