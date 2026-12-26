@@ -1003,7 +1003,7 @@ mod tests {
     /// than 64 levels, an empty array or object too, is an argument refusal;
     /// the rest pass the door. The brackets of the string sent are no level.
     #[test]
-    fn a_value_inside_over_64_levels_is_an_argument_refusal_and_127_levels_or_more_a_parse_error() {
+    fn nested_params_in_these_shapes_meet_the_64_and_127_level_rule() {
         /// `value` inside `levels` levels, arrays and objects by turns.
         fn alternating(levels: usize, value: &str) -> String {
             let (mut open, mut close) = (String::new(), String::new());
