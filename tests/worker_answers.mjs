@@ -744,7 +744,7 @@ for (const setting of ['true', 'false']) {
       await credited(p, x => inline(x, [pay(x.n)], proven))
       const now = make(7080), before = await balance(); said = 'seen'
       const { r, sent } = await inline(now)
-      assert.deepEqual(r.result, { accepted: true, isMerge: false, txid: now.t, satoshis: 1000 }, JSON.stringify(r)); assert.equal(sent, 1)
+      assert.deepEqual(r.result, { accepted: true, isMerge: false, txid: now.t, satoshis: 1000, sendWithResults: null, notDelayedResults: null }, JSON.stringify(r)); assert.equal(sent, 1)
       assert.deepEqual(await spendable(now.t), [1]); assert.equal(await balance(), before + 1000)
     })
   } finally { await q.mf.dispose() }
