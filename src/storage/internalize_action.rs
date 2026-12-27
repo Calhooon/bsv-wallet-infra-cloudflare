@@ -863,6 +863,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             has_proof,
         } = subject;
         let tx_outputs_count = extracted_outputs.len();
+        // Each amount and all together are at most the coin's supply, as both
+        // doors' reading of the BEEF holds them: every sum and cast of them
+        // below is inside the signed type.
+        crate::door::amounts::total(
+            "the transaction's output satoshis",
+            extracted_outputs.iter().map(|o| o.0),
+        )?;
 
         // Step 2: Get the user's default (change) basket
         let change_basket = self.find_or_create_default_basket(user_id).await?;

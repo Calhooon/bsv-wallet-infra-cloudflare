@@ -4,6 +4,15 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11, 2026-12-27: amounts are held to the supply and their sums are checked
+
+- An amount of satoshis in a call, and the total of a call's amounts, is at
+  most the coin's whole supply; a call over it is refused whole, as an invalid
+  parameter, and nothing of it is stored.
+- Sums of amounts are checked: a call whose amounts cannot be added ends in a
+  refusal.
+- A call of amounts inside the supply meets what it met before.
+
 ## 0.8.10, 2026-12-27: what a call stores for its text is bounded
 
 - What one call stores for its text is bounded: all the text of one call at

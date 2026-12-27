@@ -12,6 +12,7 @@
 //! 6. Return unsigned transaction template for wallet SDK to sign
 
 use crate::d1::Query;
+use crate::door::amounts;
 use crate::error::{Error, Result};
 use crate::storage::internalize_action::generate_reference;
 use crate::types::{
@@ -192,6 +193,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             ));
         }
 
+        // The outputs' total: each amount and all together at most the coin's
+        // supply, before any write (the door holds the same, `door::amounts`).
+        let total_output_sats =
+            amounts::total(amounts::OUTPUTS, outputs.iter().map(|o| o.satoshis))?;
+
         // Named inputs only: the server adds no input of its own. Refused
         // before any write when no input is named, or when the named inputs
         // that can be spent do not cover the outputs and the fee; an input
@@ -203,7 +209,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         .to_string(),
                 ));
             }
-            let mut named_sats: u64 = 0;
+            let mut named: Vec<u64> = Vec::new();
             let mut all_found = true;
             for ui in &user_inputs {
                 let (txid_str, vout_val) = split_outpoint(&ui.outpoint.to_string());
@@ -214,15 +220,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .fetch_optional(self.db)
                     .await?;
                 match row.and_then(|r| r.satoshis) {
-                    Some(s) => named_sats += s as u64,
+                    Some(s) => named.push(amounts::stored(Some(s))?),
                     None => all_found = false,
                 }
             }
             if all_found {
-                let total_output_sats: u64 = outputs.iter().map(|o| o.satoshis).sum();
+                let named_sats = amounts::total(amounts::SOURCES, named)?;
                 let est_size = estimate_tx_size(user_inputs.len(), outputs.len() + 1, &outputs);
-                let est_fee = ceiling_div(est_size * FEE_RATE, 1000);
-                if named_sats < total_output_sats + est_fee {
+                let est_fee = fee_of(est_size)?;
+                if named_sats < amounts::with_fee(total_output_sats, est_fee)? {
                     return Err(named_inputs_short(named_sats, total_output_sats, est_fee));
                 }
             }
@@ -275,10 +281,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 self.add_label(user_id, tx_id, label).await?;
             }
 
-            // =====================================================================
-            // Step 6: Calculate total output satoshis
-            // =====================================================================
-            let total_output_sats: u64 = outputs.iter().map(|o| o.satoshis).sum();
+            // Step 6, the outputs' total, stands before the first write.
 
             // =====================================================================
             // Step 7a: Lock any user-specified inputs by outpoint
@@ -335,7 +338,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     Some(row) => {
                         let ci = AllocatedInput {
                             output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
-                            satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
+                            satoshis: amounts::stored(row.satoshis)?,
                             txid: row.txid.unwrap_or_default(),
                             vout: row.vout.map(|v| v as u32).unwrap_or(0),
                             locking_script_hex: row.locking_script.unwrap_or_default(),
@@ -380,11 +383,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 let n_inputs = allocated_inputs.len();
                 let n_outputs = outputs.len() + 1; // +1 for change output
                 let est_size = estimate_tx_size(n_inputs, n_outputs, &outputs);
-                let est_fee = ceiling_div(est_size * FEE_RATE, 1000);
+                let est_fee = fee_of(est_size)?;
+                let needed = amounts::with_fee(total_output_sats, est_fee)?;
 
-                let total_available: u64 = allocated_inputs.iter().map(|i| i.satoshis).sum();
+                let total_available =
+                    amounts::total(amounts::SOURCES, allocated_inputs.iter().map(|i| i.satoshis))?;
 
-                if total_available >= total_output_sats + est_fee {
+                if total_available >= needed {
                     break; // Have enough
                 }
 
@@ -399,7 +404,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
 
                 // Need more — select the best-fit change UTXO
-                let target = total_output_sats + est_fee - total_available;
+                let target = needed
+                    .checked_sub(total_available)
+                    .ok_or_else(|| amounts::cannot_hold("what the inputs lack"))?;
                 let allocated = self
                     .allocate_change_input(user_id, basket_id, tx_id, target)
                     .await?;
@@ -428,16 +435,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             let n_inputs = allocated_inputs.len();
             let n_outputs = outputs.len() + 1; // +1 for change
             let final_size = estimate_tx_size(n_inputs, n_outputs, &outputs);
-            let final_fee = ceiling_div(final_size * FEE_RATE, 1000);
+            let final_fee = fee_of(final_size)?;
+            let spent = amounts::with_fee(total_output_sats, final_fee)?;
 
-            let total_available: u64 = allocated_inputs.iter().map(|i| i.satoshis).sum();
-            let change_amount = total_available.saturating_sub(total_output_sats + final_fee);
+            let total_available =
+                amounts::total(amounts::SOURCES, allocated_inputs.iter().map(|i| i.satoshis))?;
+            let change_amount = total_available
+                .checked_sub(spent)
+                .ok_or_else(|| amounts::cannot_hold("the change"))?;
 
             // Update transaction satoshis (net balance delta, negative for outgoing). BRC-100:
             // this is the wallet's net change — the recipient outputs AND the fee leave; the
             // change returns. So it must include `final_fee`, else the history under-reports the
             // deduction (a 1000-sat send with a 23-sat fee showed as −1000 instead of −1023).
-            let net_satoshis = -((total_output_sats + final_fee) as i64);
+            let net_satoshis = -amounts::signed(spent)?;
             Query::new(
                 "UPDATE transactions SET satoshis = ?, updated_at = ? WHERE transaction_id = ?",
             )
@@ -525,7 +536,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(tx_id)
                 .bind(out_basket_id)
                 .bind(vout as i64)
-                .bind(out.satoshis as i64)
+                .bind(amounts::signed(out.satoshis)?)
                 .bind(out.locking_script.len() as i64)
                 .bind(out.output_description.as_str())
                 .bind(out.custom_instructions.as_deref())
@@ -611,7 +622,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(tx_id)
                 .bind(basket_id)
                 .bind(vout as i64)
-                .bind(change_amount as i64)
+                .bind(amounts::signed(change_amount)?)
                 .bind(derivation_prefix.as_str())
                 .bind(change_suffix.as_str())
                 .bind(sender_identity_key)
@@ -743,6 +754,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         target: u64,
     ) -> Result<Option<AllocatedInput>> {
         let now = Utc::now();
+        let target = amounts::signed(target)?;
 
         // Single atomic statement: the subquery selects the best-fit UTXO,
         // the UPDATE locks it, and RETURNING gives us the data — all within
@@ -788,15 +800,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         .bind(now)
         .bind(user_id)
         .bind(basket_id)
-        .bind(target as i64)
-        .bind(target as i64)
+        .bind(target)
+        .bind(target)
         .fetch_all(self.db)
         .await?;
 
         match rows.into_iter().next() {
             Some(row) => Ok(Some(AllocatedInput {
                 output_id: row.output_id.map(|v| v as i64).unwrap_or(0),
-                satoshis: row.satoshis.map(|v| v as u64).unwrap_or(0),
+                satoshis: amounts::stored(row.satoshis)?,
                 txid: row.txid.unwrap_or_default(),
                 vout: row.vout.map(|v| v as u32).unwrap_or(0),
                 locking_script_hex: row.locking_script.unwrap_or_default(),
@@ -2038,6 +2050,13 @@ fn varint_size(n: u64) -> u64 {
     }
 }
 
+/// The fee of a transaction of `size` bytes at [`FEE_RATE`].
+fn fee_of(size: u64) -> Result<u64> {
+    size.checked_mul(FEE_RATE)
+        .map(|n| ceiling_div(n, 1000))
+        .ok_or_else(|| amounts::cannot_hold("the fee"))
+}
+
 /// Integer ceiling division.
 fn ceiling_div(a: u64, b: u64) -> u64 {
     a.div_ceil(b)
@@ -2218,6 +2237,13 @@ mod tests {
         let size = 226u64;
         let fee = ceiling_div(size * FEE_RATE, 1000);
         assert_eq!(fee, 23);
+    }
+
+    #[test]
+    fn a_fee_is_the_rate_rounded_up_or_refused() {
+        assert_eq!(fee_of(226).unwrap(), 23);
+        assert_eq!(fee_of(100_000).unwrap(), 10_100);
+        assert!(fee_of(u64::MAX).is_err());
     }
 
     #[test]

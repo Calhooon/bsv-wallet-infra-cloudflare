@@ -225,7 +225,7 @@ fn split_list(step: &str) -> (&str, bool) {
 }
 
 /// Hands `found` every value of `args` at `path`, whichever way it is written.
-fn visit<'a>(args: &'a Value, path: &str, found: &mut dyn FnMut(&'a Value)) {
+pub(super) fn visit<'a>(args: &'a Value, path: &str, found: &mut dyn FnMut(&'a Value)) {
     let (step, rest) = match path.split_once('.') {
         Some((step, rest)) => (step, Some(rest)),
         None => (path, None),

@@ -1,7 +1,7 @@
 //! The checks on a JSON-RPC call before it is dispatched: the request budgets
 //! (`StorageServer.ts:752-855`) on every call, `findOrInsertUser` bound to
-//! the session's identity (`:1046-1050`), and the text a call stores
-//! (`door::text`).
+//! the session's identity (`:1046-1050`), the text a call stores
+//! (`door::text`) and its amounts (`door::amounts`).
 
 use serde_json::Value;
 
@@ -64,7 +64,8 @@ pub fn check_request(
 ) -> Result<(), Refusal> {
     check_budgets(method, params, id)?;
     check_user_bound(method, params, identity_key, id)?;
-    super::text::check_text(method, params).map_err(|m| invalid(id, m))
+    super::text::check_text(method, params).map_err(|m| invalid(id, m))?;
+    super::amounts::check_amounts(method, params).map_err(|m| invalid(id, m))
 }
 
 /// `findOrInsertUser` names the session's own identity key or is refused as
@@ -166,6 +167,61 @@ mod tests {
         let field = json!([{}, {"fields": [{"fieldName": "n", "fieldValue": "v".repeat(65_536)}]}]);
         let r = check_request("insertCertificate", &field, "02aa", &json!(4)).unwrap_err();
         assert_eq!(message(r), "the call's text must be at most 65536 bytes");
+    }
+
+    /// The most satoshis there are: 21,000,000 coins of 100,000,000.
+    const SUPPLY: u64 = 2_100_000_000_000_000;
+
+    /// The door's word on an action of these amounts, the same in every form
+    /// its arguments are written in.
+    fn action_of(amounts: &[Value]) -> Result<(), String> {
+        let named: Vec<Value> = amounts
+            .iter()
+            .map(|n| json!({ "lockingScript": "51", "satoshis": n, "outputDescription": "" }))
+            .collect();
+        let placed: Vec<Value> = amounts.iter().map(|n| json!(["51", n, ""])).collect();
+        let forms = [
+            json!([{}, { "description": "an action", "outputs": named }]),
+            json!({ "description": "an action", "outputs": named }),
+            json!([{}, ["an action", null, null, placed]]),
+        ];
+        let mut said = forms
+            .iter()
+            .map(|p| check_request("createAction", p, "02aa", &json!(4)).map_err(message));
+        let first = said.next().unwrap();
+        assert!(said.all(|other| other == first));
+        first
+    }
+
+    #[test]
+    fn an_amount_over_the_supply_is_an_invalid_parameter() {
+        let refusal = Err("outputs[].satoshis must be at most 2100000000000000".to_string());
+        for over in [
+            json!(SUPPLY + 1),
+            json!(i64::MAX as u64 + 1),
+            json!(u64::MAX),
+            json!(18_446_744_073_709_551_616.0),
+        ] {
+            assert_eq!(action_of(std::slice::from_ref(&over)), refusal, "{over}");
+            assert_eq!(action_of(&[json!(1), over]), refusal);
+        }
+    }
+
+    #[test]
+    fn amounts_together_over_the_supply_are_an_invalid_parameter() {
+        let refusal =
+            Err("the total of outputs[].satoshis must be at most 2100000000000000".to_string());
+        assert_eq!(action_of(&[json!(SUPPLY), json!(1)]), refusal);
+        assert_eq!(action_of(&vec![json!(SUPPLY); 8_785]), refusal);
+    }
+
+    #[test]
+    fn amounts_inside_the_supply_pass_the_door() {
+        assert_eq!(action_of(&[json!(1_000), json!(2_000)]), Ok(()));
+        assert_eq!(action_of(&[json!(SUPPLY)]), Ok(()));
+        assert_eq!(action_of(&[json!(SUPPLY - 1), json!(1)]), Ok(()));
+        // What is not a whole number is the method's own to refuse.
+        assert_eq!(action_of(&[json!(-1), json!("1"), json!(1.5)]), Ok(()));
     }
 
     #[test]
