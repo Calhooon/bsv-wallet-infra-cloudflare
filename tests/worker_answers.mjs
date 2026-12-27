@@ -1,7 +1,8 @@
 // Local compiled-Worker witnesses of what the server says and what it writes:
 // a createAction that names its inputs only, processAction's answer after its own send,
 // the failed actions a caller can list, the members of a refusal's data, the record of
-// a refusal, a payment presented again, and the ARC hosts asked.
+// a refusal, a payment presented again, the ARC hosts asked, and the amounts of a
+// transaction given to be processed.
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -624,6 +625,44 @@ try {
     assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
   })
+  // A signed transaction's amounts, read from its own bytes, in every mode of sending.
+  const SUPPLY = 2100000000000000
+  const MODES = [['an ordinary send', {}, 'unproven'], ['a no-send', { isNoSend: true }, 'nosend'], ['a delayed send', { isDelayed: true }, 'sending']]
+  const processAs = (s, signed, mode) => w.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: txid(signed), rawTx: [...signed], sendWith: [], ...mode }])
+  const bucket = await w.mf.getR2Bucket('BLOBS')
+  // Every row of every table, and the bucket's objects.
+  const everything = async () => {
+    const tables = (await w.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY name").all()).results.map(t => t.name)
+    assert.ok(tables.length >= 15, tables.join())
+    const held = {}
+    for (const t of tables) held[t] = JSON.stringify((await w.db.prepare(`SELECT * FROM ${t}`).all()).results)
+    const { objects, truncated } = await bucket.list()
+    assert.ok(!truncated)
+    return { ...held, objects: objects.map(o => `${o.key} ${o.etag}`) }
+  }
+  let nth = 6110
+  for (const [mode, flags, txStatus] of MODES) {
+    await check(`v1 processAction as ${mode} of a signed transaction with one output over the supply, or whose outputs together pass it: refused, nothing stored, nothing sent`, async () => {
+      const EACH = `rawTx output satoshis must be at most ${SUPPLY}`
+      for (const beef of [true, null]) {
+        const s = await w.seed(++nth, false, 'unsigned', beef)
+        const prev = s.child.subarray(5, 37)
+        for (const [outputs, value, message] of [[1, SUPPLY + 1, EACH], [1, 2n ** 64n - 1n, EACH], [2, SUPPLY, `the total of ${EACH}`], [3, 1e15, `the total of ${EACH}`]]) {
+          const before = await everything(), sent = posts
+          const r = await processAs(s, raw(prev, 0x51, nth, outputs, value), flags)
+          assert.deepEqual(r.error, { code: -32602, message, isError: true, name: 'WERR_INVALID_PARAMETER' }, JSON.stringify(r).slice(0, 300))
+          assert.equal(posts, sent, 'sent')
+          assert.deepEqual(await everything(), before)
+        }
+      }
+    })
+    await check(`v2 processAction as ${mode} of a signed transaction of ordinary amounts: served; the row ${txStatus}`, async () => {
+      const s = await w.seed(++nth, false, 'unsigned', true), sent = posts
+      const r = await processAs(s, s.child, flags)
+      assert.ok(r.result, JSON.stringify(r)); assert.equal(posts > sent, txStatus === 'unproven')
+      assert.equal((await w.row(s)).tx_status, txStatus)
+    })
+  }
   // END
 } finally { await w.mf.dispose() }
 // A payment is credited only when the network is known to hold it, whatever INTERNALIZE_ZERO_CONF

@@ -6,7 +6,7 @@ identity authentication.
 
 ## Version and architecture
 
-The crate is `bsv-wallet-infra-cloudflare` 0.8.10 in [Cargo.toml](Cargo.toml),
+The crate is `bsv-wallet-infra-cloudflare` 0.8.11 in [Cargo.toml](Cargo.toml),
 with **bsv-rs 0.9.15** (the caret) and **bsv-middleware-cloudflare =0.8.1**
 (core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. A version
 is released when its tag is pushed (see Releases below).
@@ -50,8 +50,12 @@ than 64 KiB; a label and an output tag each count 128 bytes a mention beside
 their own and 128 more once for each different name of the call, and a basket
 name, once however many outputs name it, and a certificate's field each count
 256; a call over any of these refused whole, `-32602`, before anything of it is
-stored; `door::text`), and two rate limits counted by the platform's
-rate-limit bindings, 300 a minute per address before authentication and
+stored; `door::text`), the amounts a call names (each a whole number, and each,
+and their total, at most the coin's whole supply, 2,100,000,000,000,000
+satoshis; a transaction given to be processed is held to the same rule, read
+from its own bytes, in every mode of sending; a call over it refused whole,
+`-32602`, before anything of it is stored; `door::amounts`), and two rate
+limits counted by the platform's rate-limit bindings, 300 a minute per address before authentication and
 1,000 a minute per identity after it (429 with the draft-8 `RateLimit`
 headers). The bindings are approximate by the platform's own design: each
 running instance checks a local count and the counts synchronize in the

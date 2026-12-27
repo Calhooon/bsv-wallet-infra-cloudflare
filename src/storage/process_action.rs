@@ -15,6 +15,7 @@
 
 use crate::d1::batch::BatchCollector;
 use crate::d1::{QVal, Query};
+use crate::door::amounts;
 use crate::error::{Error, Result};
 use crate::types::{
     ReviewActionResult, ReviewActionResultStatus, SendWithResult, StorageProcessActionArgs,
@@ -91,6 +92,9 @@ pub struct ScriptInfo {
 /// cannot be narrowed, or that runs past the end of the bytes, is refused as a
 /// transaction that cannot be read to its end. Outputs are reserved no more
 /// than the remaining bytes could hold, nor in more bytes than remain.
+///
+/// Each output's amount, and their total, is at most the coin's supply, or the
+/// transaction is refused (`crate::door::amounts`).
 pub fn parse_output_scripts(raw_tx: &[u8]) -> Result<Vec<ScriptInfo>> {
     parse_output_scripts_at(raw_tx, usize::BITS)
 }
@@ -120,8 +124,10 @@ fn parse_output_scripts_at(raw_tx: &[u8], width: u32) -> Result<Vec<ScriptInfo>>
     let mut scripts =
         Vec::with_capacity(usize::try_from(output_count).map_or(most, |n| n.min(most)));
 
+    let mut total = 0;
     for _ in 0..output_count {
-        skip(raw_tx, &mut pos, 8, width)?; // satoshis
+        let amount = read_amount(raw_tx, &mut pos, width)?;
+        total = amounts::add(amounts::SIGNED, total, amount).map_err(Error::ValidationError)?;
         let script_len = read_varint(raw_tx, &mut pos)?;
         let offset = pos;
         skip(raw_tx, &mut pos, script_len, width)?;
@@ -140,6 +146,15 @@ fn read_varint(raw_tx: &[u8], pos: &mut usize) -> Result<u64> {
         from_var_int(raw_tx.get(*pos..).unwrap_or_default()).map_err(varint_error(*pos))?;
     *pos += bytes_read;
     Ok(n)
+}
+
+/// Read the output's satoshis at `pos` and move past them.
+fn read_amount(raw_tx: &[u8], pos: &mut usize, width: u32) -> Result<u64> {
+    let mut amount = [0; 8];
+    let at = *pos;
+    skip(raw_tx, pos, 8, width)?;
+    amount.copy_from_slice(&raw_tx[at..*pos]);
+    Ok(u64::from_le_bytes(amount))
 }
 
 /// Move `pos` past `len` bytes: refused when the end is not below `2^width`
@@ -341,7 +356,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
 
         // =====================================================================
-        // Step 5: Parse raw_tx to get output script offsets
+        // Step 5: Parse raw_tx to get output script offsets; its amounts are
+        // held to the supply here, whether it is sent now, later or not at all
         // =====================================================================
         let output_scripts = parse_output_scripts(raw_tx)?;
 
@@ -1317,6 +1333,36 @@ mod tests {
             &raw_tx[scripts[0].offset..scripts[0].offset + 25],
             script.as_slice()
         );
+    }
+
+    #[test]
+    fn a_signed_transactions_amounts_are_held_to_the_supply() {
+        const SUPPLY: u64 = 2_100_000_000_000_000;
+        let read = |amounts: &[u64]| {
+            let outputs: Vec<(u64, &[u8])> = amounts.iter().map(|n| (*n, &[0x51][..])).collect();
+            parse_output_scripts(&build_raw_tx_with_input(&outputs))
+                .map(|scripts| scripts.len())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&[0, 1_000]), Ok(2));
+        assert_eq!(read(&[SUPPLY]), Ok(1));
+        assert_eq!(read(&[SUPPLY - 1, 1]), Ok(2));
+        for over in [&[SUPPLY + 1][..], &[u64::MAX], &[1, u64::MAX]] {
+            let said = read(over).unwrap_err();
+            assert!(
+                said.contains("rawTx output satoshis must be at most 2100000000000000"),
+                "{said}"
+            );
+        }
+        for over in [&[SUPPLY, 1][..], &[SUPPLY; 200]] {
+            let said = read(over).unwrap_err();
+            assert!(
+                said.contains(
+                    "the total of rawTx output satoshis must be at most 2100000000000000"
+                ),
+                "{said}"
+            );
+        }
     }
 
     #[test]

@@ -12,6 +12,8 @@
 // payment of 5,000 outputs for one wallet is served in one call; one whose outputs' own fields
 // are long is taken in several; a call that names an output twice, or one its transaction does
 // not have, is refused and nothing of it is stored.
+// A call's amounts are held here too: each is a whole number, and each, and their total, is at
+// most the coin's supply.
 // Nothing leaves this process. No deploy.
 //
 // worker-build --release
@@ -118,10 +120,11 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     await db.batch(JSON.parse(split.stdout).map(sql => db.prepare(sql)))
   }
   let id = 0
+  // A text `written:N` is sent as the JSON number N, in the digits it is written in.
   const session = key => {
     const client = new AuthFetch(new ProtoWallet(key))
     return async (method, params) => {
-      const response = await client.fetch(new URL('/', base).toString(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) })
+      const response = await client.fetch(new URL('/', base).toString(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }).replace(/"written:([^"]+)"/g, '$1') })
       assert.equal(response.status, 200)
       return JSON.parse(await response.text())
     }
@@ -371,6 +374,64 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
       assert.equal(now.output_tags_map - held.output_tags_map, tags)
     })
   }
+
+  // A call's amounts: each, and their total, at most the coin's whole supply.
+  const SUPPLY = 2100000000000000
+  const action = amounts => ({ description: 'an action', labels: ['an amount'], outputs: amounts.map(satoshis => created({ satoshis, basket: 'amounts' })) })
+  const EACH = `outputs[].satoshis must be at most ${SUPPLY}`, TOGETHER = `the total of ${EACH}`
+  for (const [name, message, ...amounts] of [
+    ['one amount of one satoshi over the supply', EACH, [SUPPLY + 1]],
+    ['one amount far over the supply', EACH, [2 ** 63], [2 ** 64], [1000, 2 ** 63]],
+    ['many amounts, each inside the supply and together over it,', TOGETHER, [SUPPLY, 1], list(3, () => 1e15), list(8785, () => SUPPLY)],
+  ]) {
+    await check(`createAction of ${name} is refused and nothing of it is stored`, async () => {
+      // A caller the server has not seen, and one with a coin it names.
+      for (const each of amounts) {
+        await refused(stranger, 'createAction', action(each), message)
+        const named = { ...action(each), inputs: [{ outpoint: `${await coin(n += 2)}.0`, inputDescription: '' }] }
+        await refused(rpc, 'createAction', named, message)
+        await refused(rpc, 'createAction', { ...named, options: { namedInputsOnly: true } }, message)
+      }
+    })
+  }
+  const WHOLE = `outputs[].satoshis must be a whole number, at most ${SUPPLY}`
+  for (const [name, message, ...amounts] of [
+    ['an amount written as a float inside the supply', WHOLE, ['written:1000.0'], ['written:2100000000000000.0'], ['written:2e15', 'written:2e15'], [SUPPLY, 'written:1.0']],
+    ['an amount written as a float over the supply', EACH, ['written:1e16'], ['written:2100000000000000.25']],
+    ['an amount written as a float a fraction over the supply', WHOLE, ['written:2100000000000000.1']],
+    ['an amount with a fraction', WHOLE, [1.5], [1000, 0.1]],
+    ['an amount with an exponent', WHOLE, ['written:2.1e15'], ['written:1e3'], ['written:1E+3']],
+    ['a negative amount', WHOLE, [-1], [1000, -1], [-SUPPLY], ['written:-0']],
+    ['an amount that is a string', WHOLE, ['1000'], ['']],
+    ['an amount that is null', WHOLE, [null], [1000, null]],
+    ['an output with no amount', WHOLE, [undefined], [1000, undefined]],
+  ]) {
+    await check(`createAction of ${name} is refused and nothing of it is stored, no row of a caller the server has not seen among it`, async () => {
+      for (const each of amounts) {
+        const key = PrivateKey.fromRandom()
+        await refused(session(key), 'createAction', action(each), message)
+        assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM users WHERE identity_key = ?').bind(key.toPublicKey().toString()).first('n'), 0)
+        await refused(rpc, 'createAction', { ...action(each), inputs: [{ outpoint: `${await coin(n += 2)}.0`, inputDescription: '' }] }, message)
+      }
+    })
+  }
+  await check('createAction of a total exactly at the supply is not refused for its amounts', async () => {
+    for (const each of [[SUPPLY], [SUPPLY - 1, 1]]) {
+      const { error } = await session(PrivateKey.fromRandom())('createAction', params('createAction', action(each)))
+      assert.ok(error?.message.includes(`Insufficient funds: need ${SUPPLY} sats (outputs)`), JSON.stringify(error))
+    }
+  })
+  await check('createAction of ordinary amounts is served: its outputs, its fee and its change are stored as they are answered', async () => {
+    const { result, error } = await rpc('createAction', params('createAction', await spend(n += 2, [1000, 2000].map(satoshis => created({ satoshis })))))
+    assert.ok(result, JSON.stringify(error))
+    // 211 bytes at 101 satoshis a thousand: a fee of 22, from a coin of 100,000.
+    assert.deepEqual(result.inputs.map(i => i.sourceSatoshis), [100000])
+    assert.deepEqual(result.outputs.map(o => o.satoshis), [1000, 2000, 96978])
+    const made = await db.prepare('SELECT transaction_id, satoshis FROM transactions WHERE reference = ?').bind(result.reference).first()
+    assert.equal(made.satoshis, -3022)
+    const kept = (await db.prepare('SELECT satoshis FROM outputs WHERE transaction_id = ? ORDER BY vout').bind(made.transaction_id).all()).results
+    assert.deepEqual(kept.map(o => o.satoshis), [1000, 2000, 96978])
+  })
 
   // The outputs of `of` credited to `wallet`.
   const credited = (of, wallet) => db.prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT vout) AS vouts, SUM(satoshis) AS satoshis FROM outputs o JOIN users u USING (user_id) WHERE o.txid = ? AND u.identity_key = ? AND o.spendable = 1 AND o.change = 1').bind(of, wallet.toPublicKey().toString()).first()
