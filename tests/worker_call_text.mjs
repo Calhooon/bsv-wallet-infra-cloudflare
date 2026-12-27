@@ -137,7 +137,8 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     const tx = Buffer.concat([u32(0x01010101), hash(subject), u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(funding), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
     return { tx: tx.toString('hex'), txid: txid(subject) }
   }
-  const paid = outputIndex => ({ outputIndex, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: 'c3VmZml4', senderIdentityKey: key.toPublicKey().toString() } })
+  const sender = key.toPublicKey().toString()
+  const paid = outputIndex => ({ outputIndex, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: 'c3VmZml4', senderIdentityKey: sender } })
   const certificate = n => ({ type: 'a type', serialNumber: `serial ${n}`, certifier: 'a certifier', subject: 'a subject', verifier: 'a verifier', revocationOutpoint: 'an outpoint', signature: 'a signature', fields: [{ fieldName: 'a field', fieldValue: 'a value', masterKey: 'a key' }] })
   const calls = {
     createAction: async n => ({
