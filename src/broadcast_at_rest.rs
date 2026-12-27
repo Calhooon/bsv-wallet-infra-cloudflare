@@ -1,10 +1,12 @@
-//! The monitor's broadcast of a subject whose BEEF rests in R2 (NL-7c).
+//! The broadcast of a subject whose BEEF rests in R2 (NL-7c): the monitor's
+//! send of a stored one, and `internalizeAction`'s of the caller's object,
+//! asked before anything of the payment is written. What either holds of the
+//! BEEF is its 36-byte prefix, whatever its size.
 //!
-//! A payment internalized from bytes at rest (NL-7) whose subject has no
-//! proof of its own and which the network does not know is left to the
-//! monitor: its `proven_tx_reqs` row is `unmined`, and the escalation's
-//! Rebroadcast hands it back to `send_waiting` as `unsent`. Its stored
-//! `input_beef` is the whole AtomicBEEF, in R2 (over the blob store's 4,096
+//! A payment the store holds whose subject has no proof of its own and which
+//! the network no longer knows is the monitor's to send: its `proven_tx_reqs`
+//! row is `unmined`, and the escalation's Rebroadcast hands it back to
+//! `send_waiting` as `unsent`. Its stored `input_beef` is the whole AtomicBEEF, in R2 (over the blob store's 4,096
 //! bytes). The monitor used to read it whole, parse it, merge the raw subject
 //! into it, write it again, hex-encode it and post it in a JSON body: on the
 //! 100,000-link payment of 6.2 MB, a peak far over an isolate
@@ -24,7 +26,7 @@
 //! goes to ARC. Any other stored shape (the `createAction` ancestors, which
 //! must be merged; an object of another subject) takes the route it took.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 
 use crate::services::{BroadcastError, BroadcastResult};
@@ -43,7 +45,7 @@ pub fn atomic_subject(prefix: &[u8]) -> Option<String> {
     Some(hex::encode(txid))
 }
 
-/// A stored BEEF the monitor posts without reading it: its size, its first
+/// A stored BEEF posted without reading it: its size, its first
 /// bytes, and a fresh body from an offset.
 pub trait StoredBeef {
     /// What a broadcaster posts: a JS stream in the Worker.
@@ -103,6 +105,9 @@ pub struct R2Stored<'a> {
     bucket: &'a worker::Bucket,
     key: String,
     etag: RefCell<Option<String>>,
+    /// The size of an object whose head was read already.
+    size: Option<u64>,
+    handed: Cell<bool>,
 }
 
 impl<'a> R2Stored<'a> {
@@ -111,7 +116,26 @@ impl<'a> R2Stored<'a> {
             bucket,
             key,
             etag: RefCell::new(None),
+            size: None,
+            handed: Cell::new(false),
         }
+    }
+
+    /// The upload `etag` at `key`, of `size` bytes, its head read and held
+    /// already (`crate::beef_at_rest::stored`): no other upload is read.
+    pub fn of_upload(bucket: &'a worker::Bucket, key: String, etag: String, size: u64) -> Self {
+        Self {
+            bucket,
+            key,
+            etag: RefCell::new(Some(etag)),
+            size: Some(size),
+            handed: Cell::new(false),
+        }
+    }
+
+    /// Whether a body of the object was opened for a broadcaster's post.
+    pub fn handed_on(&self) -> bool {
+        self.handed.get()
     }
 
     async fn ranged(&self, range: worker::Range) -> Result<worker::Object, String> {
@@ -141,6 +165,9 @@ impl StoredBeef for R2Stored<'_> {
     type Body = wasm_bindgen::JsValue;
 
     async fn size(&self) -> Result<Option<u64>, String> {
+        if self.size.is_some() {
+            return Ok(self.size);
+        }
         let head = self
             .bucket
             .head(&self.key)
@@ -187,8 +214,10 @@ impl StoredBeef for R2Stored<'_> {
                 .map_err(|e| format!("pipeThrough: {e:?}"))?
                 .dyn_into()
                 .map_err(|e| format!("pipeThrough: {e:?}"))?;
-        pipe_through
+        let body = pipe_through
             .call1(&stream, &fixed)
-            .map_err(|e| format!("pipeThrough: {e:?}"))
+            .map_err(|e| format!("pipeThrough: {e:?}"))?;
+        self.handed.set(true);
+        Ok(body)
     }
 }

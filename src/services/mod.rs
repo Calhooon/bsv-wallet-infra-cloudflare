@@ -80,7 +80,7 @@ pub(crate) async fn held_by_a_node<P: ProofService>(
 /// spend or an invalid transaction. One that says only that the inputs are
 /// missing or spent, and names no conflict, is none: a mined transaction has
 /// spent its own.
-fn is_a_verdict(error: &BroadcastError) -> bool {
+pub(crate) fn is_a_verdict(error: &BroadcastError) -> bool {
     let (BroadcastError::DoubleSpend(said) | BroadcastError::InvalidTx(said)) = error else {
         return false;
     };

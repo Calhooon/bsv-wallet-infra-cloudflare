@@ -692,7 +692,13 @@ pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService
 // Main Implementation
 // =============================================================================
 
-impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'a, B> {
+impl<
+        'a,
+        B: crate::services::BroadcastService
+            + crate::services::ProofService
+            + crate::broadcast_at_rest::StreamBroadcast<wasm_bindgen::JsValue>,
+    > StorageD1<'a, B>
+{
     /// Internalize an external transaction — the core payment acceptance flow.
     pub async fn internalize_action(
         &self,
@@ -1924,8 +1930,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             });
         }
 
-        // One it does not is read whole to be sent, as an inline one is in
-        // hand: both are at most the payment figure (`crate::door::payment`).
         let sent = match input_beef {
             // ARC is handed the BEEF behind the AtomicBEEF's prefix, as
             // bytes (`arc_beef_request`, bsv-stack-lean #63); Arcade, EF.
@@ -1935,10 +1939,30 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 reference,
                 caller,
             } => {
-                let bytes = crate::beef_at_rest::read_small(store, reference, caller).await?;
-                self.broadcast.broadcast_beef(&hex::encode(bytes)).await
+                // Posted as it rests, a body stream, under either broadcaster
+                // setting: what the call holds of it does not grow with it.
+                let stored = crate::beef_at_rest::stored(store, reference, caller).await?;
+                let posted =
+                    crate::broadcast_at_rest::post_stored(&stored, self.broadcast, txid).await;
+                match posted {
+                    Ok(Some(sent)) if stored.handed_on() => sent,
+                    // Nothing was handed on: no word is asked of anyone.
+                    Ok(_) => {
+                        return Err(Error::InternalError(format!(
+                            "beefAtRest: the object at {} could not be opened to be sent",
+                            reference.r2_key
+                        )))
+                    }
+                    Err(e) => return Err(Error::InternalError(format!("beefAtRest: {e}"))),
+                }
             }
         };
+        // A payment at rest is credited on the words the monitor's send of one
+        // is taken on (`services::held_by_a_node`): where its own post is
+        // answered with a verdict, the second source's word credits its next
+        // presentation, never this one.
+        let verdict_at_rest = matches!(input_beef, BeefBlob::AtRest { .. })
+            && matches!(&sent, Err(e) if crate::services::is_a_verdict(e));
         // Where the broadcaster gave no word that the network holds the
         // transaction, the second source is asked: known or mined is a take.
         let judged = match &sent {
@@ -1973,6 +1997,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // refuse when the network genuinely doesn't know the
                 // txid; a known/mined tx proceeds as an accepted payment.
                 match self.network_knows_txid(txid).await {
+                    NetworkWord::Knows if verdict_at_rest => PostOutcome::Transient,
                     NetworkWord::Knows => {
                         worker::console_log!(
                             "internalize: ARC said double-spend for {} but the network knows it — treating as accepted",
@@ -1997,6 +2022,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // Same chain-truth gate as the double-spend arm (audit C1 +
                 // review H2).
                 match self.network_knows_txid(txid).await {
+                    NetworkWord::Knows if verdict_at_rest => PostOutcome::Transient,
                     NetworkWord::Knows => {
                         worker::console_log!(
                             "internalize: ARC said invalid-tx for {} but the network knows it — treating as accepted",

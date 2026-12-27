@@ -12,8 +12,11 @@
 //! prefix is read, and when it names the row's subject the BEEF behind it is
 //! handed to the broadcaster as a body stream, one fresh body per endpoint,
 //! never held: measured below through the same path with a broadcaster that
-//! drains each body a chunk at a time as a fetch does. One test function, so
-//! no other test of this binary allocates inside the windows.
+//! drains each body a chunk at a time as a fetch does. The counts are each
+//! thread's own, so no other test of this binary allocates inside a window.
+//! The same post is what `internalizeAction` hands a payment at rest on with:
+//! what it holds is measured at the largest payment the door admits, at a
+//! tenth of it and at the smallest that rests past the D1 line.
 
 mod support;
 
@@ -26,7 +29,7 @@ use rust_wallet_infra::broadcast_at_rest::{
 };
 use rust_wallet_infra::services::{BroadcastError, BroadcastResult};
 use support::beef_chain::{
-    atomic_size, display, heap, mib, subject, ChainSource, Chunked, ISOLATE_BYTES,
+    atomic_size, display, heap, links_over, mib, subject, ChainSource, Chunked, ISOLATE_BYTES,
 };
 
 #[global_allocator]
@@ -49,6 +52,7 @@ struct HostStored {
     n: usize,
     atomic: bool,
     size: u64,
+    chunk: usize,
     bodies: Cell<u32>,
 }
 
@@ -63,6 +67,7 @@ impl HostStored {
             n,
             atomic,
             size,
+            chunk: CHUNK,
             bodies: Cell::new(0),
         }
     }
@@ -109,7 +114,7 @@ impl StoredBeef for HostStored {
             .map_err(|e| e.to_string())?;
         Ok(HostBody(Chunked {
             inner: source,
-            size: CHUNK,
+            size: self.chunk,
         }))
     }
 }
@@ -240,4 +245,60 @@ fn the_monitor_posts_a_subject_at_rest_as_a_stream() {
         0,
         "no body is opened for another subject"
     );
+}
+
+/// What handing on the payment at rest of `n` links holds at its peak, its body
+/// drained 1,024 bytes at a time; and the payment's size.
+fn handing_on_peak(runtime: &tokio::runtime::Runtime, n: usize) -> (usize, u64) {
+    let txid = display(&subject(n).1);
+    let mut stored = HostStored::new(n, true);
+    stored.chunk = 1024;
+    let drain = Drain {
+        endpoints: 1,
+        n,
+        received: RefCell::new(Vec::new()),
+    };
+    let start = heap::start();
+    let outcome = runtime.block_on(post_stored(&stored, &drain, &txid));
+    let peak = heap::peak_since(start);
+    assert!(matches!(outcome, Ok(Some(Ok(_)))), "not posted as a stream");
+    assert_eq!(stored.bodies.get(), 1, "one body, opened once");
+    assert_eq!(
+        *drain.received.borrow(),
+        vec![stored.size - ATOMIC_PREFIX_LEN]
+    );
+    (peak, stored.size)
+}
+
+#[test]
+fn what_the_handing_on_holds_does_not_grow_with_the_payment() {
+    /// The stated bound, the drained chunk and the comparison's copy of it
+    /// (1,024 bytes each) included.
+    const HELD: usize = 8 * 1024;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let largest = rust_wallet_infra::door::payment::DEFAULT_MAX_PAYMENT_BYTES;
+    // The runtime's own first use is outside the windows.
+    handing_on_peak(&runtime, 3);
+    let held: Vec<(usize, u64)> = [
+        links_over(largest) - 1,
+        links_over(largest / 10),
+        links_over(4096),
+    ]
+    .into_iter()
+    .map(|n| handing_on_peak(&runtime, n))
+    .collect();
+    for (peak, size) in &held {
+        println!("a payment at rest of {size} bytes: handing it on holds {peak} bytes");
+        assert!(*peak < HELD, "{peak} bytes held for {size}");
+        assert!(
+            peak.abs_diff(held[0].0) <= 64,
+            "{peak} bytes held for {size}, {} for {}",
+            held[0].0,
+            held[0].1
+        );
+    }
+    assert!(held[0].1 <= largest && held[0].1 > largest - 62);
+    assert!(held[1].1 < largest / 9 && held[2].1 < 4096 + 63);
 }
