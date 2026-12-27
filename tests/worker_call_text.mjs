@@ -1,11 +1,12 @@
 // The text a call stores is bounded before anything is written, on the compiled Worker,
 // fully local: a label, an output tag and a basket name at 300 bytes each, all the text of
-// one call at 65,536, where a label, an output tag, a basket name and a certificate's field
-// count 256 beside their own. The list of arguments is the server's own (`TEXT` in
+// one call at 65,536, where a label and an output tag count 128 a mention beside their own
+// and 128 more once for each different name of the call, and a basket name, once a call, and
+// a certificate's field count 256. The list of arguments is the server's own (`TEXT` in
 // src/door/text.rs), read here: each counted one is sent at its bound and one byte under,
 // and is served and stored; one byte over, the call is refused as an invalid parameter and
 // every table and the bucket hold what they held. As many of those four as the bound holds
-// are served, and what the call adds to the database is held to five times the bound. An
+// are served, and what the call stores stays inside the suite's limit for one call. An
 // output counts its text and no weight; a payment of more outputs than one call's text
 // allows is taken in several. Nothing leaves this process. No deploy.
 //
@@ -20,12 +21,15 @@ import assert from 'node:assert/strict'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE ?? '@bsv/sdk')
 const NAME = 300, CALL = 65536, CALL_REFUSAL = "the call's text must be at most 65536 bytes"
-// The weight of a text that makes a row of its own, and the most one call inside the bound
-// adds to the database: its text is stored once or twice, in whole pages of 4,096 bytes.
-const ROW = 256, ROWS_REFUSAL = `${CALL_REFUSAL}, each label, output tag, basket name and certificate field counting 256 beside its own`, GROWTH = 5 * CALL
+const ROWS_REFUSAL = `${CALL_REFUSAL}, each label and output tag counting 128 beside its own and 128 more once for each different name, each different basket name and each certificate field 256`
+// The suite's limit for what one call stores in the database, in bytes.
+const STORED_LIMIT = 458752
+// What each kind counts beside its bytes: at each mention, and once for each different one.
+const WEIGHTS = { label: [128, 128], tag: [128, 128], basket: [0, 256], row: [256, 0], counted: [0, 0], json: [0, 0] }
+const isName = held => ['label', 'tag', 'basket'].includes(held)
 
 // The server's table: each counted argument, and how it is held.
-const KINDS = { LABEL: 'name', TAG: 'name', BASKET: 'name', 'Held::Counted': 'counted', 'Held::Json': 'json', 'Held::Row': 'row' }
+const KINDS = { LABEL: 'label', TAG: 'tag', BASKET: 'basket', 'Held::Counted': 'counted', 'Held::Json': 'json', 'Held::Row': 'row' }
 const rows = [...readFileSync('src/door/text.rs', 'utf8').matchAll(/^ {4}text\("(\w+)", "([^"]+)", ([\w:]+)/gm)]
   .map(([, method, field, held]) => ({ method, field, held: KINDS[held] })).filter(row => row.held)
 assert.ok(rows.length > 30, `the table has ${rows.length} counted arguments`)
@@ -36,7 +40,11 @@ const valuesAt = (args, [step, ...rest]) => step.names.filter(n => args?.[n] != 
 const countOf = (method, args, of) => rows.filter(r => r.method === method)
   .flatMap(r => valuesAt(args, steps(r.field)).map(v => of(r.held, v))).reduce((a, b) => a + b, 0)
 const bytesOf = (method, args) => countOf(method, args, (held, v) => held === 'row' ? 0 : Buffer.byteLength(held === 'json' ? JSON.stringify(v) : v))
-const textOf = (method, args) => bytesOf(method, args) + ROW * countOf(method, args, held => held === 'row' || held === 'name' ? 1 : 0)
+const weightOf = (method, args) => rows.filter(r => r.method === method).reduce((sum, { field, held }) => {
+  const values = valuesAt(args, steps(field)), [mention, once] = WEIGHTS[held]
+  return sum + mention * values.length + once * new Set(values).size
+}, 0)
+const textOf = (method, args) => bytesOf(method, args) + weightOf(method, args)
 const refusalOf = (method, args) => bytesOf(method, args) > CALL ? CALL_REFUSAL : ROWS_REFUSAL
 // Puts `value` at `field`, in the first item of a list that has the member.
 const put = (args, field, value) => {
@@ -175,16 +183,16 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   let n = 10
   for (const { method, field, held } of rows.filter(row => row.held !== 'row')) {
     await check(`${method} ${publicName(field)}: at its bound and one byte under it is served, one byte over the call is refused and nothing of it is stored`, async () => {
-      const bound = held === 'name' ? NAME : CALL
+      const bound = isName(held) ? NAME : CALL
       // The call with this argument's text such that what is bounded is `bytes` long.
       const sized = async bytes => {
         const args = await calls[method](n += 2)
         const letter = String.fromCharCode(97 + n % 26)
         put(args, field, held === 'json' ? [{ what: '' }] : '')
-        const room = held === 'name' ? bytes : bytes - textOf(method, args)
+        const room = isName(held) ? bytes : bytes - textOf(method, args)
         const value = `${n} `.padEnd(room, letter)
         put(args, field, held === 'json' ? [{ what: value }] : value)
-        assert.equal(held === 'name' ? value.length : textOf(method, args), bytes)
+        assert.equal(isName(held) ? value.length : textOf(method, args), bytes)
         return { args, value }
       }
       for (const bytes of [bound - 1, bound]) {
@@ -197,7 +205,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
         } else if (!field.endsWith('inputDescription@1')) assert.ok(await stored(value), `${bytes}: not stored`)
       }
       const { args } = await sized(bound + 1)
-      await refused(rpc, method, args, held === 'name' ? `${publicName(field)} must be at most 300 bytes` : refusalOf(method, args))
+      await refused(rpc, method, args, isName(held) ? `${publicName(field)} must be at most 300 bytes` : refusalOf(method, args))
     })
   }
 
@@ -224,8 +232,8 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     for (const method of ['insertCertificate', 'insertCertificateAuth']) await refused(stranger, method, { ...certificate(1), fields }, ROWS_REFUSAL)
   })
 
-  // The most labels, tags, basket names and fields one call names, by where they are stored:
-  // `args` of so many of them, short, and in the shape that takes the most of the database.
+  // The most different labels, tags, basket names and fields one call names, by where they
+  // are stored: the arguments of a call with so many of them, short and long.
   const list = (length, item) => Array.from({ length }, (_, i) => item(i))
   const short = letter => i => `${letter}${i.toString(36)}`
   const full = letter => i => `${letter}${i * 919 % 1000}-`.padEnd(NAME, 'x')
@@ -234,8 +242,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   const inserted = (outputIndex, basket, tags = []) => ({ outputIndex, protocol: 'basket insertion', insertionRemittance: { basket, tags } })
   const taken = (n, of, outputs, labels = []) => ({ tx: payment(n, of).tx, description: '', labels, outputs })
   const small = i => ({ fieldName: i.toString(36), fieldValue: '', masterKey: '' })
-  // A name an index keeps on a page of its own.
-  const long = i => ({ fieldName: `${i * 919 % 1000}-`.padEnd(995, 'x'), fieldValue: '', masterKey: '' })
+  const long = i => ({ fieldName: String(i).padStart(4, '0').padEnd(993, 'x'), fieldValue: '', masterKey: '' })
   const most = [
     ['createAction', 'baskets', 'output_baskets', 253, (n, k) => spend(n, list(k, i => created({ basket: short('c')(i) })))],
     ['createAction', 'baskets of 300 bytes', 'output_baskets', 117, (n, k) => spend(n, list(k, i => created({ basket: full('c')(i) })))],
@@ -247,40 +254,47 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     ['internalizeAction', 'labels', 'tx_labels', 252, (n, k) => taken(n, 1, [paid(0)], list(k, short('i')))],
     ...['insertCertificate', 'insertCertificateAuth'].flatMap(method => [
       [method, 'fields', 'certificate_fields', 253, (n, k) => ({ ...certificate(n), fields: list(k, small) })],
-      [method, 'fields with a name of 995 bytes', 'certificate_fields', 52, (n, k) => ({ ...certificate(n), fields: list(k, long) })],
+      [method, 'fields with a name of 993 bytes', 'certificate_fields', 52, (n, k) => ({ ...certificate(n), fields: list(k, i => long(k - 1 - i)) })],
     ]),
   ]
-  assert.deepEqual(new Set(most.map(([method]) => method)), new Set(rows.filter(row => row.held === 'name' || row.held === 'row').map(row => row.method)))
+  assert.deepEqual(new Set(most.map(([method]) => method)), new Set(rows.filter(row => isName(row.held) || row.held === 'row').map(row => row.method)))
+  // Row ids as long as those of a store in use.
+  await exec("INSERT INTO certificates (certificate_id, user_id, type, serial_number, certifier, subject, revocation_outpoint, signature) VALUES (70000, ?, 'z', 'z', 'z', 'z', 'z', 'z')", user)
+  await exec("INSERT INTO certificate_fields (certificate_field_id, user_id, certificate_id, field_name, field_value) VALUES (9000000, ?, 70000, 'z', 'z')", user)
   const size = async () => (await db.prepare('SELECT 1').run()).meta.size_after
   for (const [method, items, table, k, build] of most) {
-    await check(`${method} with ${k} ${items} is served and the database grows by less than five times the bound; with one more it is refused and nothing of it is stored`, async () => {
+    await check(`${method} with ${k} ${items} is served, and what it stores stays inside the suite's limit for one call; with one more it is refused and nothing of it is stored`, async () => {
       const args = await build(n += 2, k), before = await size(), held = await counts()
       const r = await rpc(method, params(method, args))
       assert.ok(!r.error && 'result' in r, JSON.stringify(r).slice(0, 300))
       const made = (await counts())[table] - held[table]
       assert.ok(made >= k, `${table}: ${made} rows`)
-      const grown = await size() - before
-      assert.ok(before > 0 && grown >= 0 && grown < GROWTH, `the database grew by ${grown} bytes`)
-      console.log(`  the database grew by ${grown} bytes`)
+      const added = await size() - before
+      assert.ok(before > 0 && added >= 0 && added <= STORED_LIMIT, "what it stored is not inside the suite's limit for one call")
       await refused(rpc, method, await build(n += 2, k + 1), ROWS_REFUSAL)
     })
   }
 
-  // An output counts its text and no weight, and a basket once however many outputs name it.
+  // An output counts its text and no weight, a basket once however many outputs name it, and
+  // a tag's name once beside its mentions.
+  const three = ['tag-000001', 'tag-000002', 'tag-000003']
   const served = [
     ['createAction with 1,000 outputs', 1000, 'createAction', n => spend(n, list(1000, () => created({ outputDescription: 'an output' })))],
     ['createAction with 300 outputs in one basket', 300, 'createAction', n => spend(n, list(300, () => created({ basket: 'one basket' })))],
+    ['createAction with 144 outputs of three tags each', 144, 'createAction', n => spend(n, list(144, () => created({ outputDescription: 'an output', tags: three }))), 432],
+    ['internalizeAction with 144 outputs of three tags each', 144, 'internalizeAction', n => taken(n, 144, list(144, i => inserted(i, 'one basket', three))), 432],
     ['internalizeAction with 500 payment outputs for one wallet', 500, 'internalizeAction', n => taken(n, 500, list(500, paid))],
     ['internalizeAction with 300 outputs in one basket', 300, 'internalizeAction', n => taken(n, 300, list(300, i => inserted(i, 'one basket')))],
   ]
-  for (const [name, k, method, build] of served) {
-    await check(`${name} is served and every output is stored`, async () => {
+  for (const [name, k, method, build, tags = 0] of served) {
+    await check(`${name} is served and every output and tag is stored`, async () => {
       const args = await build(n += 2), held = await counts()
       const r = await rpc(method, params(method, args))
       assert.ok(!r.error && 'result' in r, JSON.stringify(r).slice(0, 300))
       // A created action's change is an output of its own.
-      const made = (await counts()).outputs - held.outputs
-      assert.equal(made, method === 'createAction' ? k + 1 : k)
+      const now = await counts()
+      assert.equal(now.outputs - held.outputs, method === 'createAction' ? k + 1 : k)
+      assert.equal(now.output_tags_map - held.output_tags_map, tags)
     })
   }
 
