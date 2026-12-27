@@ -188,14 +188,16 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   }
 
   // A caller the server has not seen: no row of its own is written either.
+  // (Its largest calls are 1.9 MB: a longer one is signed for longer than the local
+  // server keeps an idle connection.)
   const stranger = session(PrivateKey.fromRandom())
   const output = { lockingScript: '51', satoshis: 1000, outputDescription: 'an output' }
   await check('createAction with many labels, each within its own bound and together over the call\'s, is refused and nothing of it is stored', () =>
     refused(stranger, 'createAction', { description: 'an action', labels: Array.from({ length: 219 }, (_, i) => `${i} `.padEnd(300, 'l')), outputs: [output] }, CALL_REFUSAL))
-  await check('createAction with four labels of 1,900,000 bytes is refused and nothing of it is stored', () =>
-    refused(stranger, 'createAction', { description: 'an action', labels: Array.from({ length: 4 }, (_, i) => `${i} `.padEnd(1900000, 'l')), outputs: [output] }, 'labels[] must be at most 300 bytes'))
-  await check('insertCertificate with four fields of 1,900,000 bytes is refused and nothing of it is stored', () =>
-    refused(stranger, 'insertCertificate', { ...certificate(1), fields: Array.from({ length: 4 }, (_, i) => ({ fieldName: `field ${i}`, fieldValue: 'v'.repeat(1900000), masterKey: '' })) }, CALL_REFUSAL))
+  await check('createAction with four labels of 475,000 bytes is refused and nothing of it is stored', () =>
+    refused(stranger, 'createAction', { description: 'an action', labels: Array.from({ length: 4 }, (_, i) => `${i} `.padEnd(475000, 'l')), outputs: [output] }, 'labels[] must be at most 300 bytes'))
+  await check('insertCertificate with four fields of 475,000 bytes is refused and nothing of it is stored', () =>
+    refused(stranger, 'insertCertificate', { ...certificate(1), fields: Array.from({ length: 4 }, (_, i) => ({ fieldName: `field ${i}`, fieldValue: 'v'.repeat(475000), masterKey: '' })) }, CALL_REFUSAL))
   await check('insertCertificate with many small fields together over the call\'s bound is refused and nothing of it is stored', () =>
     refused(stranger, 'insertCertificate', { ...certificate(1), fields: Array.from({ length: 700 }, (_, i) => ({ fieldName: `field ${i}`, fieldValue: 'v'.repeat(90), masterKey: '' })) }, CALL_REFUSAL))
   await check('internalizeAction with many tags together over the call\'s bound is refused and nothing of it is stored', async () => {
