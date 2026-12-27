@@ -70,6 +70,7 @@ holders share follows the rules below. No migration; no wire shape changes.
   row alone.
 - `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have
   their rows.
+
 ## 0.8.6, 2026-12-26: the lock holds serde_json 1.0.157 and ecdsa 0.17.1
 
 - **serde_json 1.0.157**, the requirement and the lock; **ecdsa 0.17.1**, the
