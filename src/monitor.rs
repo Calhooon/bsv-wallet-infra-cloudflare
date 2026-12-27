@@ -627,11 +627,22 @@ pub async fn run_monitor<
 // Task 1: Broadcast unsent/sending transactions
 // =============================================================================
 
+/// The part of a pass in which `send_waiting` may start a send, from the
+/// task's own start; the rest of the pass is its other tasks'.
+const SEND_WAITING_BUDGET_MS: i64 = 90_000;
+
+/// Whether `send_waiting`, begun at `started_ms`, may start a send at
+/// `now_ms`. A send already begun is finished.
+fn send_may_start(started_ms: i64, now_ms: i64) -> bool {
+    now_ms - started_ms < SEND_WAITING_BUDGET_MS
+}
+
 /// A request is taken, and what its transaction's rows held is freed, only
 /// when a node is known to hold it (`services::held_by_a_node`); after any
 /// other answer the request waits for the next pass. The second source is
 /// asked at most once a request sent, so at most 100 times a pass (the
-/// `LIMIT` below).
+/// `LIMIT` below). No send starts once `SEND_WAITING_BUDGET_MS` has gone: a
+/// request not reached is left as it is for the next pass.
 async fn send_waiting<
     B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
     P: ProofService,
@@ -641,6 +652,8 @@ async fn send_waiting<
     broadcast: &B,
     proof_service: &P,
 ) -> Result<(u32, u32, Vec<String>)> {
+    let started_ms = crate::node_word::now_ms();
+
     // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
     // accrue attempts and sink, so a wall of stuck rows can no longer
     // permanently occupy the LIMIT-100 window and starve fresh sends
@@ -662,6 +675,10 @@ async fn send_waiting<
     let mut error_msgs: Vec<String> = Vec::new();
 
     for row in &rows {
+        if !send_may_start(started_ms, crate::node_word::now_ms()) {
+            break;
+        }
+
         let txid = match &row.txid {
             Some(t) if !t.is_empty() => t.clone(),
             _ => continue,
@@ -4419,6 +4436,27 @@ mod tests {
     // =========================================================================
     // send_waiting — SQL query verification tests
     // =========================================================================
+
+    #[test]
+    fn a_send_starts_only_inside_the_first_ninety_seconds_of_the_task() {
+        let started = 1_700_000_000_000;
+        for (gone, may) in [(0, true), (89_999, true), (90_000, false), (900_000, false)] {
+            assert_eq!(send_may_start(started, started + gone), may, "{gone} ms");
+        }
+    }
+
+    #[test]
+    fn a_send_begun_inside_the_budget_is_finished_and_none_starts_after_it() {
+        // Each send takes this long on the test's clock, in milliseconds.
+        for (takes, starts) in [(25_000, 4), (89_999, 2), (90_000, 1), (600_000, 1)] {
+            let (mut clock, mut begun) = (0, 0);
+            while send_may_start(0, clock) {
+                begun += 1;
+                clock += takes;
+            }
+            assert_eq!(begun, starts, "{takes} ms a send");
+        }
+    }
 
     #[test]
     fn test_send_waiting_query_targets_correct_statuses() {

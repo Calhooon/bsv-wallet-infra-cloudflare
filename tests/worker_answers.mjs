@@ -18,12 +18,12 @@ const raw = (prev, script, marker, outputs = 1, value = 1000) => Buffer.concat([
 // A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
 const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
 const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
-const boot = async (bindings, outboundService) => {
+const boot = async (bindings, outboundService, options = {}) => {
   const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'),
     modulesRules: [{ type: 'ESModule', include: ['**/*.js', '**/*.mjs'] }, { type: 'CompiledWasm', include: ['**/*.wasm'] }],
     compatibilityDate: '2024-01-01', host: '127.0.0.1', port: 0,
     bindings: { SERVER_PRIVATE_KEY: PrivateKey.fromRandom().toHex(), MONITOR_TRIGGER_KEY: 'fixture-monitor', ...bindings },
-    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService })
+    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService, ...options })
   const base = await mf.ready
   const db = await mf.getD1Database('DB')
   for (const name of readdirSync('migrations').filter(n => n.endsWith('.sql')).sort()) {
@@ -885,6 +885,81 @@ for (const setting of ['true', 'false']) {
       assert.deepEqual(await send(39, 'down', [400, '258: txn-mempool-conflict'], 'mined'), ['sending', 'doubleSpend', 'sending', null, 0])
     })
   } finally { await q.mf.dispose() }
+}
+// The monitor's send inside its part of the pass, on a clock the test sets: the Worker's clock moves
+// on by what an answer's `fixture-clock-ms` says, so no test waits. The second source, asked once a
+// request sent and not taken, moves it 25 seconds: four sends start inside the 90, at 0, 25, 50 and 75.
+{
+  const clocked = `import worker from './shim.mjs'
+export * from './shim.mjs'
+export default worker
+const Real = Date, send = globalThis.fetch
+let ahead = 0
+globalThis.Date = class extends Real {
+  constructor(...args) { if (args.length) super(...args); else super(Real.now() + ahead) }
+  static now() { return Real.now() + ahead }
+}
+globalThis.fetch = async (...args) => {
+  const response = await send.apply(globalThis, args)
+  ahead += Number(response.headers.get('fixture-clock-ms') ?? 0)
+  return response
+}`
+  const asks = []
+  const m = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test' }, async request => {
+    const url = new URL(request.url)
+    const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } })
+    if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
+    if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
+      const { txids } = JSON.parse(await request.text())
+      asks.push(...txids)
+      return json(txids.map(t => ({ txid: t, error: 'unknown' })), 200, { 'fixture-clock-ms': '25000' })
+    }
+    return new Response('not found', { status: 404 })
+  }, { script: clocked, scriptPath: resolve('build/worker/clocked.mjs') })
+  try {
+    const wait = async (n, attempts, created) => {
+      const s = await m.seed(n, false, 'sending')
+      await m.exec("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, created_at = ? WHERE txid = ?", attempts, created, s.txid)
+      return s.txid
+    }
+    const older = async (from, count) => {
+      const made = []
+      for (let i = 0; i < count; i++) made.push(await wait(from + i, 3, `2026-01-01 00:00:0${i}`))
+      return made
+    }
+    const request = t => m.db.prepare('SELECT status, attempts, history, updated_at FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
+    // One pass: its own answer, and the waiting requests it sent, in order.
+    const pass = async waiting => {
+      asks.length = 0
+      const response = await m.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', m.base), { method: 'POST' })
+      const text = await response.text(); assert.equal(response.status, 200, text)
+      return { ran: JSON.parse(text), sent: asks.filter(t => waiting.includes(t)) }
+    }
+    await check('m1 with more waiting requests than the send\'s 90 seconds hold, the pass runs its later tasks, a proof asked for and an abandoned draft\'s coin freed, and the requests not reached are unchanged', async () => {
+      const waiting = await older(1, 6)
+      const sent = await m.seed(20, false, 'unproven'), draft = await m.seed(21)
+      await m.exec("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?", sent.txid)
+      await m.exec("UPDATE transactions SET updated_at = datetime('now', '-1 hour') WHERE transaction_id = ?", draft.childId)
+      const before = await Promise.all(waiting.map(request))
+      const p = await pass(waiting)
+      assert.deepEqual(p.sent, waiting.slice(0, 4))
+      for (const t of waiting.slice(0, 4)) { const r = await request(t); assert.deepEqual([r.status, r.attempts], ['unsent', 4]) }
+      assert.deepEqual(await Promise.all(waiting.slice(4).map(request)), before.slice(4))
+      assert.ok(asks.includes(sent.txid), 'no proof was asked for'); assert.equal(p.ran.proofs_checked, 1, JSON.stringify(p.ran))
+      assert.equal(p.ran.abandoned_failed, 1, JSON.stringify(p.ran)); assert.equal((await m.row(draft)).tx_status, 'failed')
+      const coin = await m.db.prepare('SELECT o.spendable, o.spent_by FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id WHERE t.reference = ?').bind('parent-21').first()
+      assert.deepEqual(coin, { spendable: 1, spent_by: null })
+      await m.exec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE status = 'unsent'")
+    })
+    await check('m2 over three passes of the send\'s 90 seconds, a request new to each pass is sent first in it, and every request that waited before them is sent', async () => {
+      const waiting = await older(31, 6), made = []
+      const next = async i => { made.push(await wait(41 + i, 0, `2026-01-02 00:00:0${i}`)); return (await pass([...waiting, ...made])).sent }
+      assert.deepEqual(await next(0), [made[0], ...waiting.slice(0, 3)])
+      assert.deepEqual(await next(1), [made[1], made[0], ...waiting.slice(3, 5)])
+      assert.deepEqual(await next(2), [made[2], made[1], made[0], waiting[5]])
+      for (const t of waiting) { const r = await request(t); assert.deepEqual([r.status, r.attempts], ['unsent', 4]) }
+    })
+  } finally { await m.mf.dispose() }
 }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1
