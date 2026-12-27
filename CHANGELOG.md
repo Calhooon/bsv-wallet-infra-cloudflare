@@ -6,8 +6,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
 
 ## 0.8.10, 2026-12-27: what a call stores for its text is bounded
 
-- What one call stores for its text is bounded: each text that makes a row of
-  its own counts a fixed weight beside its bytes, inside the call's 64 KiB.
+- What one call stores for its text is bounded: a label, an output tag, a
+  basket name and a certificate's field each count 256 bytes beside their own,
+  inside the call's 64 KiB.
 - A payment with more outputs for one wallet than one call's text allows is
   presented in several calls; each output is credited once.
 - A call inside the bounds meets what it met before.

@@ -1,9 +1,11 @@
 //! The text a call stores, bounded before anything is written: a label, an
 //! output tag and a basket name each, and all the text of one call together,
-//! with a fixed weight for each row the text makes.
+//! with a fixed weight for each text that makes a row of its own.
 //! [`TEXT`] is the one list of what is counted and what is not; the check
 //! ([`check_text`]) and its tests read it, and every method the server answers
 //! stands in it or in [`STORES_NO_TEXT`].
+
+use std::collections::HashSet;
 
 use serde_json::Value;
 
@@ -16,29 +18,30 @@ use serde_json::Value;
 pub const MAX_NAME_BYTES: u64 = 300;
 
 /// The most bytes of all the text one call stores, together, the weight of
-/// each row it makes ([`ROW_BYTES`]) among them: 64 KiB. This server's own
-/// bound.
+/// each text that makes a row of its own ([`ROW_BYTES`]) among them: 64 KiB.
+/// This server's own bound.
 pub const MAX_CALL_TEXT_BYTES: u64 = 65_536;
 
-/// What a row counts in the call's text beside the bytes of its own text. The
-/// largest row a call makes for one item, a created output, takes about 340
-/// bytes of the database with its index entries and no text of the caller's;
-/// this is that figure rounded up to a power of two.
-pub const ROW_BYTES: u64 = 512;
+/// What a text that makes a row of its own counts beside its bytes: a label,
+/// an output tag, a basket name, a certificate's field. The largest such row, a
+/// label or a tag with the row that maps it, takes about 222 bytes of the
+/// database with its index entries and no text; this is that figure rounded up
+/// to a power of two. An output's row is its transaction's, and counts none.
+pub const ROW_BYTES: u64 = 256;
 
 /// How one argument of a method is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
     /// A name under the wallet interface's type named here: at most
-    /// [`MAX_NAME_BYTES`], and counted in the call's text with the row it
-    /// makes.
+    /// [`MAX_NAME_BYTES`], and counted in the call's text with the weight of
+    /// the row it makes.
     Name(&'static str),
     /// Counted in the call's text; no bound of its own.
     Counted,
     /// JSON kept as it is given: its whole text is counted.
     Json,
-    /// Each item of a list that is stored apart: its weight, [`ROW_BYTES`].
-    /// Its texts are counted in their own lines.
+    /// A certificate's field: its weight, [`ROW_BYTES`]. Its texts are counted
+    /// in their own lines.
     Row,
     /// Not counted, and why.
     Not(&'static str),
@@ -81,7 +84,6 @@ pub const TEXT: &[Text] = &[
     text("createAction", "inputs@2[].outpoint@0", LOOKED_UP),
     text("createAction", "inputs@2[].inputDescription@1", Held::Counted),
     text("createAction", "inputs@2[].unlockingScript@2", SCRIPT),
-    text("createAction", "outputs@3[]", Held::Row),
     text("createAction", "outputs@3[].lockingScript@0", SCRIPT),
     text("createAction", "outputs@3[].outputDescription@2", Held::Counted),
     text("createAction", "outputs@3[].basket@3", BASKET),
@@ -97,7 +99,6 @@ pub const TEXT: &[Text] = &[
 
     text("internalizeAction", "tx@0", PAYMENT),
     text("internalizeAction", "beefAtRest", PAYMENT),
-    text("internalizeAction", "outputs@1[]", Held::Row),
     text("internalizeAction", "outputs@1[].protocol@1", Held::Not("one of two words, or refused")),
     text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationPrefix@0", Held::Counted),
     text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationSuffix@1", Held::Counted),
@@ -134,7 +135,6 @@ pub const TEXT: &[Text] = &[
 
     text("updateTransactionStatusAfterBroadcast", "txid", LOOKED_UP),
     text("updateTransactionStatusAfterBroadcast", "notes", Held::Json),
-    text("updateTransactionStatusAfterBroadcast", "notes[]", Held::Row),
 ];
 
 /// The methods that store no text of a caller's: they read, or they write a
@@ -183,7 +183,7 @@ fn split_list(step: &str) -> (&str, bool) {
 }
 
 /// Hands `found` every value of `args` at `path`, whichever way it is written.
-fn visit(args: &Value, path: &str, found: &mut dyn FnMut(&Value)) {
+fn visit<'a>(args: &'a Value, path: &str, found: &mut dyn FnMut(&'a Value)) {
     let (step, rest) = match path.split_once('.') {
         Some((step, rest)) => (step, Some(rest)),
         None => (path, None),
@@ -193,11 +193,11 @@ fn visit(args: &Value, path: &str, found: &mut dyn FnMut(&Value)) {
         Some((names, place)) => (names, place.parse::<usize>().ok()),
         None => (member, None),
     };
-    let mut enter = |value: &Value| match rest {
+    let mut enter = |value: &'a Value| match rest {
         Some(rest) => visit(value, rest, found),
         None => found(value),
     };
-    let mut each = |value: &Value| match value {
+    let mut each = |value: &'a Value| match value {
         Value::Array(items) if list => items.iter().for_each(&mut enter),
         _ if list => {}
         _ => enter(value),
@@ -218,13 +218,15 @@ fn visit(args: &Value, path: &str, found: &mut dyn FnMut(&Value)) {
 
 /// Holds the text `method` would store of `params` to the two bounds. The
 /// refusal's text names the argument, or the call's text, and the bound; where
-/// the text alone is inside the bound, the weight of a row too.
+/// the text alone is inside the bound, what counts the weight too.
 ///
 /// An argument of another form than the method reads is passed over here: the
 /// method's own reading refuses it.
 pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
     let mut text = 0u64;
     let mut rows = 0u64;
+    // A basket makes one row however many outputs name it.
+    let mut baskets = HashSet::new();
     for row in TEXT.iter().filter(|row| row.method == method) {
         let mut over = false;
         let args = crate::dispatch::text_args(method, params);
@@ -235,10 +237,11 @@ pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
                 text = text.saturating_add(super::bounds::json_len(value));
             }),
             Held::Name(_) | Held::Counted => visit(args, row.field, &mut |value| {
-                let bytes = value.as_str().map_or(0, |s| s.len() as u64);
+                let Some(given) = value.as_str() else { return };
+                let bytes = given.len() as u64;
                 if matches!(row.held, Held::Name(_)) {
                     over |= bytes > MAX_NAME_BYTES;
-                    rows += u64::from(value.is_string());
+                    rows += u64::from(row.held != BASKET || baskets.insert(given));
                 }
                 text = text.saturating_add(bytes);
             }),
@@ -258,7 +261,8 @@ pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
     if text.saturating_add(rows.saturating_mul(ROW_BYTES)) > MAX_CALL_TEXT_BYTES {
         return Err(format!(
             "the call's text must be at most {MAX_CALL_TEXT_BYTES} bytes, \
-             each item stored as a row counting {ROW_BYTES}"
+             each label, output tag, basket name and certificate field \
+             counting {ROW_BYTES} beside its own"
         ));
     }
     Ok(())
@@ -271,18 +275,15 @@ mod tests {
     use serde_json::json;
 
     const TOTAL_TEXT: &str = "the call's text must be at most 65536 bytes";
-    const TOTAL_WITH_ROWS: &str =
-        "the call's text must be at most 65536 bytes, each item stored as a row counting 512";
+    const TOTAL_WITH_ROWS: &str = "the call's text must be at most 65536 bytes, each label, \
+        output tag, basket name and certificate field counting 256 beside its own";
 
-    /// The rows a call with one value at `row` and nothing else makes: one for
-    /// each list item stored apart on the way to it.
+    /// The weights a call with one value at `row` and nothing else counts: one
+    /// where the value is in a certificate's field.
     fn rows_to(row: &Text) -> u64 {
         TEXT.iter()
             .filter(|item| item.method == row.method && item.held == Held::Row)
-            .filter(|item| {
-                row.field.starts_with(item.field)
-                    || item.field.strip_suffix("[]") == Some(row.field)
-            })
+            .filter(|item| row.field.starts_with(item.field))
             .count() as u64
     }
 
@@ -413,17 +414,17 @@ mod tests {
     fn many_small_texts_are_held_together() {
         let labels =
             |n: usize| json!([{}, { "description": "", "labels": vec!["l".repeat(256); n] }]);
-        assert_eq!(check_text("createAction", &labels(85)), Ok(()));
+        assert_eq!(check_text("createAction", &labels(128)), Ok(()));
         assert_eq!(
-            check_text("createAction", &labels(86)),
+            check_text("createAction", &labels(129)),
             Err(TOTAL_WITH_ROWS.to_string())
         );
         assert_eq!(
             check_text("createAction", &labels(257)),
             Err(TOTAL_TEXT.to_string())
         );
-        // Across arguments: 65,536 bytes with the five rows (the label, the
-        // output, its basket and its two tags), and one more in another argument.
+        // Across arguments: 65,536 bytes with four weights (the label, the
+        // basket and the two tags), and one more in another argument.
         let call = |description: &str| {
             json!([{}, {
                 "description": description,
@@ -433,7 +434,7 @@ mod tests {
                     "lockingScript": "00".repeat(100_000),
                     "outputDescription": "o".repeat(20_000),
                     "basket": "b".repeat(300),
-                    "customInstructions": "c".repeat(34_336 - 5 * 512),
+                    "customInstructions": "c".repeat(34_336 - 4 * 256),
                     "tags": ["t".repeat(300), "u".repeat(300)],
                 }],
             }])
@@ -445,23 +446,22 @@ mod tests {
         );
     }
 
-    /// Every list whose items are stored apart, in every form: as many items
-    /// with no text as the bound holds, and one more.
+    /// A certificate's fields, in every form: as many with no text as the
+    /// bound holds, and one more.
     #[test]
-    fn each_item_stored_apart_counts_its_weight() {
+    fn each_certificate_field_counts_its_weight() {
         let mut lists = 0;
         for item in TEXT.iter().filter(|row| row.held == Held::Row) {
             lists += 1;
-            // A note's own JSON is counted beside its weight.
-            let (held, most) = match item.method {
-                "updateTransactionStatusAfterBroadcast" => (Held::Json, 127),
-                _ => (Held::Row, 128),
-            };
-            let list = text(item.method, item.field.strip_suffix("[]").unwrap(), held);
-            for params in forms(&list, &json!(vec![json!({}); most])) {
+            let list = text(
+                item.method,
+                item.field.strip_suffix("[]").unwrap(),
+                Held::Row,
+            );
+            for params in forms(&list, &json!(vec![json!({}); 256])) {
                 assert_eq!(check_text(item.method, &params), Ok(()), "{item:?}");
             }
-            for params in forms(&list, &json!(vec![json!({}); most + 1])) {
+            for params in forms(&list, &json!(vec![json!({}); 257])) {
                 assert_eq!(
                     check_text(item.method, &params),
                     Err(TOTAL_WITH_ROWS.to_string()),
@@ -469,26 +469,82 @@ mod tests {
                 );
             }
         }
-        assert_eq!(lists, 5);
+        assert_eq!(lists, 2);
     }
 
     #[test]
     fn a_name_counts_the_row_it_makes_and_an_absent_one_none() {
         let labels = |n: usize| json!([{}, { "labels": vec![""; n] }]);
-        assert_eq!(check_text("createAction", &labels(128)), Ok(()));
+        assert_eq!(check_text("createAction", &labels(256)), Ok(()));
         assert_eq!(
-            check_text("createAction", &labels(129)),
+            check_text("createAction", &labels(257)),
             Err(TOTAL_WITH_ROWS.to_string())
         );
-        let baskets = |n: usize, basket: Value| json!([{}, { "outputs": vec![json!({ "basket": basket }); n] }]);
+        // The same tag on many outputs is a row for each of them.
+        let tagged = |n: usize| json!([{}, { "outputs": vec![json!({ "tags": [""] }); n] }]);
+        assert_eq!(check_text("createAction", &tagged(256)), Ok(()));
         assert_eq!(
-            check_text("createAction", &baskets(128, Value::Null)),
+            check_text("createAction", &tagged(257)),
+            Err(TOTAL_WITH_ROWS.to_string())
+        );
+        let absent = json!([{}, { "outputs": vec![json!({ "basket": null }); 1_000] }]);
+        assert_eq!(check_text("createAction", &absent), Ok(()));
+    }
+
+    #[test]
+    fn a_basket_counts_once_however_many_outputs_name_it() {
+        let call = |method: &str, names: Vec<String>| {
+            let outputs: Vec<Value> = names
+                .iter()
+                .map(|name| match method {
+                    "createAction" => json!({ "basket": name }),
+                    _ => json!({ "insertionRemittance": { "basket": name } }),
+                })
+                .collect();
+            check_text(method, &json!([{}, { "outputs": outputs }]))
+        };
+        let apart = |n: usize| (0..n).map(|i| format!("{i:03}")).collect::<Vec<_>>();
+        for method in ["createAction", "internalizeAction"] {
+            assert_eq!(call(method, vec!["default".to_string(); 1_000]), Ok(()));
+            assert_eq!(call(method, apart(253)), Ok(()));
+            assert_eq!(call(method, apart(254)), Err(TOTAL_WITH_ROWS.to_string()));
+        }
+    }
+
+    #[test]
+    fn an_output_counts_its_text_and_no_weight() {
+        let create = |n: usize, description: &str| {
+            let output = json!({
+                "lockingScript": "51", "satoshis": 1, "outputDescription": description,
+            });
+            json!([{}, { "description": "", "outputs": vec![output; n] }])
+        };
+        assert_eq!(
+            check_text("createAction", &create(1_000, "an output")),
             Ok(())
         );
-        assert_eq!(check_text("createAction", &baskets(64, json!(""))), Ok(()));
         assert_eq!(
-            check_text("createAction", &baskets(65, json!(""))),
-            Err(TOTAL_WITH_ROWS.to_string())
+            check_text("createAction", &create(1_024, &"o".repeat(64))),
+            Ok(())
+        );
+        assert_eq!(
+            check_text("createAction", &create(1_025, &"o".repeat(64))),
+            Err(TOTAL_TEXT.to_string())
+        );
+        // A remittance of 82 bytes: two of 8 and an identity key's 66.
+        let pay = |n: usize| {
+            let output = json!({ "outputIndex": 0, "protocol": "wallet payment", "paymentRemittance": {
+                "derivationPrefix": "cHJlZml4", "derivationSuffix": "c3VmZml4",
+                "senderIdentityKey": "0".repeat(66),
+            }});
+            json!([{}, { "description": "", "outputs": vec![output; n] }])
+        };
+        for n in [500, 799] {
+            assert_eq!(check_text("internalizeAction", &pay(n)), Ok(()));
+        }
+        assert_eq!(
+            check_text("internalizeAction", &pay(800)),
+            Err(TOTAL_TEXT.to_string())
         );
     }
 
@@ -501,8 +557,8 @@ mod tests {
             json!([{}, { "type": "t", "serialNumber": "s", "fields": fields }])
         };
         for method in ["insertCertificate", "insertCertificateAuth"] {
-            assert_eq!(check_text(method, &fields(127)), Ok(()));
-            for n in [128, 10_000] {
+            assert_eq!(check_text(method, &fields(254)), Ok(()));
+            for n in [255, 10_000] {
                 assert_eq!(
                     check_text(method, &fields(n)),
                     Err(TOTAL_WITH_ROWS.to_string())

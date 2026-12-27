@@ -42,9 +42,10 @@ list limits of 1,000, a caller's BEEF measured before it is parsed (one over
 the parse's budget, 24 MiB of heap, answered `-32602` as too large to process;
 `door::beef_measure`), the text a call stores (a label, an output tag and a
 basket name at 300 bytes each, the wallet interface's own bound; all the text
-of one call at 64 KiB, where each output, label, tag, basket name, certificate
-field and note counts 512 bytes beside its text; a call over either refused
-whole, `-32602`, before anything of it is stored; `door::text`), and two rate limits counted by the platform's
+of one call at 64 KiB, where a label, an output tag, a basket name and a
+certificate's field each count 256 bytes beside their own, a basket once
+however many outputs name it; a call over either refused whole, `-32602`,
+before anything of it is stored; `door::text`), and two rate limits counted by the platform's
 rate-limit bindings, 300 a minute per address before authentication and
 1,000 a minute per identity after it (429 with the draft-8 `RateLimit`
 headers). The bindings are approximate by the platform's own design: each
