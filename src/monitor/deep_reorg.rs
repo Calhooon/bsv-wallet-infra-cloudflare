@@ -77,17 +77,22 @@ const DEEP_PAIRS_RANGE_SQL: &str = "SELECT height, block_hash, merkle_root, COUN
      GROUP BY height, block_hash, merkle_root \
      ORDER BY height ASC, block_hash ASC, merkle_root ASC";
 
-/// A few member paths — only read when the group has no stored root.
-const DEEP_PAIR_SAMPLE_SQL: &str = "SELECT proven_tx_id, txid, hex(merkle_path) AS merkle_path \
+/// A few members, whose paths are read one at a time (`PATH_SQL`) — only read
+/// when the group has no stored root.
+pub(crate) const DEEP_PAIR_SAMPLE_SQL: &str = "SELECT proven_tx_id, txid \
      FROM proven_txs \
      WHERE height = ? AND block_hash = ? AND merkle_root = ? \
      ORDER BY proven_tx_id ASC LIMIT 3";
 
 /// Every member of an ORPHAN group (ids only — the repair re-proves each).
-const DEEP_PAIR_ROWS_SQL: &str = "SELECT proven_tx_id, txid, NULL AS merkle_path \
+const DEEP_PAIR_ROWS_SQL: &str = "SELECT proven_tx_id, txid \
      FROM proven_txs \
      WHERE height = ? AND block_hash = ? AND merkle_root = ? \
      ORDER BY proven_tx_id ASC";
+
+/// One stored proof's path, read when that proof is judged. Binds: proven_tx_id.
+pub(crate) const PATH_SQL: &str =
+    "SELECT hex(merkle_path) AS merkle_path FROM proven_txs WHERE proven_tx_id = ?";
 
 // =============================================================================
 // Pure parts (unit-tested)
@@ -379,6 +384,10 @@ struct PairRow {
 struct PairMemberRow {
     proven_tx_id: Option<f64>,
     txid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathRow {
     merkle_path: Option<String>,
 }
 
@@ -516,8 +525,12 @@ async fn sweep_pairs<P: ProofService, H: HeaderService>(
         let root = if !pair.merkle_root.is_empty() {
             Some(pair.merkle_root.clone())
         } else {
-            match pair_members(db, DEEP_PAIR_SAMPLE_SQL, pair).await {
-                Ok(sample) => first_member_root(blobs, &sample).await,
+            let root = match pair_members(db, DEEP_PAIR_SAMPLE_SQL, pair).await {
+                Ok(sample) => first_member_root(db, blobs, &sample).await,
+                Err(e) => Err(e),
+            };
+            match root {
+                Ok(root) => root,
                 Err(e) => {
                     out.errors
                         .push(format!("pair sample h={}: {e}", pair.height));
@@ -603,12 +616,18 @@ async fn pair_members(
         .map_err(|e| e.to_string())
 }
 
-async fn member_path(blobs: &Bucket, m: &PairMemberRow) -> Option<Vec<u8>> {
-    let id = m.proven_tx_id? as i64;
-    stored_path(blobs, id, m.merkle_path.as_deref())
+/// The D1 column of one stored proof's path, as hex. `Err` when the column was
+/// not read.
+pub(crate) async fn path_column(
+    db: &D1Database,
+    id: i64,
+) -> std::result::Result<Option<String>, String> {
+    let row: Option<PathRow> = Query::new(PATH_SQL)
+        .bind(id)
+        .fetch_optional(db)
         .await
-        .ok()
-        .flatten()
+        .map_err(|e| e.to_string())?;
+    Ok(row.and_then(|r| r.merkle_path))
 }
 
 /// A proven_txs row's stored merkle path: the D1 column (read as `hex()`),
@@ -628,16 +647,27 @@ pub(crate) async fn stored_path(
         .map_err(|e| e.to_string())
 }
 
-async fn first_member_root(blobs: &Bucket, members: &[PairMemberRow]) -> Option<String> {
+/// The root of the first member whose stored path proves its txid. `Err` when a
+/// member's D1 column was not read: no evidence either way.
+async fn first_member_root(
+    db: &D1Database,
+    blobs: &Bucket,
+    members: &[PairMemberRow],
+) -> std::result::Result<Option<String>, String> {
     for m in members {
-        let (Some(txid), Some(path)) = (m.txid.as_deref(), member_path(blobs, m).await) else {
+        let (Some(txid), Some(id)) = (m.txid.as_deref(), m.proven_tx_id) else {
+            continue;
+        };
+        let id = id as i64;
+        let column = path_column(db, id).await?;
+        let Ok(Some(path)) = stored_path(blobs, id, column.as_deref()).await else {
             continue;
         };
         if let Ok(f) = path_facts(&path, txid) {
-            return Some(f.root);
+            return Ok(Some(f.root));
         }
     }
-    None
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]

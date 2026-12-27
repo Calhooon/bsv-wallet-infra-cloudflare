@@ -4,6 +4,13 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.9, 2026-12-27: a pass's reads are bounded whatever a request holds
+
+- The monitor's reads of many requests return ids and fixed-size fields; a
+  request's bytes are read one request at a time, when it is acted on, so a
+  pass's read is bounded whatever a request holds.
+- A caller meets what it met before.
+
 ## 0.8.8, 2026-12-27: the monitor's send ends inside its period
 
 - **The monitor's send starts no request once 90 seconds of its task have

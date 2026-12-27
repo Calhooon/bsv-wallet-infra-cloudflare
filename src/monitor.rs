@@ -372,14 +372,14 @@ fn parse_tsc_proof_response(text: &str) -> std::result::Result<Option<WocTscProo
 // D1 row types
 // =============================================================================
 
+/// One request of a pass's page: its id and fixed-size fields. A page holds no
+/// bytes of a request; they are read one request at a time, by id, when that
+/// request is acted on (`SEND_REQ_SQL`, `read_raw_tx`, `COMPACT_BEEF_SQL`).
 #[derive(Debug, Deserialize)]
-struct PendingProofRow {
+struct PageRow {
     proven_tx_req_id: Option<f64>,
     txid: Option<String>,
-    #[allow(dead_code)]
-    status: Option<String>,
     attempts: Option<f64>,
-    raw_tx: Option<String>, // hex from hex(raw_tx)
 }
 
 #[allow(dead_code)]
@@ -404,6 +404,8 @@ struct OrphanLinkRow {
     txid: Option<String>,
 }
 
+/// One request's stored transaction (`RAW_TX_SQL`).
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct UnfailRow {
     proven_tx_req_id: Option<f64>,
@@ -425,7 +427,7 @@ struct AffectedProofRow {
     height: Option<f64>,
 }
 
-/// Row type for send_waiting: unsent/sending proven_tx_reqs needing broadcast.
+/// One waiting request as `send_waiting` sends it (`SEND_REQ_SQL`).
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct UnsentTxRow {
@@ -646,10 +648,31 @@ fn send_may_start(started_ms: i64, now_ms: i64) -> bool {
 /// an attempt wherever the store takes that write, and a request put back
 /// among them keeps its attempts (`PUT_BACK_SQL`), so a request sent again and
 /// again sinks behind the rest.
-const WAITING_SQL: &str = "SELECT proven_tx_req_id, txid, status, attempts, \
-     hex(raw_tx) AS raw_tx, batch, hex(input_beef) AS input_beef \
+const WAITING_SQL: &str = "SELECT proven_tx_req_id, txid, attempts \
      FROM proven_tx_reqs WHERE status IN ('unsent', 'sending') \
      ORDER BY attempts ASC, created_at ASC LIMIT 100";
+
+/// One waiting request with its bytes, read when it is sent.
+/// Binds: proven_tx_req_id.
+const SEND_REQ_SQL: &str = "SELECT proven_tx_req_id, txid, status, attempts, \
+     hex(raw_tx) AS raw_tx, batch, hex(input_beef) AS input_beef \
+     FROM proven_tx_reqs WHERE proven_tx_req_id = ?";
+
+/// One request's stored transaction, read when that request is acted on.
+/// Binds: proven_tx_req_id.
+const RAW_TX_SQL: &str = "SELECT proven_tx_req_id, txid, hex(raw_tx) AS raw_tx \
+     FROM proven_tx_reqs WHERE proven_tx_req_id = ?";
+
+/// The stored transaction of one request, as hex. A request no longer held is
+/// an error: nothing is written for it.
+async fn read_raw_tx(db: &D1Database, req_id: i64) -> Result<Option<String>> {
+    let row: UnfailRow = Query::new(RAW_TX_SQL)
+        .bind(req_id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| Error::from(format!("req {req_id}: its raw_tx not read: {e}")))?;
+    Ok(row.raw_tx)
+}
 
 /// Puts a request the network does not know back among the waiting ones, with
 /// the attempts it has: it has been tried, and goes behind one tried less.
@@ -714,7 +737,7 @@ async fn send_waiting<
 ) -> Result<(u32, u32, Vec<String>)> {
     let started_ms = crate::node_word::now_ms();
 
-    let rows: Vec<UnsentTxRow> = Query::new(WAITING_SQL)
+    let page: Vec<PageRow> = Query::new(WAITING_SQL)
         .fetch_all(db)
         .await
         .map_err(|e| Error::from(e.to_string()))?;
@@ -723,20 +746,31 @@ async fn send_waiting<
     let mut errors = 0u32;
     let mut error_msgs: Vec<String> = Vec::new();
 
-    for row in &rows {
+    for waiting in &page {
         if !send_may_start(started_ms, crate::node_word::now_ms()) {
             break;
         }
 
-        let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
-        let txid = match &row.txid {
+        let req_id = waiting.proven_tx_req_id.unwrap_or(0.0) as i64;
+        let txid = match &waiting.txid {
             Some(t) if !t.is_empty() => t.clone(),
             _ => {
                 count_attempt(db, req_id, &mut error_msgs).await;
                 continue;
             }
         };
-        let attempts = row.attempts.unwrap_or(0.0) as i64;
+        let attempts = waiting.attempts.unwrap_or(0.0) as i64;
+
+        let row: UnsentTxRow = match Query::new(SEND_REQ_SQL).bind(req_id).fetch_one(db).await {
+            Ok(row) => row,
+            Err(e) => {
+                // Its bytes are not read: the row waits for the next pass,
+                // its attempt counted, and the task goes on.
+                count_attempt(db, req_id, &mut error_msgs).await;
+                error_msgs.push(format!("{}: its request not read: {}", txid, e));
+                continue;
+            }
+        };
 
         // Broadcast the SUBJECT TX with its ancestry: stored input_beef is
         // ancestors-only (build_input_beef), so it MUST be merged with raw_tx
@@ -911,6 +945,26 @@ async fn send_waiting<
 // Task 2: Check for proofs (proof-only, no broadcasting)
 // =============================================================================
 
+/// The requests of a pass whose proofs are asked for.
+///
+/// LIMIT 50: paced at 1000ms per get_proof (~1/sec, safely under
+/// WoC free-tier 3/sec cap). Per-cycle budget: 50 × ~1.5s ≈ 75s —
+/// about 25% of the 5-min cron spacing so cycles never overlap.
+/// Throughput: 50 × 288 = 14,400 txs/day — 40% above the 10k target
+/// so bursts don't starve zombies. WoC calls/day: ~29k (29% of
+/// 100k free-tier cap). Plenty of headroom.
+///
+/// Ordering: `attempts ASC` prioritizes fresh arrivals over retries,
+/// so a newly-broadcast tx gets its proof fetched before we waste
+/// budget on zombies. Zombies are handled separately by the
+/// `invalidate_stale_unmined` sweep below — pure SQL, no WoC calls,
+/// runs before every proof-fetch cycle.
+const PROOF_PAGE_SQL: &str = "SELECT proven_tx_req_id, txid, attempts \
+     FROM proven_tx_reqs \
+     WHERE status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg') \
+     ORDER BY attempts ASC, created_at DESC \
+     LIMIT 50";
+
 async fn check_for_proofs<P: ProofService, H: HeaderService>(
     db: &D1Database,
     blobs: &worker::Bucket,
@@ -976,35 +1030,17 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
         }
     }
 
-    let rows: Vec<PendingProofRow> = Query::new(
-        // LIMIT 50: paced at 1000ms per get_proof (~1/sec, safely under
-        // WoC free-tier 3/sec cap). Per-cycle budget: 50 × ~1.5s ≈ 75s —
-        // about 25% of the 5-min cron spacing so cycles never overlap.
-        // Throughput: 50 × 288 = 14,400 txs/day — 40% above the 10k target
-        // so bursts don't starve zombies. WoC calls/day: ~29k (29% of
-        // 100k free-tier cap). Plenty of headroom.
-        //
-        // Ordering: `attempts ASC` prioritizes fresh arrivals over retries,
-        // so a newly-broadcast tx gets its proof fetched before we waste
-        // budget on zombies. Zombies are handled separately by the
-        // `invalidate_stale_unmined` sweep below — pure SQL, no WoC calls,
-        // runs before every proof-fetch cycle.
-        "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx \
-         FROM proven_tx_reqs \
-         WHERE status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg') \
-         ORDER BY attempts ASC, created_at DESC \
-         LIMIT 50",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| Error::from(e.to_string()))?;
+    let page: Vec<PageRow> = Query::new(PROOF_PAGE_SQL)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
 
     let mut found = 0u32;
     let mut checked = 0u32;
     let mut proof_errors: Vec<String> = Vec::new();
 
     // Collect all valid txids for batch triage
-    let all_txids: Vec<String> = rows
+    let all_txids: Vec<String> = page
         .iter()
         .filter_map(|r| r.txid.as_ref().filter(|t| !t.is_empty()).cloned())
         .collect();
@@ -1070,7 +1106,7 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
 
     let mut escalations_left: usize = ESCALATION_BUDGET_PER_RUN;
 
-    for row in &rows {
+    for row in &page {
         let txid = match &row.txid {
             Some(t) if !t.is_empty() => t.clone(),
             _ => continue,
@@ -1085,11 +1121,24 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
             None => TriageStatus::Unavailable,
         };
 
+        // The one request's bytes: where they are not read, the request is
+        // left as it is for the next pass and the task goes on.
+        let raw_tx = match read_raw_tx(db, req_id).await {
+            Ok(raw_tx) => raw_tx,
+            Err(e) => {
+                console_error!("check_for_proofs: {}: {}", txid, e);
+                if proof_errors.len() < 3 {
+                    proof_errors.push(format!("raw_tx({}):{}", &txid[..8.min(txid.len())], e));
+                }
+                continue;
+            }
+        };
+
         // Corruption check (TS TaskCheckForProofs.ts:139-151 parity): a
         // raw_tx that doesn't hash to its txid is a positive local invalid
         // signal — and it would poison proven_txs.raw_tx / BEEF rebuilds if
         // a (txid-keyed) proof were stored over it.
-        if let Some(false) = raw_tx_matches_txid(&row.raw_tx, &txid) {
+        if let Some(false) = raw_tx_matches_txid(&raw_tx, &txid) {
             console_error!(
                 "check_for_proofs: raw_tx does not hash to txid {} — corruption, marking invalid",
                 txid
@@ -1138,7 +1187,7 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
                     let _ = increment_attempts(db, req_id, attempts).await;
                 }
                 escalations_left = escalations_left.saturating_sub(1);
-                match escalate_unknown_req(db, proof_service, req_id, &txid, &row.raw_tx).await {
+                match escalate_unknown_req(db, proof_service, req_id, &txid, &raw_tx).await {
                     Ok(v) => console_log!("escalation({}): {:?}", &txid[..8.min(txid.len())], v),
                     Err(e) => {
                         console_error!("escalation({}) failed: {}", txid, e);
@@ -1181,16 +1230,8 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
                 }
                 // Proof found — store it (store-time root gate may refuse it;
                 // the req stays pending and is re-fetched next cycle).
-                match store_proof_result(
-                    db,
-                    blobs,
-                    headers,
-                    &txid,
-                    req_id,
-                    &row.raw_tx,
-                    &proof_result,
-                )
-                .await
+                match store_proof_result(db, blobs, headers, &txid, req_id, &raw_tx, &proof_result)
+                    .await
                 {
                     Err(e) => {
                         console_error!("store_proof({}) failed: {}", txid, e);
@@ -1970,10 +2011,9 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
 // Task 5: Compact stale BEEF blobs
 // =============================================================================
 
-/// Row type for compaction query — reads input_beef as hex.
+/// One request's input_beef as hex (`COMPACT_BEEF_SQL`).
 #[derive(Debug, Deserialize)]
 struct CompactBeefRow {
-    proven_tx_req_id: Option<f64>,
     input_beef: Option<String>, // hex from hex(input_beef)
 }
 
@@ -1984,6 +2024,27 @@ struct ProofLookupRow {
     txid: Option<String>,
     merkle_path: Option<String>, // hex from hex(merkle_path)
 }
+
+/// The completed requests of a pass whose input_beef is compacted, the largest
+/// first.
+///
+/// Upper bound on input_beef size: hex() doubles the bytes, so a 500 KB blob
+/// becomes a 1 MB string — hitting SQLITE_TOOBIG on the result row. Cap at
+/// 400 KB to leave headroom. Blobs larger than that should be in R2 (D1 column
+/// NULL) and aren't visible to this query anyway.
+const COMPACT_PAGE_SQL: &str = "SELECT proven_tx_req_id, txid, attempts \
+     FROM proven_tx_reqs \
+     WHERE status = 'completed' \
+       AND input_beef IS NOT NULL \
+       AND LENGTH(input_beef) > 5000 \
+       AND LENGTH(input_beef) < 400000 \
+     ORDER BY LENGTH(input_beef) DESC \
+     LIMIT 3";
+
+/// One request's input_beef, read when it is compacted.
+/// Binds: proven_tx_req_id.
+const COMPACT_BEEF_SQL: &str =
+    "SELECT hex(input_beef) AS input_beef FROM proven_tx_reqs WHERE proven_tx_req_id = ?";
 
 /// Retroactively compact stored input_beef blobs in proven_tx_reqs.
 ///
@@ -2001,43 +2062,35 @@ async fn compact_beef(db: &D1Database, blobs: &worker::Bucket) -> Result<u32> {
     // Limit 3 per run — must stay well within CF Workers 30s timeout.
     // Only target BEEFs > 5KB to focus on meaningful savings.
     // Process largest first for maximum impact.
-    let rows: Vec<CompactBeefRow> = Query::new(
-        // Upper bound on input_beef size: hex() doubles the bytes, so a
-        // 500 KB blob becomes a 1 MB string — hitting SQLITE_TOOBIG on the
-        // result row. Cap at 400 KB to leave headroom. Blobs larger than
-        // that should be in R2 (D1 column NULL) and aren't visible to this
-        // query anyway.
-        "SELECT proven_tx_req_id, hex(input_beef) as input_beef \
-         FROM proven_tx_reqs \
-         WHERE status = 'completed' \
-           AND input_beef IS NOT NULL \
-           AND LENGTH(input_beef) > 5000 \
-           AND LENGTH(input_beef) < 400000 \
-         ORDER BY LENGTH(input_beef) DESC \
-         LIMIT 3",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| Error::from(e.to_string()))?;
+    let page: Vec<PageRow> = Query::new(COMPACT_PAGE_SQL)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
 
-    if rows.is_empty() {
+    if page.is_empty() {
         return Ok(0);
     }
 
     let mut compacted = 0u32;
 
-    for row in &rows {
+    for row in &page {
         let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
         if req_id == 0 {
             continue;
         }
 
-        let beef_hex = match &row.input_beef {
+        let stored: Option<CompactBeefRow> = Query::new(COMPACT_BEEF_SQL)
+            .bind(req_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| Error::from(e.to_string()))?;
+
+        let beef_hex = match stored.and_then(|r| r.input_beef) {
             Some(h) if !h.is_empty() => h,
             _ => continue,
         };
 
-        let beef_bytes = match hex::decode(beef_hex) {
+        let beef_bytes = match hex::decode(&beef_hex) {
             Ok(b) => b,
             Err(_) => continue,
         };
@@ -2165,6 +2218,25 @@ async fn compact_beef(db: &D1Database, blobs: &worker::Bucket) -> Result<u32> {
 // Task 5: Unfail transactions
 // =============================================================================
 
+/// The requests of a pass whose recovery was asked for.
+const UNFAIL_PAGE_SQL: &str = "SELECT proven_tx_req_id, txid, attempts \
+     FROM proven_tx_reqs \
+     WHERE status = 'unfail' \
+     ORDER BY created_at ASC \
+     LIMIT 100";
+
+/// The refused requests a pass asks the chain about again (the notes in
+/// `unfail_transactions` say which and how often).
+const REFUSED_PAGE_SQL: &str = "SELECT DISTINCT r.proven_tx_req_id, r.txid, r.attempts \
+     FROM proven_tx_reqs r \
+     LEFT JOIN transactions t ON t.txid = r.txid \
+     WHERE r.status IN ('invalid', 'doubleSpend') \
+       AND (t.status = 'failed' OR r.status = 'doubleSpend') \
+       AND datetime(r.updated_at) < datetime('now', '-1 hour') \
+       AND (r.attempts < 24 OR datetime(r.updated_at) < datetime('now', '-1 day')) \
+     ORDER BY r.updated_at ASC \
+     LIMIT 20";
+
 /// Recover transactions incorrectly marked as failed.
 ///
 /// When a broadcast fails transiently but the tx actually made it on-chain, the
@@ -2182,16 +2254,10 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
     proof_service: &P,
     headers: &H,
 ) -> Result<(u32, Vec<String>)> {
-    let rows: Vec<UnfailRow> = Query::new(
-        "SELECT proven_tx_req_id, txid, hex(raw_tx) as raw_tx \
-         FROM proven_tx_reqs \
-         WHERE status = 'unfail' \
-         ORDER BY created_at ASC \
-         LIMIT 100",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| Error::from(e.to_string()))?;
+    let rows: Vec<PageRow> = Query::new(UNFAIL_PAGE_SQL)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
 
     let mut recovered = 0u32;
     let mut errors: Vec<String> = Vec::new();
@@ -2216,7 +2282,6 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     headers,
                     &txid,
                     req_id,
-                    &row.raw_tx,
                     &proof_result,
                 )
                 .await
@@ -2340,20 +2405,10 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
     //  * backoff: hourly for the first 24 checks, daily after (attempts
     //    counts canary re-stamps) — keeps eternally-dead rows from burning
     //    WoC budget forever while never abandoning them.
-    let retry_rows: Vec<UnfailRow> = Query::new(
-        "SELECT DISTINCT r.proven_tx_req_id, r.txid, hex(r.raw_tx) as raw_tx \
-         FROM proven_tx_reqs r \
-         LEFT JOIN transactions t ON t.txid = r.txid \
-         WHERE r.status IN ('invalid', 'doubleSpend') \
-           AND (t.status = 'failed' OR r.status = 'doubleSpend') \
-           AND datetime(r.updated_at) < datetime('now', '-1 hour') \
-           AND (r.attempts < 24 OR datetime(r.updated_at) < datetime('now', '-1 day')) \
-         ORDER BY r.updated_at ASC \
-         LIMIT 20",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| Error::from(e.to_string()))?;
+    let retry_rows: Vec<PageRow> = Query::new(REFUSED_PAGE_SQL)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
 
     let mut canary_hits: Vec<String> = Vec::new();
 
@@ -2375,7 +2430,6 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     headers,
                     &txid,
                     req_id,
-                    &row.raw_tx,
                     &proof_result,
                 )
                 .await
@@ -2416,6 +2470,22 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     .map(|s| s.status)
                     .unwrap_or_else(|| "unavailable".to_string());
                 if net_status == "known" || net_status == "mined" {
+                    // Read before anything is written: where it is not read,
+                    // the request is left as it is for the next pass.
+                    let raw_tx = match read_raw_tx(db, req_id).await {
+                        Ok(raw_tx) => raw_tx,
+                        Err(e) => {
+                            console_error!("auto-unfail({}): {}", txid, e);
+                            if errors.len() < 3 {
+                                errors.push(format!(
+                                    "auto-unfail({}):{}",
+                                    &txid[..txid.len().min(8)],
+                                    e
+                                ));
+                            }
+                            continue;
+                        }
+                    };
                     let mut batch = BatchCollector::new(db);
                     let _ = batch.add(
                         "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
@@ -2443,7 +2513,7 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     // Re-mark the tx's consumed inputs as spent (they were
                     // released when the tx was failed) — TaskUnFail.ts:118-129.
                     let _ = batch.execute().await;
-                    remark_inputs_spent(db, &txid, &row.raw_tx, &now).await;
+                    remark_inputs_spent(db, &txid, &raw_tx, &now).await;
                     recovered += 1;
                     canary_hits.push(txid.clone());
                     console_error!(
@@ -2550,7 +2620,6 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
     headers: &H,
     txid: &str,
     req_id: i64,
-    raw_tx_hex: &Option<String>,
     proof_result: &crate::services::ProofResult,
 ) -> Result<bool> {
     // Store-time gate (Task 11) — same contract as store_proof_result.
@@ -2559,6 +2628,7 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
     else {
         return Ok(false);
     };
+    let raw_tx_hex = &read_raw_tx(db, req_id).await?;
     let now = Utc::now().to_rfc3339();
 
     // Decode raw_tx from hex back to bytes for proven_txs.raw_tx
@@ -2707,6 +2777,13 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
 // Task 7: Check nosend transactions for external mining
 // =============================================================================
 
+/// The unsent-by-choice requests of a pass whose proofs are asked for.
+const NOSEND_PAGE_SQL: &str = "SELECT proven_tx_req_id, txid, attempts \
+     FROM proven_tx_reqs \
+     WHERE status = 'nosend' \
+     ORDER BY created_at ASC \
+     LIMIT 50";
+
 /// Detect when 'nosend' transactions have been externally mined.
 ///
 /// NoSend transactions are valid signed txs that the wallet intentionally did NOT
@@ -2724,16 +2801,10 @@ async fn check_no_sends<P: ProofService, H: HeaderService>(
     proof_service: &P,
     headers: &H,
 ) -> Result<(u32, Vec<String>)> {
-    let rows: Vec<UnfailRow> = Query::new(
-        "SELECT proven_tx_req_id, txid, hex(raw_tx) as raw_tx \
-         FROM proven_tx_reqs \
-         WHERE status = 'nosend' \
-         ORDER BY created_at ASC \
-         LIMIT 50",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| Error::from(e.to_string()))?;
+    let rows: Vec<PageRow> = Query::new(NOSEND_PAGE_SQL)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
 
     let mut found = 0u32;
     let mut errors: Vec<String> = Vec::new();
@@ -2758,7 +2829,6 @@ async fn check_no_sends<P: ProofService, H: HeaderService>(
                     headers,
                     &txid,
                     req_id,
-                    &row.raw_tx,
                     &proof_result,
                 )
                 .await
@@ -3196,9 +3266,10 @@ pub(crate) fn proof_not_stored_line(
 
 /// `handle_reorg`'s candidates: stored proofs above the new tip, with the
 /// stored root for the pass's record. A row with no stored block hash
-/// (block_hash = '') holds no proof to judge and is skipped.
+/// (block_hash = '') holds no proof to judge and is skipped. A row's path is
+/// read when that row is judged (`deep_reorg::path_column`).
 pub(crate) const REORG_AFFECTED_SQL: &str =
-    "SELECT proven_tx_id, txid, height, block_hash, merkle_root, hex(merkle_path) AS merkle_path \
+    "SELECT proven_tx_id, txid, height, block_hash, merkle_root \
      FROM proven_txs WHERE height > ? AND block_hash != ''";
 
 #[derive(Debug, Deserialize)]
@@ -3237,7 +3308,6 @@ struct ReorgCandidateRow {
     height: Option<f64>,
     block_hash: Option<String>,
     merkle_root: Option<String>,
-    merkle_path: Option<String>,
 }
 
 /// Handle a detected reorg: re-verify proofs that may be in reorganized blocks.
@@ -3313,9 +3383,10 @@ async fn handle_reorg<P: ProofService, H: HeaderService>(
         };
 
         // The stored proof's own root, computed from its path for this txid.
-        let stored = match deep_reorg::stored_path(blobs, proven_tx_id, row.merkle_path.as_deref())
+        let column = deep_reorg::path_column(db, proven_tx_id)
             .await
-        {
+            .map_err(Error::from)?;
+        let stored = match deep_reorg::stored_path(blobs, proven_tx_id, column.as_deref()).await {
             Ok(Some(path)) => deep_reorg::path_facts(&path, &txid),
             Ok(None) => Err("no stored path".to_string()),
             Err(e) => {
@@ -4664,6 +4735,139 @@ mod tests {
             ["unsent", "sending", "unmined", "completed"].map(count),
             [1, 1, 0, 0]
         );
+    }
+
+    /// The most bytes of a transaction the door admits.
+    const LARGEST_TX: usize = crate::door::payment::DEFAULT_MAX_PAYMENT_BYTES as usize;
+
+    /// The most bytes a page of requests answers, whatever a request holds.
+    const PAGE_BYTES: usize = 32 * 1024;
+
+    /// A statement's answer as the store sends it: its rows, and their bytes as
+    /// JSON with the columns named.
+    fn answer(conn: &rusqlite::Connection, sql: &str, id: Option<i64>) -> (usize, usize) {
+        use rusqlite::types::ValueRef;
+        let mut read = conn.prepare(sql).unwrap();
+        let names: Vec<String> = read.column_names().iter().map(|n| n.to_string()).collect();
+        let mut rows = read.query(rusqlite::params_from_iter(id)).unwrap();
+        let (mut count, mut bytes) = (0, 0);
+        while let Some(row) = rows.next().unwrap() {
+            count += 1;
+            for (i, name) in names.iter().enumerate() {
+                bytes += name.len() + 6;
+                bytes += match row.get_ref(i).unwrap() {
+                    ValueRef::Null => 4,
+                    ValueRef::Integer(_) | ValueRef::Real(_) => 20,
+                    ValueRef::Text(t) => t.len(),
+                    ValueRef::Blob(b) => 4 * b.len(),
+                };
+            }
+        }
+        (count, bytes)
+    }
+
+    impl Waiting {
+        /// `count` requests as large as the door admits, with a BEEF beside
+        /// each and a long history.
+        fn large(count: usize) -> (Self, Vec<i64>) {
+            let mut w = Self::new();
+            let ids = (0..count).map(|_| w.make(0)).collect();
+            w.0.execute(
+                "UPDATE proven_tx_reqs SET raw_tx = zeroblob(?1), input_beef = zeroblob(?2), \
+                 txid = printf('%064d', proven_tx_req_id), history = hex(zeroblob(12000))",
+                rusqlite::params![LARGEST_TX as i64, crate::r2::THRESHOLD as i64],
+            )
+            .unwrap();
+            (w, ids)
+        }
+    }
+
+    #[test]
+    fn a_page_of_the_largest_waiting_requests_is_small_and_is_sent_in_order_inside_the_budget() {
+        let (w, made) = Waiting::large(100);
+        let (rows, bytes) = answer(&w.0, WAITING_SQL, None);
+        assert_eq!(rows, 100);
+        assert!(bytes < PAGE_BYTES, "{bytes}");
+        // Each send reads its own request's bytes and no other's; a send takes
+        // a second on the test's clock, and the budget holds ninety.
+        let one = 2 * (LARGEST_TX + crate::r2::THRESHOLD);
+        let (mut clock, mut sent) = (0, Vec::new());
+        for id in w.order() {
+            if !send_may_start(0, clock) {
+                break;
+            }
+            let (rows, bytes) = answer(&w.0, SEND_REQ_SQL, Some(id));
+            assert_eq!(rows, 1);
+            assert!((one..one + 1024).contains(&bytes), "{bytes}");
+            sent.push(id);
+            clock += 1_000;
+        }
+        assert_eq!(sent, made[..90]);
+    }
+
+    #[test]
+    fn a_page_of_the_largest_requests_awaiting_proofs_is_small_and_each_is_read_alone() {
+        let (w, made) = Waiting::large(50);
+        w.0.execute("UPDATE proven_tx_reqs SET status = 'unmined'", [])
+            .unwrap();
+        let (rows, bytes) = answer(&w.0, PROOF_PAGE_SQL, None);
+        assert_eq!(rows, 50);
+        assert!(bytes < PAGE_BYTES, "{bytes}");
+        for id in made {
+            let (rows, bytes) = answer(&w.0, RAW_TX_SQL, Some(id));
+            assert_eq!(rows, 1);
+            assert!((2 * LARGEST_TX..2 * LARGEST_TX + 1024).contains(&bytes));
+        }
+    }
+
+    #[test]
+    fn every_other_page_of_a_pass_is_small_whatever_its_rows_hold() {
+        let (w, _) = Waiting::large(100);
+        for (sql, status, limit) in [
+            (UNFAIL_PAGE_SQL, "unfail", 100),
+            (REFUSED_PAGE_SQL, "doubleSpend", 20),
+            (NOSEND_PAGE_SQL, "nosend", 50),
+        ] {
+            w.0.execute(
+                "UPDATE proven_tx_reqs SET status = ?1, updated_at = '2020-01-01T00:00:00Z'",
+                [status],
+            )
+            .unwrap();
+            let (rows, bytes) = answer(&w.0, sql, None);
+            assert_eq!(rows, limit, "{status}");
+            assert!(bytes < PAGE_BYTES, "{status}: {bytes}");
+        }
+        w.0.execute(
+            "UPDATE proven_tx_reqs SET status = 'completed', input_beef = zeroblob(399999)",
+            [],
+        )
+        .unwrap();
+        let (rows, bytes) = answer(&w.0, COMPACT_PAGE_SQL, None);
+        assert_eq!(rows, 3);
+        assert!(bytes < PAGE_BYTES, "{bytes}");
+        let (rows, bytes) = answer(&w.0, COMPACT_BEEF_SQL, Some(1));
+        assert_eq!(rows, 1);
+        assert!((799_998..800_998).contains(&bytes), "{bytes}");
+
+        // Stored proofs: their paths are read one proof at a time.
+        w.0.execute_batch(
+            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
+             SELECT txid, 7, 0, 'aa', '', zeroblob(614400), x'00' FROM proven_tx_reqs;",
+        )
+        .unwrap();
+        let (rows, bytes) = answer(&w.0, REORG_AFFECTED_SQL, Some(6));
+        assert_eq!(rows, 100);
+        assert!(bytes < PAGE_BYTES, "{bytes}");
+        let sample = deep_reorg::DEEP_PAIR_SAMPLE_SQL
+            .replacen('?', "7", 1)
+            .replacen('?', "'aa'", 1)
+            .replacen('?', "''", 1);
+        let (rows, bytes) = answer(&w.0, &sample, None);
+        assert_eq!(rows, 3);
+        assert!(bytes < PAGE_BYTES, "{bytes}");
+        let (rows, bytes) = answer(&w.0, deep_reorg::PATH_SQL, Some(1));
+        assert_eq!(rows, 1);
+        assert!((1_228_800..1_229_824).contains(&bytes), "{bytes}");
     }
 
     #[test]
