@@ -1913,7 +1913,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // A Rejected error means double-spend → reject the payment.
         // Permanent errors (DoubleSpend/InvalidTx) reject the payment.
         // ServiceError means transient failure -- the payment is presented again.
-        // A payment at rest is read whole to be sent, as an inline one is in
+        // A payment at rest the second source already knows needs no send.
+        if matches!(input_beef, BeefBlob::AtRest { .. })
+            && self.network_knows_txid(txid).await == NetworkWord::Knows
+        {
+            return Ok(Word {
+                post: PostOutcome::Sent,
+                standing,
+                handed_on: false,
+            });
+        }
+
+        // One it does not is read whole to be sent, as an inline one is in
         // hand: both are at most the payment figure (`crate::door::payment`).
         let sent = match input_beef {
             // ARC is handed the BEEF behind the AtomicBEEF's prefix, as
@@ -2089,9 +2100,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     )
                     .await;
                 }
-                Some(match own {
-                    Some(own) => own.outcome,
-                    None => self.refusal_of_request(txid).await,
+                // Read from the request where one stands.
+                Some(match (own, &asked.standing) {
+                    (Some(own), None) => own.outcome,
+                    _ => self.refusal_of_request(txid).await,
                 })
             }
             PostOutcome::RefusalHeld(words) => Some(held_refusal_member(words)),

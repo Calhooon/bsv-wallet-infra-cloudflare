@@ -263,6 +263,18 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     assert.equal(await balance(a), before + 1000); assert.deepEqual((await rowsOf(a, p.t)).req, CREDITED.req)
     const again = await presentAtRest(a, p); assert.deepEqual([again.result?.isMerge, again.result?.satoshis], [true, 0], JSON.stringify(again))
   })
+  await check('a payment at rest the second source knows is credited, the broadcaster not asked', async () => {
+    const p = make({ large: true }), sends = asked.length, before = await balance(a); holds.add(p.t); said = 'accepted'
+    const r = await presentAtRest(a, p); assert.deepEqual(r.result, FIRST(p.t), JSON.stringify(r))
+    assert.equal(asked.length, sends); assert.equal(await balance(a), before + 1000); assert.deepEqual((await rowsOf(a, p.t)).req, CREDITED.req)
+  })
+  await check('b: a payment whose payer holds it here unsent, refused by the broadcaster: refused, its member read from the payer\'s request, and every row as it was', async () => {
+    const p = make(); said = 'invalid'
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'nosend', 1, 'the payer', ?, ?)", b.user, `payer-${p.n}`, p.t, p.subject)
+    await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'nosend')", p.t, p.subject)
+    const r = await keepsNothing(a, p.t, 'invalidTx', () => present(a, p))
+    assert.deepEqual(r.error?.data, { code: 'ERR_TX_REFUSED', txid: p.t, refusal: 'unrecorded', handedToBroadcaster: true }, JSON.stringify(r))
+  })
   await check('f: one user presents one payment twice at once when a node holds it: both accepted, credited once, one row of each kind, at most one answered as a first credit', async () => {
     const p = make(), before = await balance(a), rows = await counts(), sends = asked.length
     const answers = (await Promise.all([present(a, p), present(a, p)])).map(r => r.result ?? r)
