@@ -436,8 +436,12 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         .await
     }
 
+    /// Append a hint to the request for `txid`; with `retry`, a request in
+    /// flight or waiting waits for the monitor's send. The attempt is counted
+    /// where no other user holds the transaction: it is that user's send too.
     pub(super) async fn record_hint(
         &self,
+        user_id: i64,
         txid: &str,
         what: &str,
         outcome: &str,
@@ -459,7 +463,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
             ],
         )?;
         if retry {
-            batch.add("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE txid = ? AND status IN ('unsent', 'sending', 'unprocessed')", vec![QVal::Text(Utc::now().to_rfc3339()), QVal::Text(txid.into())])?;
+            batch.add("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + (NOT EXISTS (SELECT 1 FROM transactions o WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed')), updated_at = ? WHERE txid = ? AND status IN ('unsent', 'sending', 'unprocessed')", vec![QVal::Int(user_id), QVal::Text(Utc::now().to_rfc3339()), QVal::Text(txid.into())])?;
         }
         batch.execute().await?;
         Ok(())

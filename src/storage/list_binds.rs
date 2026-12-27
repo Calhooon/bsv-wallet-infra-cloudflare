@@ -442,11 +442,39 @@ fn proven_tx_req_filters_bind_as_one_parameter() {
     }))
     .unwrap();
     let (sql, params) = super::proven_tx_reqs::find_sql(1, &args);
-    assert_eq!(params.len(), 6);
+    assert_eq!(params.len(), 8);
     let rows = run(&limited, &sql, &params).unwrap();
     assert_eq!(rows.len(), N as usize / 2);
     let unfiltered: crate::types::FindProvenTxReqsArgs =
         serde_json::from_value(serde_json::json!({})).unwrap();
     let (sql, params) = super::proven_tx_reqs::find_sql(1, &unfiltered);
     assert_eq!(run(&limited, &sql, &params).unwrap().len(), N as usize);
+}
+
+/// The rule of whose a request's input BEEF is answers 0 or 1, never NULL:
+/// the user its `notify` names, else the transaction's first holder; and
+/// nobody's where no user holds the transaction.
+#[test]
+fn a_requests_input_beef_is_one_users_or_nobodys() {
+    let conn = db();
+    conn.execute_batch(
+        "INSERT INTO users (user_id, identity_key) VALUES (71, 'k71'), (72, 'k72');
+         INSERT INTO transactions (transaction_id, user_id, reference, status, is_outgoing, description, txid) VALUES
+             (7101, 71, 'r7101', 'nosend', 1, 'd', 'named'), (7201, 72, 'r7201', 'nosend', 1, 'd', 'named'),
+             (7102, 71, 'r7102', 'nosend', 1, 'd', 'unnamed'), (7202, 72, 'r7202', 'failed', 1, 'd', 'unnamed');
+         INSERT INTO proven_tx_reqs (txid, status, raw_tx, notify) VALUES
+             ('named', 'nosend', x'01', '{\"transactionIds\":[7201]}'), ('unnamed', 'nosend', x'01', '{}'),
+             ('unheld', 'unmined', x'01', '{}');",
+    )
+    .unwrap();
+    let whose = |txid: &str, user: i64| -> i64 {
+        let sql = format!(
+            "SELECT {} FROM proven_tx_reqs r WHERE r.txid = ?",
+            super::proven_tx_reqs::BEEF_ANSWERED
+        );
+        conn.query_row(&sql, rusqlite::params![user, user, txid], |r| r.get(0))
+            .unwrap()
+    };
+    let answers = ["named", "unnamed", "unheld"].map(|t| (whose(t, 71), whose(t, 72)));
+    assert_eq!(answers, [(0, 1), (1, 0), (0, 0)]);
 }

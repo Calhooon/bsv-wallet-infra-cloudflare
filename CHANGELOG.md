@@ -4,6 +4,75 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.9, 2026-12-27: each call acts on, and answers of, the caller's own rows
+
+One transaction may be held by several users of a server: its maker, a
+payee, a second maker. A call moves its caller's own rows. A checked proof
+of the transaction moves every holder's row alike. No migration; no wire
+shape changes.
+
+### What each method answers
+
+- **`abortAction`** ends the caller's own action and frees its inputs. It
+  moves no other user's row.
+- **`abortAction`** of a transaction that another user of the server holds,
+  in a row that has not ended, is refused `-32602` with nothing written, in
+  the words of an abort of a transaction the network knows: "Cannot abort:
+  transaction {txid} is already known on the network". The action then ends
+  by the transaction's proof, which completes it. This holds for each of two
+  makers of one transaction.
+- **`abortAction`** while no other user holds the transaction is granted and
+  frees its inputs as before.
+- **`processAction`** takes a signed transaction that spends the inputs of its
+  own action, each once, and no other. Any other is refused, `-32602`, "rawTx
+  inputs not equal to the inputs of the action.", with nothing written, and
+  the action can still be signed.
+- **`processAction`** moves the waiting request of a transaction that another
+  user also holds only forward, counts no attempt on it, and keeps the input
+  BEEF it stores. A completed request stays completed.
+- **`processAction`** with `sendWith` queues a transaction for a caller whose
+  own action of it stands. One the caller has aborted stays aborted while
+  another user holds it, and is not queued by that caller.
+- **A send a node is known to hold**, by `processAction`, by
+  `internalizeAction` over a waiting request or by the monitor, marks the
+  transaction's inputs spent in the rows of each user who holds it. The monitor's take puts each
+  row that waited on the send in flight.
+- **`internalizeAction`**, with no proof, of a transaction the caller holds
+  unsent and another user holds too, sends it, and queues it for the monitor's
+  send where it gets no verdict and the network is not known to hold it.
+- **`internalizeAction`** of a payment presented again offers the caller's own
+  outputs, and no other user's, when the network is known to hold it.
+- **`createAction`** and **`listOutputs`**: the BEEF answered for a coin is the
+  one the caller's own transaction or request keeps; from any other it carries
+  what the coin's transaction rests on and nothing else.
+- **`findProvenTxReqs`**: `inputBeef` is answered to the user whose call stored
+  it, whoever else comes to hold the transaction; otherwise `null`. Where a
+  request names no call, it is answered to the transaction's first holder.
+- **`relinquishCertificate`** by `certificateId` acts only on the caller's own
+  certificates: `1` for one relinquished, `0` for any other number.
+- **`updateTransactionStatusAfterBroadcast`** with `success` false counts an
+  attempt only on a request no other user holds.
+- **The monitor's proof pass** also reads a request that waits (`nosend`,
+  `unsent`, `unprocessed`) while its transaction's maker cannot abort it: it
+  asks for that transaction's own proof, by its id, once the second source
+  says it is mined, and for nothing else. Its load: one read of the waiting
+  requests and one status request more a pass, and one proof request for each
+  such transaction that is mined, in the room the pass's 50 rows leave after
+  the requests in flight.
+
+### Tests
+
+- `tests/worker_two_users.mjs`: two users of one store, through the compiled
+  Worker; each property above. Its table holds the states of a transaction
+  two users hold, or one alone, with each call that touches it, and a maker's
+  abort beside another user's call in each order the two can take.
+- `src/monitor.rs`: the proof pass's read; the mark at a take reads the
+  holders' own coins by the per-user index.
+- `src/storage/relinquish_rows.rs`: a certificate id finds the caller's own
+  row alone.
+- `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have
+  their rows.
+
 ## 0.8.8, 2026-12-27: the monitor's send ends inside its period
 
 - **The monitor's send starts no request once 90 seconds of its task have

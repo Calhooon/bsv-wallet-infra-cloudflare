@@ -11,8 +11,7 @@ use crate::dispatch::relinquish_answer;
 use crate::error::Result;
 
 use super::certificates::{
-    relinquish_certificate_lookup, relinquish_certificate_target, relinquish_certificate_update,
-    RelinquishCertificateArgs,
+    relinquish_certificate_lookup, relinquish_certificate_update, RelinquishCertificateArgs,
 };
 use super::relinquish_output::{
     relinquish_output_lookup, relinquish_output_update, RelinquishOutputArgs,
@@ -115,13 +114,12 @@ fn cert_read(
     user: i64,
     args: &RelinquishCertificateArgs,
 ) -> Result<Option<i64>> {
-    let found = read(
+    Ok(read(
         conn,
         relinquish_certificate_lookup(user, args)?,
-        &["certificate_id", "user_id"],
+        &["certificate_id"],
     )
-    .map(|r| (r[0], r[1]));
-    relinquish_certificate_target(found, user)
+    .map(|r| r[0]))
 }
 
 /// `relinquish_certificate`'s write: whether it changed the row.
@@ -208,13 +206,24 @@ fn a_user_who_holds_none_is_answered_0() {
 }
 
 #[test]
-fn another_users_certificate_by_id_is_still_refused() {
+fn a_certificate_id_finds_the_callers_own_row_alone() {
     let conn = db();
-    let args: RelinquishCertificateArgs =
-        serde_json::from_value(json!({ "certificateId": 1 })).unwrap();
-    let refused = relinquish_certificate(&conn, 2, &args).unwrap_err();
-    assert!(refused.to_string().contains("does not belong"), "{refused}");
-    assert_eq!(is_deleted(&conn, 1), 0);
+    let by_id = |id: i64| -> RelinquishCertificateArgs {
+        serde_json::from_value(json!({ "certificateId": id })).unwrap()
+    };
+    // Of user 1's id and an id no row has, user 2 is answered one thing.
+    for id in [1, 999] {
+        assert_eq!(
+            relinquish_certificate(&conn, 2, &by_id(id)).unwrap(),
+            json!(0)
+        );
+    }
+    assert_eq!((is_deleted(&conn, 1), is_deleted(&conn, 2)), (0, 0));
+    assert_eq!(
+        relinquish_certificate(&conn, 2, &by_id(2)).unwrap(),
+        json!(1)
+    );
+    assert_eq!((is_deleted(&conn, 1), is_deleted(&conn, 2)), (0, 1));
 }
 
 #[test]

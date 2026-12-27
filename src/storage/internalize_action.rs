@@ -10,7 +10,7 @@
 //! semantics for the write phase.
 
 use crate::beef_at_rest::{AtRestBucket, BeefAtRest};
-use crate::d1::Query;
+use crate::d1::{batch::BatchCollector, Query};
 use crate::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::error::{Error, Result};
 use crate::types::{merge_noop, MergeResult, StorageInternalizeActionResult};
@@ -174,6 +174,16 @@ const STANDING_KNOWN_REQ_SQL: &str =
 /// queued for the monitor's send. Binds: updated_at, txid.
 const STANDING_QUEUED_REQ_SQL: &str =
     "UPDATE proven_tx_reqs SET status = 'unsent', updated_at = ? \
+     WHERE txid = ? AND status = 'nosend'";
+
+/// The held request (`nosend`) of a transaction its holder presents as a
+/// payment: in flight with a checked proof or where the caller alone holds
+/// it, else queued for the monitor's send.
+/// Binds: has_proof, user_id, updated_at, txid.
+const MERGE_MOVES_REQ_SQL: &str = "UPDATE proven_tx_reqs SET status = CASE \
+        WHEN ? = 1 OR NOT EXISTS (SELECT 1 FROM transactions o \
+             WHERE o.txid = proven_tx_reqs.txid AND o.user_id != ? AND o.status != 'failed') \
+        THEN 'unmined' ELSE 'unsent' END, updated_at = ? \
      WHERE txid = ? AND status = 'nosend'";
 
 /// The words of a held refusal, while the request for the txid is not
@@ -392,11 +402,12 @@ const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ?
 /// request stands (another writer's) the statement writes nothing
 /// (`changes == 0`) and that request serves this call too. input_beef
 /// follows by a second statement (the blob store needs the row's id).
-/// Binds: txid, status, raw_tx, created_at, updated_at.
+/// `notify` names the call's own transaction, whose BEEF the request stores.
+/// Binds: txid, status, notify, raw_tx, created_at, updated_at.
 const INTERNALIZE_INSERT_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
         txid, status, attempts, history, notify, notified, raw_tx, input_beef, \
         created_at, updated_at \
-     ) VALUES (?, ?, 0, '{}', '{}', 0, ?, NULL, ?, ?) \
+     ) VALUES (?, ?, 0, '{}', ?, 0, ?, NULL, ?, ?) \
      ON CONFLICT(txid) DO NOTHING";
 
 /// What an internalize broadcast left for the caller.
@@ -1061,13 +1072,16 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(tx_id)
                 .execute(self.db)
                 .await?;
-                Query::new(
-                    "UPDATE proven_tx_reqs SET status = 'unmined', updated_at = ? WHERE txid = ? AND status = 'nosend'",
-                )
-                .bind(now)
-                .bind(txid.as_str())
-                .execute(self.db)
-                .await?;
+                // With no proof, and another user holding it too, the request
+                // is queued for the monitor's send: a send is what makes it
+                // true for every holder.
+                Query::new(MERGE_MOVES_REQ_SQL)
+                    .bind(i64::from(has_proof))
+                    .bind(user_id)
+                    .bind(now)
+                    .bind(txid.as_str())
+                    .execute(self.db)
+                    .await?;
                 worker::console_log!(
                     "internalize: nosend tx {} externally broadcast — promoted to {}",
                     txid,
@@ -1498,9 +1512,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     Ok(())
                 };
                 // The network holds it: every call offers the outputs it
-                // names, and a merge then the outputs the monitor frees, as
-                // the monitor's take offers them (best-effort, as every write
-                // after a take is).
+                // names, and a merge then the caller's own outputs the monitor
+                // frees, as the monitor's take offers every holder's
+                // (best-effort, as every write after a take is).
                 if offer == 0 && post == PostOutcome::Sent {
                     let written = Query::new(OFFER_HELD_OUTPUTS_SQL)
                         .bind(now)
@@ -1513,11 +1527,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         .map(|meta| meta.changes as u64);
                 }
                 if ask && post == PostOutcome::Sent {
-                    let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
-                        .bind(now)
-                        .bind(txid.as_str())
-                        .execute(self.db)
-                        .await;
+                    let freed = Query::new(format!(
+                        "{} AND user_id = ?",
+                        crate::monitor::REMARK_FREED_OUTPUTS_SQL
+                    ))
+                    .bind(now)
+                    .bind(txid.as_str())
+                    .bind(user_id)
+                    .execute(self.db)
+                    .await;
                     written_after_take(&txid, "the outputs' offer", freed);
                 }
                 if let PostOutcome::Rejected(own) = &post {
@@ -2077,6 +2095,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             } else {
                 "unmined"
             })
+            .bind(format!("{{\"transactionIds\":[{transaction_id}]}}"))
             .bind(raw_tx)
             .bind(now)
             .bind(now)
@@ -2142,6 +2161,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .execute(self.db)
                     .await;
                 written_after_take(txid, "the waiting rows' status", moved);
+                let mut marks = BatchCollector::new(self.db);
+                let marked = crate::monitor::mark_inputs_at_take(
+                    &mut marks,
+                    txid,
+                    &hex::encode(raw_tx),
+                    &now.to_rfc3339(),
+                );
+                let marked = match marked {
+                    Ok(()) => marks.execute().await.map(|_| ()),
+                    Err(e) => Err(e),
+                };
+                written_after_take(txid, "the holders' inputs", marked);
             }
         } else if standing.is_some()
             && matches!(
@@ -3935,7 +3966,7 @@ mod tests {
         let insert = |status: &str| {
             conn.execute(
                 INTERNALIZE_INSERT_REQ_SQL,
-                rusqlite::params![ONE_TXID, status, vec![1u8], "t", "t"],
+                rusqlite::params![ONE_TXID, status, "{}", vec![1u8], "t", "t"],
             )
             .unwrap()
         };

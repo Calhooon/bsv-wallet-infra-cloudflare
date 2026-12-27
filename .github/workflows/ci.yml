@@ -113,6 +113,8 @@ jobs:
 
         node tests/worker_answers.mjs
 
+        node tests/worker_two_users.mjs
+
         node tests/worker_coin_era.mjs'
   reference-client:
     name: reference-client

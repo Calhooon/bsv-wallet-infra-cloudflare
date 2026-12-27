@@ -474,7 +474,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     distinct_txids.push(txid.clone());
                 }
             }
-            self.build_input_beef(&distinct_txids).await?
+            self.build_input_beef(user_id, &distinct_txids).await?
         } else {
             None
         };
