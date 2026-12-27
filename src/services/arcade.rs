@@ -1247,7 +1247,7 @@ mod tests {
 
         let (efs, others) = batch_for(&beef_hex, &own).unwrap();
         assert_eq!(efs.len(), 2, "both are submitted");
-        assert_eq!(others, [other.clone()]);
+        assert_eq!(others, [other.as_str()]);
         let seen = |txid: &str| {
             format!("data: {{\"txid\":\"{txid}\",\"txStatus\":\"SEEN_ON_NETWORK\"}}\n")
         };
