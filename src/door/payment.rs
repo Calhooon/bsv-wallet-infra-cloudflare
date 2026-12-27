@@ -996,6 +996,93 @@ mod tests {
         assert_eq!(declared_length(None), None);
     }
 
+    /// Nested parameters at the door, in the shapes below, for two methods
+    /// that take a payment and one that takes none. A level is an array or an
+    /// object, the parameters themselves the first. Parameters nested 127
+    /// levels or more are a parse error; short of that, a value inside more
+    /// than 64 levels, an empty array or object too, is an argument refusal;
+    /// the rest pass the door. The brackets of the string sent are no level.
+    #[test]
+    fn nested_params_in_these_shapes_meet_the_64_and_127_level_rule() {
+        /// `value` inside `levels` levels, arrays and objects by turns.
+        fn alternating(levels: usize, value: &str) -> String {
+            let (mut open, mut close) = (String::new(), String::new());
+            for k in 0..levels {
+                open.push_str(if k % 2 == 0 { "[" } else { "{\"a\":" });
+            }
+            for k in (0..levels).rev() {
+                close.push(if k % 2 == 0 { ']' } else { '}' });
+            }
+            format!("{open}{value}{close}")
+        }
+        /// `value` inside `levels` levels, an object and then arrays.
+        fn list_of_arrays(levels: usize, value: &str) -> String {
+            let (mut open, mut close) = (String::new(), String::new());
+            for _ in 1..levels {
+                open.push('[');
+                close.push(']');
+            }
+            format!("{{\"list\":{open}{value}{close}}}")
+        }
+        fn list_of_text(length: usize) -> String {
+            let mut text = String::new();
+            for _ in 0..length {
+                text.push('[');
+            }
+            format!("{{\"list\":\"{text}\"}}")
+        }
+        /// The code the door refuses the call with, or none where it passes.
+        fn refusal(method: &str, params: &str) -> Option<i64> {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","method":"{method}","id":7,"params":{params}}}"#);
+            assert!(crate::door::bounds::check_body(body.len() as u64, None).is_ok());
+            match parse_request(body.as_bytes(), BUDGET) {
+                Parsed::Request(r) => {
+                    crate::door::policy::check_budgets(&r.method, &r.params, &r.id)
+                        .err()
+                        .map(|refusal| refusal.body["error"]["code"].as_i64().unwrap())
+                }
+                Parsed::Malformed => Some(i64::from(crate::json_rpc::PARSE_ERROR)),
+                refused => panic!("{refused:?}"),
+            }
+        }
+        for method in [
+            "beginStorageTransaction",
+            "internalizeAction",
+            "processAction",
+        ] {
+            for depth in [1, 2, 64, 65, 125, 126, 127, 128, 1_000, 100_000, 1_000_000] {
+                let expected = match depth {
+                    0..=64 => None,
+                    65..=126 => Some(-32602),
+                    _ => Some(-32700),
+                };
+                for params in [alternating(depth, "1"), list_of_arrays(depth, "1")] {
+                    assert_eq!(refusal(method, &params), expected, "{method} {depth}");
+                }
+                let text = list_of_text(depth);
+                assert_eq!(refusal(method, &text), None, "{method} {depth}");
+                assert_eq!(refusal(method, "[]"), None, "{method} after {depth}");
+            }
+            // An empty array or object is a value inside the levels around it
+            // and one level more itself: 65 levels pass, 66 to 126 are an
+            // argument refusal, 127 a parse error.
+            for (around, expected) in [
+                (64, None),
+                (65, Some(-32602)),
+                (125, Some(-32602)),
+                (126, Some(-32700)),
+            ] {
+                for empty in ["[]", "{}"] {
+                    for params in [alternating(around, empty), list_of_arrays(around, empty)] {
+                        let got = refusal(method, &params);
+                        assert_eq!(got, expected, "{method} {empty} inside {around}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_malformed_body_is_malformed() {
         assert!(matches!(parse_request(b"{", BUDGET), Parsed::Malformed));
