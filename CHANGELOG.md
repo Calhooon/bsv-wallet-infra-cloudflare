@@ -13,6 +13,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   as before; the answer says whether the server handed the payment to the
   broadcaster (`data.handedToBroadcaster`). The same payment is presented
   again; when a node holds it, it is credited as a first presentation.
+- A node's word is taken for the payment's own transaction: an answer that
+  names another transaction is no word for the payment.
 - The monitor sends no payment that was never credited.
 - A payment a node holds is credited as before; a credited payment presented
   again is merged as before.

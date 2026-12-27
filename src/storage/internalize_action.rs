@@ -1933,7 +1933,11 @@ impl<
         let sent = match input_beef {
             // ARC is handed the BEEF behind the AtomicBEEF's prefix, as
             // bytes (`arc_beef_request`, bsv-stack-lean #63); Arcade, EF.
-            BeefBlob::Inline(bytes) => self.broadcast.broadcast_beef(&hex::encode(bytes)).await,
+            BeefBlob::Inline(bytes) => {
+                self.broadcast
+                    .broadcast_beef(&hex::encode(bytes), txid)
+                    .await
+            }
             BeefBlob::AtRest {
                 store,
                 reference,

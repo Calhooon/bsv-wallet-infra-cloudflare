@@ -14,6 +14,7 @@ import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { postedTxid } from './support/posted_txid.mjs'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE ?? '@bsv/sdk')
 const KEY = 'fixture-monitor'
@@ -35,8 +36,9 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 // and empty; invalid; double; policy; down; fault, its connection broken); `turns`: the answers of
 // the next calls, before `said`. `holds`: the txids the second source knows. `asked`: at each
 // submission, the rows of the payments' tables. A payment at rest is submitted to ARC, which answers
-// by `said` as well: a node's word, no node's word, or, at any other, no answer.
-let said = 'seen', turns = [], db = null
+// by `said` as well: a node's word, no node's word, or, at any other, no answer; while `arcWord` is
+// set, its status `says`, naming the transaction `names`.
+let said = 'seen', turns = [], arcWord = null, db = null
 const holds = new Set(), asked = [], logs = []
 let arcSends = 0
 const PAYMENT_TABLES = ['transactions', 'outputs', 'output_baskets', 'proven_tx_reqs', 'tx_labels', 'output_tags']
@@ -61,10 +63,11 @@ const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim
     }
     if (url.host.startsWith('arc.') && request.method === 'POST') {
       arcSends++
-      await request.arrayBuffer()
+      const body = Buffer.from(await request.arrayBuffer())
       asked.push(await counts())
       const txStatus = { seen: 'SEEN_ON_NETWORK', accepted: 'ANNOUNCED_TO_NETWORK' }[said]
-      if (txStatus) return json({ txid: '', txStatus })
+      if (arcWord) return json({ txid: arcWord.names, txStatus: arcWord.says })
+      if (txStatus) return json({ txid: postedTxid(body), txStatus })
     }
     if (url.host === 'arcade.test' && url.pathname === '/events') {
       const word = turns.shift() ?? said
@@ -82,7 +85,7 @@ const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim
     return new Response('not found', { status: 404 })
   } })
 let failed = 0, ran = 0
-const check = async (name, f) => { ran++; said = 'seen'; turns = []; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
+const check = async (name, f) => { ran++; said = 'seen'; turns = []; arcWord = null; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 try {
   const base = await mf.ready
   db = await mf.getD1Database('DB')
@@ -135,15 +138,17 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   await a.rpc('makeAvailable', [])
   const sender = PrivateKey.fromRandom().toPublicKey().toString()
   const BIG = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d, 0x88, 0x13]), Buffer.alloc(5000, 0x5a)])
-  // A payment of `outputs` outputs over a funding proven at 800000 + n; `large`: past the D1 line.
+  // A payment of `outputs` outputs over a funding proven at 800000 + n; `large`: past the D1 line;
+  // `between`: over an ancestor with no proof, `ancestor` its txid, that spends the funding.
   let nth = 0
-  const make = ({ outputs = 1, large = false } = {}) => {
+  const make = ({ outputs = 1, large = false, between = false } = {}) => {
     const n = nth += 10
     const funding = raw(Buffer.alloc(32, n % 251 + 1), n, [out(1000 * outputs, OP_TRUE)])
-    const subject = raw(hash(funding), n + 1, [...Array.from({ length: outputs }, () => out(1000, OP_TRUE)), ...(large ? [out(0, BIG)] : [])])
+    const ancestor = between ? raw(hash(funding), n + 2, [out(1000 * outputs, OP_TRUE)]) : null
+    const subject = raw(hash(ancestor ?? funding), n + 1, [...Array.from({ length: outputs }, () => out(1000, OP_TRUE)), ...(large ? [out(0, BIG)] : [])])
     roots.set(800000 + n, txid(funding))
-    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject])
-    return { n, subject, atomic, t: txid(subject) }
+    const atomic = Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([ancestor ? 3 : 2, 1, 0]), funding, ...(ancestor ? [Buffer.from([0]), ancestor] : []), Buffer.from([0]), subject])
+    return { n, subject, atomic, t: txid(subject), ancestor: ancestor && txid(ancestor) }
   }
   const pay = (p, index = 0) => ({ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`k${p.n + index}`).toString('base64'), senderIdentityKey: sender } })
   const shelf = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'a shelf', customInstructions: 'fixture instructions', tags: ['a tag'] } })
@@ -270,6 +275,20 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     assert.equal(await balance(a), before + 1000); assert.deepEqual((await rowsOf(a, p.t)).req, CREDITED.req)
     const again = await presentAtRest(a, p); assert.deepEqual([again.result?.isMerge, again.result?.satoshis], [true, 0], JSON.stringify(again))
   })
+  for (const [where, large, submit] of [['inline, the first broadcaster down', false, present], ['at rest', true, presentAtRest]]) {
+    await check(`a node's word is taken for the payment's own transaction, ${where}: an answer naming its ancestor, seen or refused, is no word for it: not judged, nothing stored; one naming the payment credits it, once`, async () => {
+      const p = make({ large, between: true }), before = await balance(a); said = 'down'
+      for (const says of ['SEEN_ON_NETWORK', 'DOUBLE_SPEND_ATTEMPTED', 'REJECTED']) {
+        arcWord = { says, names: p.ancestor }
+        const sends = arcSends
+        notJudged(await keepsNothing(a, p.t, 'none', () => submit(a, p)), p.t); assert.equal(arcSends, sends + 1)
+      }
+      arcWord = { says: 'SEEN_ON_NETWORK', names: p.t }
+      const r = await submit(a, p); assert.deepEqual(r.result, FIRST(p.t), JSON.stringify(r)); assert.equal(await balance(a), before + 1000)
+      const again = await submit(a, p); assert.deepEqual([again.result?.isMerge, again.result?.satoshis], [true, 0], JSON.stringify(again)); assert.equal(await balance(a), before + 1000)
+      assert.deepEqual((await rowsOf(a, p.t)).req, CREDITED.req)
+    })
+  }
   await check('a payment at rest the second source knows is credited, the broadcaster not asked', async () => {
     const p = make({ large: true }), sends = asked.length, before = await balance(a); holds.add(p.t); said = 'accepted'
     const r = await presentAtRest(a, p); assert.deepEqual(r.result, FIRST(p.t), JSON.stringify(r))

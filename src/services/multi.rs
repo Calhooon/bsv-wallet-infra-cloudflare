@@ -94,9 +94,10 @@ impl BroadcastService for MultiProvider {
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         let arc_t0 = js_sys::Date::now();
-        let arc_result = self.arc.broadcast_raw_tx(raw_hex).await;
+        let arc_result = self.arc.broadcast_raw_tx(raw_hex, txid).await;
         let arc_ms = js_sys::Date::now() - arc_t0;
         let arc_outcome = match &arc_result {
             Ok(_) => "ok",
@@ -117,7 +118,7 @@ impl BroadcastService for MultiProvider {
             Err(BroadcastError::PolicyRefusal(r)) => Err(BroadcastError::PolicyRefusal(r)),
             Err(BroadcastError::ServiceError(_)) => {
                 let woc_t0 = js_sys::Date::now();
-                let r = self.woc.broadcast_raw_tx(raw_hex).await;
+                let r = self.woc.broadcast_raw_tx(raw_hex, txid).await;
                 worker::console_log!(
                     "BENCH broadcast.woc[raw]: {:.0} ms",
                     js_sys::Date::now() - woc_t0
@@ -130,9 +131,10 @@ impl BroadcastService for MultiProvider {
     async fn broadcast_beef(
         &self,
         beef_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         let arc_t0 = js_sys::Date::now();
-        let arc_result = self.arc.broadcast_beef(beef_hex).await;
+        let arc_result = self.arc.broadcast_beef(beef_hex, txid).await;
         let arc_ms = js_sys::Date::now() - arc_t0;
         let arc_outcome = match &arc_result {
             Ok(_) => "ok",
@@ -154,7 +156,7 @@ impl BroadcastService for MultiProvider {
             Err(BroadcastError::PolicyRefusal(r)) => Err(BroadcastError::PolicyRefusal(r)),
             Err(BroadcastError::ServiceError(_)) => {
                 let woc_t0 = js_sys::Date::now();
-                let r = self.woc.broadcast_beef(beef_hex).await;
+                let r = self.woc.broadcast_beef(beef_hex, txid).await;
                 worker::console_log!(
                     "BENCH broadcast.woc[beef]: {:.0} ms",
                     js_sys::Date::now() - woc_t0
@@ -175,8 +177,11 @@ impl crate::broadcast_at_rest::StreamBroadcast<wasm_bindgen::JsValue> for MultiP
         stored: &S,
         offset: u64,
         length: u64,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
-        self.arc.broadcast_beef_body(stored, offset, length).await
+        self.arc
+            .broadcast_beef_body(stored, offset, length, txid)
+            .await
     }
 }
 

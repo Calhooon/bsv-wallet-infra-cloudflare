@@ -166,18 +166,21 @@ impl std::fmt::Debug for BroadcastError {
 // Broadcast trait
 // =============================================================================
 
-/// Transaction broadcast service.
+/// Transaction broadcast service. `txid` is the transaction the send is for: a
+/// provider's answer is a word on it only where the answer is about it.
 pub trait BroadcastService {
     /// Broadcast a raw transaction hex. Returns txid and propagation status.
     fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
+        txid: &str,
     ) -> impl std::future::Future<Output = std::result::Result<BroadcastResult, BroadcastError>>;
 
     /// Broadcast a BEEF hex (for providers that support it, falls back to raw tx extraction).
     fn broadcast_beef(
         &self,
         beef_hex: &str,
+        txid: &str,
     ) -> impl std::future::Future<Output = std::result::Result<BroadcastResult, BroadcastError>>;
 }
 

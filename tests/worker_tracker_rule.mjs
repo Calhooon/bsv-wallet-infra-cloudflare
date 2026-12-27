@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { postedTxid } from './support/posted_txid.mjs'
 import { notJudged as notHeldYet, refusedAs, storeOf, storeUncredited } from './support/received_payment.mjs'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
 const { AuthFetch, ProtoWallet, PrivateKey, Transaction, P2PKH, LockingScript } = await import(process.env.BSV_SDK_MODULE)
@@ -1060,13 +1061,13 @@ const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.tes
   }
   if (atRestCall && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
     atRestSends++
-    await request.arrayBuffer()
-    return json({ txid: '', txStatus: heldArcade === 'accept' ? 'SEEN_ON_NETWORK' : 'ANNOUNCED_TO_NETWORK' })
+    return json({ txid: postedTxid(Buffer.from(await request.arrayBuffer())), txStatus: heldArcade === 'accept' ? 'SEEN_ON_NETWORK' : 'ANNOUNCED_TO_NETWORK' })
   }
   // While `heldArcTakes`, ARC takes the monitor's send of a BEEF at rest.
   if (heldArcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
-    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
-    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
+    let body = null
+    try { body = Buffer.from(await request.arrayBuffer()) } catch { /* the race's loser, cancelled */ }
+    return json({ txid: postedTxid(body), txStatus: 'SEEN_ON_NETWORK' })
   }
   if (url.host === 'arcade.test' && url.pathname === '/events') {
     const txStatus = heldArcade === 'accept' ? 'SEEN_ON_NETWORK' : 'RECEIVED'
@@ -1611,7 +1612,7 @@ const headerRoots = new Map()
 const signer = await boot({ BROADCASTER: 'arc', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'false' }, async request => {
   const url = new URL(request.url)
   const json = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
-  if (request.method === 'POST' && url.pathname === '/v1/tx') { signerPosts++; return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' }) }
+  if (request.method === 'POST' && url.pathname === '/v1/tx') { signerPosts++; return json({ txid: postedTxid(Buffer.from(await request.arrayBuffer())), txStatus: 'SEEN_ON_NETWORK' }) }
   if (url.host === 'headers.test' && url.pathname === '/findChainTipHeaderHex') return json({ status: 'success', value: { height: tipHeight, hash: MINING.hash } })
   if (url.host === 'headers.test' && url.pathname === '/getHeaders') return json({ status: 'success', value: MINING.headers })
   if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {

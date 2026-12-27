@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { postedTxid } from './support/posted_txid.mjs'
 import { notJudged, refusedAs, storeOf } from './support/received_payment.mjs'
 
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
@@ -137,7 +138,7 @@ let networkKnows = false
 // While `networkDenies` (and `networkKnows` is not set), it answers that it knows none of them.
 let networkDenies = false
 // While `arcSays` is set, ARC answers each post, recorded as above, with its HTTP status `http` (200)
-// and its `body`; with `known`, the second source knows every transaction from then on.
+// and its `body` (an empty `txid` in it stands for the posted payment's own); with `known`, the second source knows every transaction from then on.
 let arcSays = null
 // While `arcHold` is set, ARC reads each post whole, notes its length in `posted`, and answers with no
 // node's word when `until` settles.
@@ -168,16 +169,18 @@ const outbound = async request => {
       { headers: { 'content-type': 'text/event-stream' } })
   }
   if (arcOver && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
-    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
+    let body = null
+    try { body = Buffer.from(await request.arrayBuffer()) } catch { /* the race's loser, cancelled */ }
     const txStatus = { seen: 'SEEN_ON_NETWORK', rejected: 'REJECTED' }[arcOver]
-    return new Response(JSON.stringify({ txid: '', txStatus }) + ' '.repeat(1_300_000),
+    return new Response(JSON.stringify({ txid: postedTxid(body), txStatus }) + ' '.repeat(1_300_000),
       { headers: { 'content-type': 'application/json' } })
   }
   if (arcHold && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
     const { posted, until } = arcHold
-    posted.push((await request.arrayBuffer()).byteLength)
+    const body = Buffer.from(await request.arrayBuffer())
+    posted.push(body.length)
     await until
-    return new Response(JSON.stringify({ txid: '', txStatus: 'ANNOUNCED_TO_NETWORK' }), { headers: { 'content-type': 'application/json' } })
+    return new Response(JSON.stringify({ txid: postedTxid(body), txStatus: 'ANNOUNCED_TO_NETWORK' }), { headers: { 'content-type': 'application/json' } })
   }
   if ((arcAnswers || arcSays) && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
     let bytes = null
@@ -193,9 +196,10 @@ const outbound = async request => {
     postBodies.push(bytes)
     if (arcSays) {
       if (arcSays.known) networkKnows = true
-      return new Response(JSON.stringify(arcSays.body), { status: arcSays.http ?? 200, headers: { 'content-type': 'application/json' } })
+      const body = arcSays.body.txid === '' ? { ...arcSays.body, txid: postedTxid(bytes) } : arcSays.body
+      return new Response(JSON.stringify(body), { status: arcSays.http ?? 200, headers: { 'content-type': 'application/json' } })
     }
-    return new Response(JSON.stringify({ txid: '', txStatus: 'SEEN_ON_NETWORK' }),
+    return new Response(JSON.stringify({ txid: postedTxid(bytes), txStatus: 'SEEN_ON_NETWORK' }),
       { headers: { 'content-type': 'application/json' } })
   }
   if (networkKnows && url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {
@@ -929,6 +933,8 @@ print(json.dumps(statements))
   {
     const seen = txStatus => ({ body: { txid: '', txStatus } })
     const refusal = (status, detail) => ({ http: status, body: { status, title: 'fixture', detail } })
+    // The transaction each payment below spends, in its bundle without a proof.
+    const ANCESTOR = chain(79).txid
     let k = 0
     for (const [label, answer, expected] of [
       ...['SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'MINED', 'IMMUTABLE'].map(w => [w, seen(w), 'credited']),
@@ -938,6 +944,13 @@ print(json.dumps(statements))
       ...['RECEIVED', 'STORED', 'ANNOUNCED_TO_NETWORK', 'ACCEPTED_BY_NETWORK'].map(w => [w, seen(w), 'not judged']),
       ['a policy refusal', refusal(465, 'local fixture policy refusal'), 'not judged'],
       ['a page', { http: 503, body: 'SEEN_ON_NETWORK' }, 'not judged'],
+      // A node's word is taken for the payment's own transaction: an answer that names another of the
+      // bundle, or a take that names none, is no word, and the second source is asked.
+      ...['SEEN_ON_NETWORK', 'MINED', 'DOUBLE_SPEND_ATTEMPTED', 'REJECTED'].map(w => [`${w} naming its ancestor`, { body: { txid: ANCESTOR, txStatus: w } }, 'not judged']),
+      ['SEEN_ON_NETWORK naming no transaction', { body: { txStatus: 'SEEN_ON_NETWORK' } }, 'not judged'],
+      ['a transaction already known, naming none', refusal(461, 'txn-already-known'), 'not judged'],
+      ['SEEN_ON_NETWORK naming its ancestor, the second source then knowing it', { body: { txid: ANCESTOR, txStatus: 'SEEN_ON_NETWORK' }, known: true }, 'credited'],
+      ['a rejection naming its ancestor, the second source then knowing it', { body: { txid: ANCESTOR, txStatus: 'REJECTED' }, known: true }, 'credited'],
       ['a double spend', seen('DOUBLE_SPEND_ATTEMPTED'), 'doubleSpend'],
       ['a rejection', seen('REJECTED'), 'invalidTx'],
       ['a double spend, the second source then knowing it', { ...seen('DOUBLE_SPEND_ATTEMPTED'), known: true }, 'credited next'],

@@ -755,10 +755,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             });
 
             let broadcast_result = match &beef_hex_opt {
-                Some(beef_hex) => self.broadcast.broadcast_beef(beef_hex).await,
+                Some(beef_hex) => self.broadcast.broadcast_beef(beef_hex, provided_txid).await,
                 None => {
                     let raw_tx_hex = hex::encode(raw_tx);
-                    self.broadcast.broadcast_raw_tx(&raw_tx_hex).await
+                    self.broadcast
+                        .broadcast_raw_tx(&raw_tx_hex, provided_txid)
+                        .await
                 }
             };
 

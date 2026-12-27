@@ -134,6 +134,7 @@ impl StreamBroadcast<HostBody> for Drain {
         stored: &S,
         offset: u64,
         length: u64,
+        _txid: &str,
     ) -> Result<BroadcastResult, BroadcastError> {
         for _ in 0..self.endpoints {
             let mut body = stored
