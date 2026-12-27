@@ -9,7 +9,7 @@ use crate::d1::chunks::{fetch_all_chunked, json_in, placeholders};
 use crate::error::{Error, Result};
 use crate::{
     d1::{QVal, Query},
-    door::bounds::MAX_LIST_LIMIT,
+    door::{amounts, bounds::MAX_LIST_LIMIT},
 };
 use serde::{Deserialize, Serialize};
 
@@ -978,86 +978,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
         let rows: Vec<AnalyticsRow> = Query::new(sql).bind(user_id).fetch_all(self.db).await?;
 
-        let ms_24h = 24 * 60 * 60 * 1000u64;
-        let ms_7d = 7 * ms_24h;
-        let ms_30d = 30 * ms_24h;
-
-        // sender → (tx_count, satoshis)
-        let mut w_24h: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut w_7d: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut w_30d: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut w_all: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut total_actions = 0u64;
-
-        for row in &rows {
-            let sats = row.satoshis.map(|v| v as u64).unwrap_or(0);
-            if sats == 0 {
-                continue;
-            }
-
-            let sender = row.sender.clone().unwrap_or_else(|| "unknown".to_string());
-            total_actions += 1;
-
-            // Always add to all-time
-            let e = w_all.entry(sender.clone()).or_insert((0, 0));
-            e.0 += 1;
-            e.1 += sats;
-
-            // Time-windowed buckets
-            if let Some(ts) = row.ts_ms.map(|v| v as u64) {
-                if now_ms > 0 {
-                    let age = now_ms.saturating_sub(ts);
-                    if age <= ms_24h {
-                        let e = w_24h.entry(sender.clone()).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += sats;
-                    }
-                    if age <= ms_7d {
-                        let e = w_7d.entry(sender.clone()).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += sats;
-                    }
-                    if age <= ms_30d {
-                        let e = w_30d.entry(sender.clone()).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += sats;
-                    }
-                }
-            }
-        }
-
-        fn build_window(map: &HashMap<String, (u64, u64)>) -> AnalyticsWindowResult {
-            let mut senders: Vec<AnalyticsSenderItem> = map
-                .iter()
-                .map(|(k, (count, sats))| AnalyticsSenderItem {
-                    sender: k.clone(),
-                    tx_count: *count,
-                    satoshis: *sats,
-                })
-                .collect();
-            senders.sort_by_key(|s| std::cmp::Reverse(s.satoshis));
-
-            let total_revenue = senders.iter().map(|s| s.satoshis).sum();
-            let total_transactions = senders.iter().map(|s| s.tx_count).sum();
-            let unique_senders = senders.len() as u64;
-
-            AnalyticsWindowResult {
-                total_revenue,
-                total_transactions,
-                unique_senders,
-                senders,
-            }
-        }
-
-        Ok(GetAnalyticsSummaryResult {
-            windows: GetAnalyticsWindows {
-                h24: build_window(&w_24h),
-                d7: build_window(&w_7d),
-                d30: build_window(&w_30d),
-                all_time: build_window(&w_all),
-            },
-            total_actions,
-        })
+        summarize(&rows, now_ms)
     }
 
     // =========================================================================
@@ -1217,10 +1138,153 @@ pub(crate) fn action_outputs_sql(n: usize, include_locking_scripts: bool) -> Str
     )
 }
 
+/// Transactions and satoshis by sender, in one window of time.
+type BySender = HashMap<String, (u64, u64)>;
+
+/// The summary of `rows` at `now_ms`; amounts that cannot be added are refused.
+fn summarize(rows: &[AnalyticsRow], now_ms: u64) -> Result<GetAnalyticsSummaryResult> {
+    let ms_24h = 24 * 60 * 60 * 1000u64;
+    let ms_7d = 7 * ms_24h;
+    let ms_30d = 30 * ms_24h;
+
+    let mut w_24h = BySender::new();
+    let mut w_7d = BySender::new();
+    let mut w_30d = BySender::new();
+    let mut w_all = BySender::new();
+    let mut total_actions = 0u64;
+
+    fn count(window: &mut BySender, sender: &str, sats: u64) -> Result<()> {
+        let e = window.entry(sender.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = amounts::sum_of_stored(e.1, sats)?;
+        Ok(())
+    }
+
+    for row in rows {
+        let sats = row.satoshis.map(|v| v as u64).unwrap_or(0);
+        if sats == 0 {
+            continue;
+        }
+
+        let sender = row.sender.as_deref().unwrap_or("unknown");
+        total_actions += 1;
+
+        // Always add to all-time
+        count(&mut w_all, sender, sats)?;
+
+        // Time-windowed buckets
+        if let Some(ts) = row.ts_ms.map(|v| v as u64) {
+            if now_ms > 0 {
+                let age = now_ms.saturating_sub(ts);
+                if age <= ms_24h {
+                    count(&mut w_24h, sender, sats)?;
+                }
+                if age <= ms_7d {
+                    count(&mut w_7d, sender, sats)?;
+                }
+                if age <= ms_30d {
+                    count(&mut w_30d, sender, sats)?;
+                }
+            }
+        }
+    }
+
+    fn build_window(map: &BySender) -> Result<AnalyticsWindowResult> {
+        let mut senders: Vec<AnalyticsSenderItem> = map
+            .iter()
+            .map(|(k, (count, sats))| AnalyticsSenderItem {
+                sender: k.clone(),
+                tx_count: *count,
+                satoshis: *sats,
+            })
+            .collect();
+        senders.sort_by_key(|s| std::cmp::Reverse(s.satoshis));
+
+        let total_revenue = senders
+            .iter()
+            .try_fold(0, |sum, s| amounts::sum_of_stored(sum, s.satoshis))?;
+        let total_transactions = senders.iter().map(|s| s.tx_count).sum();
+        let unique_senders = senders.len() as u64;
+
+        Ok(AnalyticsWindowResult {
+            total_revenue,
+            total_transactions,
+            unique_senders,
+            senders,
+        })
+    }
+
+    Ok(GetAnalyticsSummaryResult {
+        windows: GetAnalyticsWindows {
+            h24: build_window(&w_24h)?,
+            d7: build_window(&w_7d)?,
+            d30: build_window(&w_30d)?,
+            all_time: build_window(&w_all)?,
+        },
+        total_actions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_summary_of_amounts_that_cannot_be_added_is_a_refusal() {
+        let now = 10_000_000_000_000u64;
+        let row = |sender: &str, satoshis: f64, ts: u64| AnalyticsRow {
+            satoshis: Some(satoshis),
+            sender: Some(sender.to_string()),
+            ts_ms: Some(ts as f64),
+        };
+        let supply = 2_100_000_000_000_000.0;
+        let one_sender: Vec<_> = (0..8_785).map(|_| row("a", supply, now)).collect();
+        // Each sender's own sum holds, and the senders' together does not; long
+        // ago, so in the window of all time alone.
+        let apart: Vec<_> = (0..8_785)
+            .map(|n| row(if n % 2 == 0 { "a" } else { "b" }, supply, 1))
+            .collect();
+        for rows in [one_sender, apart] {
+            assert!(matches!(
+                summarize(&rows, now),
+                Err(Error::ValidationError(_))
+            ));
+            // One fewer can be added.
+            let held = summarize(&rows[1..], now).unwrap();
+            assert_eq!(
+                held.windows.all_time.total_revenue,
+                8_784 * 2_100_000_000_000_000
+            );
+        }
+    }
+
+    #[test]
+    fn a_summary_adds_each_window_by_sender() {
+        let day = 24 * 60 * 60 * 1000u64;
+        let now = 100 * day;
+        let row = |sender: Option<&str>, satoshis: f64, age: u64| AnalyticsRow {
+            satoshis: Some(satoshis),
+            sender: sender.map(str::to_string),
+            ts_ms: Some((now - age) as f64),
+        };
+        let rows = [
+            row(Some("a"), 1_000.0, 0),
+            row(Some("a"), 2_000.0, 2 * day),
+            row(Some("b"), 5_000.0, 8 * day),
+            row(None, 7.0, 40 * day),
+        ];
+        let got = summarize(&rows, now).unwrap();
+        let of =
+            |w: &AnalyticsWindowResult| (w.total_revenue, w.total_transactions, w.unique_senders);
+        assert_eq!(of(&got.windows.h24), (1_000, 1, 1));
+        assert_eq!(of(&got.windows.d7), (3_000, 2, 1));
+        assert_eq!(of(&got.windows.d30), (8_000, 3, 2));
+        assert_eq!(of(&got.windows.all_time), (8_007, 4, 3));
+        assert_eq!(got.windows.all_time.senders[0].sender, "b");
+        assert_eq!(got.windows.all_time.senders[2].sender, "unknown");
+        assert_eq!(got.total_actions, 4);
+    }
 
     // =========================================================================
     // VALID_OUTPUT_STATUSES constant

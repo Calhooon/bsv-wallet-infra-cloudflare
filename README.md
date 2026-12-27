@@ -50,9 +50,11 @@ than 64 KiB; a label and an output tag each count 128 bytes a mention beside
 their own and 128 more once for each different name of the call, and a basket
 name, once however many outputs name it, and a certificate's field each count
 256; a call over any of these refused whole, `-32602`, before anything of it is
-stored; `door::text`), the amounts a call names (each, and their total, at most
-the coin's whole supply, 2,100,000,000,000,000 satoshis; a call over it refused
-whole, `-32602`, before anything of it is stored; `door::amounts`), and two rate
+stored; `door::text`), the amounts a call names (each a whole number, and each,
+and their total, at most the coin's whole supply, 2,100,000,000,000,000
+satoshis; a transaction given to be processed is held to the same rule, read
+from its own bytes, in every mode of sending; a call over it refused whole,
+`-32602`, before anything of it is stored; `door::amounts`), and two rate
 limits counted by the platform's rate-limit bindings, 300 a minute per address before authentication and
 1,000 a minute per identity after it (429 with the draft-8 `RateLimit`
 headers). The bindings are approximate by the platform's own design: each

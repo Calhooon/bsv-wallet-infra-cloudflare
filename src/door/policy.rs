@@ -220,8 +220,45 @@ mod tests {
         assert_eq!(action_of(&[json!(1_000), json!(2_000)]), Ok(()));
         assert_eq!(action_of(&[json!(SUPPLY)]), Ok(()));
         assert_eq!(action_of(&[json!(SUPPLY - 1), json!(1)]), Ok(()));
-        // What is not a whole number is the method's own to refuse.
-        assert_eq!(action_of(&[json!(-1), json!("1"), json!(1.5)]), Ok(()));
+        assert_eq!(action_of(&[json!(0)]), Ok(()));
+        assert_eq!(action_of(&[]), Ok(()));
+    }
+
+    #[test]
+    fn an_amount_that_is_not_a_whole_number_is_an_invalid_parameter() {
+        let refusal =
+            Err("outputs[].satoshis must be a whole number, at most 2100000000000000".to_string());
+        for written in [
+            "1000.0",
+            "1.5",
+            "1e3",
+            "2.1e15",
+            "2100000000000000.1",
+            "-1",
+            "-0",
+            "-1.5",
+            "\"1000\"",
+            "\"\"",
+            "null",
+            "true",
+            "[1000]",
+            "{}",
+        ] {
+            let amount: Value = serde_json::from_str(written).unwrap();
+            assert_eq!(
+                action_of(std::slice::from_ref(&amount)),
+                refusal,
+                "{written}"
+            );
+            assert_eq!(action_of(&[json!(1), amount]), refusal, "{written}");
+        }
+        for unnamed in [
+            json!([{}, { "outputs": [{ "lockingScript": "51", "outputDescription": "" }] }]),
+            json!([{}, ["an action", null, null, [["51"]]]]),
+        ] {
+            let said = check_request("createAction", &unnamed, "02aa", &json!(4)).map_err(message);
+            assert_eq!(said, refusal);
+        }
     }
 
     #[test]

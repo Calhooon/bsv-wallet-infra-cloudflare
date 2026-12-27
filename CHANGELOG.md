@@ -6,9 +6,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
 
 ## 0.8.11, 2026-12-27: amounts are held to the supply and their sums are checked
 
-- An amount of satoshis in a call, and the total of a call's amounts, is at
-  most the coin's whole supply; a call over it is refused whole, as an invalid
-  parameter, and nothing of it is stored.
+- An amount is a whole number. An amount of satoshis in a call, and the total
+  of a call's amounts, is at most the coin's whole supply; a call over it is
+  refused whole, as an invalid parameter, and nothing of it is stored.
+- A transaction given to be processed is held to the same rule, read from its
+  own bytes, in every mode of sending.
 - Sums of amounts are checked: a call whose amounts cannot be added ends in a
   refusal.
 - A call of amounts inside the supply meets what it met before.
