@@ -18,12 +18,12 @@ const raw = (prev, script, marker, outputs = 1, value = 1000) => Buffer.concat([
 // A BEEF V2 head with one bump: `parent` alone in a block at `height` (its root is its txid).
 const bumped = (parent, height) => Buffer.concat([u32(0xefbe0002), Buffer.from([1, 0xfe]), u32(height), Buffer.from([1, 1, 0, 2]), hash(parent)])
 const provenBeef = (parent, height) => Buffer.concat([bumped(parent, height), Buffer.from([1, 1, 0]), parent])
-const boot = async (bindings, outboundService) => {
+const boot = async (bindings, outboundService, options = {}) => {
   const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'),
     modulesRules: [{ type: 'ESModule', include: ['**/*.js', '**/*.mjs'] }, { type: 'CompiledWasm', include: ['**/*.wasm'] }],
     compatibilityDate: '2024-01-01', host: '127.0.0.1', port: 0,
     bindings: { SERVER_PRIVATE_KEY: PrivateKey.fromRandom().toHex(), MONITOR_TRIGGER_KEY: 'fixture-monitor', ...bindings },
-    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService })
+    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService, ...options })
   const base = await mf.ready
   const db = await mf.getD1Database('DB')
   for (const name of readdirSync('migrations').filter(n => n.endsWith('.sql')).sort()) {
@@ -885,6 +885,181 @@ for (const setting of ['true', 'false']) {
       assert.deepEqual(await send(39, 'down', [400, '258: txn-mempool-conflict'], 'mined'), ['sending', 'doubleSpend', 'sending', null, 0])
     })
   } finally { await q.mf.dispose() }
+}
+// The monitor's send inside its part of the pass, on a clock the test sets: the Worker's clock moves
+// on by what an answer's `fixture-clock-ms` says, so no test waits. The second source, asked once a
+// request sent and not taken, moves it 25 seconds: four sends start inside the 90, at 0, 25, 50 and 75.
+// An ask in which `step` is set moves it by that much instead, once. The store answers for an object
+// unless the test's `store.test` answers 503 for its key. The second source knows the txids in `held`.
+{
+  const clocked = `import { env } from 'cloudflare:workers'
+import worker from './shim.mjs'
+export * from './shim.mjs'
+export default worker
+const Real = Date, send = globalThis.fetch
+let ahead = 0
+globalThis.Date = class extends Real {
+  constructor(...args) { if (args.length) super(...args); else super(Real.now() + ahead) }
+  static now() { return Real.now() + ahead }
+}
+globalThis.fetch = async (...args) => {
+  const response = await send.apply(globalThis, args)
+  ahead += Number(response.headers.get('fixture-clock-ms') ?? 0)
+  return response
+}
+const store = Object.getPrototypeOf(env.BLOBS), head = store.head
+store.head = async function (key) {
+  if ((await send('https://store.test/' + key)).status === 503) throw new Error('fixture: the store does not answer')
+  return head.call(this, key)
+}`
+  const asks = [], urls = [], silent = new Set(), held = new Set()
+  let ahead = 0, step = null
+  const m = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test' }, async request => {
+    const url = new URL(request.url)
+    urls.push(request.url)
+    const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } })
+    if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
+    if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
+      const { txids } = JSON.parse(await request.text())
+      const ms = step ?? 25000
+      asks.push(...txids); ahead += ms; step = null
+      return json(txids.map(t => held.has(t) ? { txid: t } : { txid: t, error: 'unknown' }), 200, { 'fixture-clock-ms': String(ms) })
+    }
+    if (url.host === 'store.test' && silent.has(url.pathname)) return new Response('', { status: 503 })
+    return new Response('not found', { status: 404 })
+  }, { script: clocked, scriptPath: resolve('build/worker/clocked.mjs') })
+  try {
+    const wait = async (n, attempts, created) => {
+      const s = await m.seed(n, false, 'sending')
+      await m.exec("UPDATE proven_tx_reqs SET status = 'unsent', attempts = ?, created_at = ?, updated_at = ? WHERE txid = ?", attempts, created, created, s.txid)
+      return s.txid
+    }
+    const older = async (from, count) => {
+      const made = []
+      for (let i = 0; i < count; i++) made.push(await wait(from + i, 3, `2026-01-01T00:00:0${i}.000Z`))
+      return made
+    }
+    // A request made now, on the Worker's clock.
+    const fresh = n => wait(n, 0, new Date(Date.now() + ahead + 1000).toISOString())
+    const rest = () => m.exec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE status = 'unsent'")
+    const request = t => m.db.prepare('SELECT status, attempts, history, updated_at FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
+    // The largest history the request's row holds: one byte more and the store refuses the write.
+    const fill = async t => {
+      let kept = 0, over = 8e6
+      while (over - kept > 1) {
+        const n = (kept + over) >> 1
+        try { await m.exec('UPDATE proven_tx_reqs SET history = ? WHERE txid = ?', JSON.stringify({ previous: 'x'.repeat(n) }), t); kept = n } catch (e) { assert.match(String(e), /too ?big/i); over = n }
+      }
+      assert.ok(kept > 0 && over < 8e6, `no largest history found: ${kept}`)
+    }
+    const tried = async t => { const r = await m.db.prepare('SELECT status, attempts FROM proven_tx_reqs WHERE txid = ?').bind(t).first(); return [r.status, r.attempts] }
+    // One pass: its own answer, and the waiting requests it sent, in order.
+    const pass = async waiting => {
+      asks.length = 0
+      const response = await m.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', m.base), { method: 'POST' })
+      const text = await response.text(); assert.equal(response.status, 200, text)
+      return { ran: JSON.parse(text), sent: asks.filter(t => waiting.includes(t)) }
+    }
+    await check('m1 with more waiting requests than the send\'s 90 seconds hold, the pass runs its later tasks, a proof asked for and an abandoned draft\'s coin freed, and the requests not reached are unchanged', async () => {
+      const waiting = await older(1, 6)
+      const sent = await m.seed(20, false, 'unproven'), draft = await m.seed(21)
+      await m.exec("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?", sent.txid)
+      await m.exec("UPDATE transactions SET updated_at = datetime('now', '-1 hour') WHERE transaction_id = ?", draft.childId)
+      const before = await Promise.all(waiting.map(request))
+      const p = await pass(waiting)
+      assert.deepEqual(p.sent, waiting.slice(0, 4))
+      for (const t of waiting.slice(0, 4)) { const r = await request(t); assert.deepEqual([r.status, r.attempts], ['unsent', 4]) }
+      assert.deepEqual(await Promise.all(waiting.slice(4).map(request)), before.slice(4))
+      assert.ok(asks.includes(sent.txid), 'no proof was asked for'); assert.equal(p.ran.proofs_checked, 1, JSON.stringify(p.ran))
+      assert.equal(p.ran.abandoned_failed, 1, JSON.stringify(p.ran)); assert.equal((await m.row(draft)).tx_status, 'failed')
+      const coin = await m.db.prepare('SELECT o.spendable, o.spent_by FROM outputs o JOIN transactions t ON t.transaction_id = o.transaction_id WHERE t.reference = ?').bind('parent-21').first()
+      assert.deepEqual(coin, { spendable: 1, spent_by: null })
+      await rest()
+    })
+    await check('m2 over three passes of the send\'s 90 seconds, its sends go to the least-tried requests first, then the oldest made: a request new to each pass is sent first in it', async () => {
+      const waiting = await older(31, 6), made = []
+      const next = async i => { made.push(await fresh(41 + i)); return (await pass([...waiting, ...made])).sent }
+      assert.deepEqual(await next(0), [made[0], ...waiting.slice(0, 3)])
+      assert.deepEqual(await next(1), [made[1], made[0], waiting[3], waiting[4]])
+      assert.deepEqual(await next(2), [made[2], made[1], made[0], waiting[5]])
+      await rest()
+    })
+    await check('m4 a request whose stored BEEF the store does not answer for has an attempt counted, and it waits', async () => {
+      const [held] = await older(96, 1), before = await request(held)
+      const { id } = await m.db.prepare('SELECT proven_tx_req_id AS id FROM proven_tx_reqs WHERE txid = ?').bind(held).first()
+      silent.add(`/proven_tx_reqs/${id}/input_beef`)
+      const p = await pass([held]), r = await request(held)
+      assert.deepEqual(p.sent, []); assert.ok(p.ran.errors.some(e => e.includes('the stored BEEF')), JSON.stringify(p.ran))
+      assert.deepEqual([r.status, r.attempts], ['unsent', 4]); assert.ok(r.updated_at > before.updated_at, r.updated_at)
+      await rest()
+    })
+    // A request tried once, made before two others tried once.
+    const three = async from => {
+      const made = []
+      for (let i = 0; i < 3; i++) made.push(await wait(from + i, 1, `2026-01-01T00:00:0${i}.000Z`))
+      return made
+    }
+    await check('m5 a request whose row has no room for a note does not stop those behind it: the pass says so, its attempt is counted, and it sinks behind a request tried less', async () => {
+      const [full, ...behind] = await three(101)
+      await fill(full)
+      const p = await pass([full, ...behind])
+      assert.deepEqual(p.sent, [full, ...behind]); assert.equal(p.ran.send_errors, 3, JSON.stringify(p.ran))
+      assert.ok(p.ran.errors.some(e => e.startsWith(`${full}: its send not recorded`)), JSON.stringify(p.ran.errors))
+      for (const t of [full, ...behind]) assert.deepEqual(await tried(t), ['unsent', 2])
+      const later = await wait(104, 1, '2026-01-01T00:00:09.000Z')
+      assert.deepEqual((await pass([full, ...behind, later])).sent, [later, full, ...behind])
+      assert.deepEqual(await tried(full), ['unsent', 3])
+      await rest()
+    })
+    await check('m6 a request none of whose writes is kept does not stop those behind it, and the pass says its attempt is not counted', async () => {
+      const [shut, ...behind] = await three(111)
+      await m.exec(`CREATE TRIGGER fixture_shut BEFORE UPDATE ON proven_tx_reqs WHEN OLD.txid = '${shut}' BEGIN SELECT RAISE(ABORT, 'fixture: shut'); END`)
+      try {
+        const p = await pass([shut, ...behind])
+        assert.deepEqual(p.sent, [shut, ...behind]); assert.ok(p.ran.errors.some(e => e.includes('attempt not counted')), JSON.stringify(p.ran.errors))
+        assert.deepEqual(await tried(shut), ['unsent', 1])
+        for (const t of behind) assert.deepEqual(await tried(t), ['unsent', 2])
+      } finally { await m.exec('DROP TRIGGER fixture_shut') }
+      await rest()
+    })
+    await check('m7 a request a node holds whose row has no room for the take: the pass says so, its attempt is counted, and those behind it are sent', async () => {
+      const [full, ...behind] = await three(121)
+      await fill(full); held.add(full)
+      const p = await pass([full, ...behind])
+      assert.deepEqual(p.sent, [full, ...behind]); assert.ok(p.ran.errors.some(e => e.startsWith(`${full}: its take not recorded`)), JSON.stringify(p.ran.errors))
+      for (const t of [full, ...behind]) assert.deepEqual(await tried(t), ['unsent', 2])
+      await rest()
+    })
+    await check('m8 a pass begun in the first minute of the day whose sends take more than a minute runs the tasks of that minute: an old request is purged and a nosend one is looked for', async () => {
+      const clear = () => m.exec('DELETE FROM proven_tx_reqs')
+      await clear()
+      // One ask moves the clock to a second past the next midnight, UTC.
+      const [mover] = await older(131, 1), now = Date.now() + ahead
+      step = 86400000 - now % 86400000 + 1000
+      await pass([mover]); await clear()
+      const begun = new Date(Date.now() + ahead)
+      assert.deepEqual([begun.getUTCHours(), begun.getUTCMinutes()], [0, 0], begun.toISOString())
+      const waiting = await older(141, 4), nosend = await m.seed(150)
+      await m.exec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE txid = ?", nosend.txid)
+      await m.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status, updated_at) VALUES (?, ?, 'invalid', datetime('now', '-60 days'))", 'ab'.repeat(32), Buffer.from([0]))
+      urls.length = 0
+      const p = await pass(waiting)
+      assert.deepEqual(p.sent, waiting); assert.ok(new Date(Date.now() + ahead).getUTCMinutes() > 0, 'the sends took less than a minute')
+      assert.equal(p.ran.purged, 1, JSON.stringify(p.ran)); assert.ok(urls.some(u => u.includes(nosend.txid)), 'the nosend request was not looked for')
+    })
+    await check('m9 requests the network does not know, put back among the waiting ones by the pass\'s proof task, keep their attempts: a request tried once and made after them is sent first in the next pass', async () => {
+      await m.exec('DELETE FROM proven_tx_reqs')
+      const back = await older(161, 5), known = await m.seed(170, false, 'unproven')
+      for (const t of [...back, known.txid]) await m.exec("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?", t)
+      held.add(known.txid)
+      await pass([])
+      for (const t of back) assert.deepEqual(await tried(t), ['unsent', 3])
+      const mine = await wait(171, 1, new Date(Date.now() + ahead + 1000).toISOString())
+      assert.deepEqual((await pass([...back, mine])).sent, [mine, ...back.slice(0, 3)])
+      assert.deepEqual(await tried(mine), ['unsent', 2])
+      assert.deepEqual(await Promise.all(back.map(tried)), [4, 4, 4, 3, 3].map(n => ['unsent', n]))
+    })
+  } finally { await m.mf.dispose() }
 }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

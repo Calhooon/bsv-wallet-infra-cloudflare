@@ -509,6 +509,10 @@ pub async fn run_monitor<
         errors: Vec::new(),
     };
 
+    // The pass's time, read once, before any task: a task that runs on a minute
+    // of the hour or the day decides by it, however long those before it took.
+    let began = Utc::now();
+
     // Task 1: Broadcast unsent/sending transactions
     match send_waiting(db, blobs, broadcast, proof_service).await {
         Ok((sent_count, err_count, send_errors)) => {
@@ -557,7 +561,7 @@ pub async fn run_monitor<
     }
 
     // Task 5: Unfail transactions (runs every ~10 min — when minute is divisible by 10)
-    if Utc::now().minute() % 10 < 5 {
+    if began.minute() % 10 < 5 {
         match unfail_transactions(db, blobs, proof_service, headers).await {
             Ok((recovered, unfail_errors)) => {
                 result.unfail_recovered = recovered;
@@ -568,7 +572,7 @@ pub async fn run_monitor<
     }
 
     // Task 6: Purge old transient data (hourly — every 12th cron cycle)
-    if Utc::now().minute() == 0 {
+    if began.minute() == 0 {
         let params = crate::types::PurgeParams {
             max_age_days: 30,
             purge_completed: true,
@@ -581,7 +585,7 @@ pub async fn run_monitor<
     }
 
     // Task 7: Check nosend transactions for external mining (daily at midnight UTC)
-    if Utc::now().hour() == 0 && Utc::now().minute() == 0 {
+    if began.hour() == 0 && began.minute() == 0 {
         match check_no_sends(db, blobs, proof_service, headers).await {
             Ok((found, nosend_errors)) => {
                 result.nosend_found = found;
@@ -592,7 +596,7 @@ pub async fn run_monitor<
     }
 
     // Task 8: Check chain height for reorgs
-    match check_chain_reorg(db, blobs, proof_service, headers).await {
+    match check_chain_reorg(db, blobs, proof_service, headers, began.minute()).await {
         Ok((detected, depth, reverified)) => {
             result.reorg_detected = detected;
             result.reorg_depth = depth;
@@ -627,11 +631,78 @@ pub async fn run_monitor<
 // Task 1: Broadcast unsent/sending transactions
 // =============================================================================
 
+/// The part of a pass in which `send_waiting` may start a send, from the
+/// task's own start; the rest of the pass is its other tasks'.
+const SEND_WAITING_BUDGET_MS: i64 = 90_000;
+
+/// Whether `send_waiting`, begun at `started_ms`, may start a send at
+/// `now_ms`. A send already begun is finished.
+fn send_may_start(started_ms: i64, now_ms: i64) -> bool {
+    now_ms - started_ms < SEND_WAITING_BUDGET_MS
+}
+
+/// The waiting requests of a pass, in the order they are sent: the least
+/// tried first, then the oldest made. A send that does not end in a take adds
+/// an attempt wherever the store takes that write, and a request put back
+/// among them keeps its attempts (`PUT_BACK_SQL`), so a request sent again and
+/// again sinks behind the rest.
+const WAITING_SQL: &str = "SELECT proven_tx_req_id, txid, status, attempts, \
+     hex(raw_tx) AS raw_tx, batch, hex(input_beef) AS input_beef \
+     FROM proven_tx_reqs WHERE status IN ('unsent', 'sending') \
+     ORDER BY attempts ASC, created_at ASC LIMIT 100";
+
+/// Puts a request the network does not know back among the waiting ones, with
+/// the attempts it has: it has been tried, and goes behind one tried less.
+/// Binds: updated_at, proven_tx_req_id.
+const PUT_BACK_SQL: &str = "UPDATE proven_tx_reqs \
+     SET status = 'unsent', updated_at = ? WHERE proven_tx_req_id = ? \
+     AND status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'reorg')";
+
+/// The attempt of a waiting request whose send wrote no record of its own.
+/// It adds nothing to the row's size, so a row with no room for a record
+/// still counts: `datetime('now')` is the shortest form of a time the table
+/// holds, five bytes shorter than a note's stamp, and a count below 2^31
+/// takes at most four.
+/// Binds: proven_tx_req_id.
+const COUNT_ATTEMPT_SQL: &str = "UPDATE proven_tx_reqs \
+     SET attempts = attempts + 1, updated_at = datetime('now') \
+     WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')";
+
+/// Counts the attempt; where even that is not written, the pass's result
+/// says so and the task goes on.
+async fn count_attempt(db: &D1Database, req_id: i64, error_msgs: &mut Vec<String>) {
+    if let Err(e) = Query::new(COUNT_ATTEMPT_SQL).bind(req_id).execute(db).await {
+        console_error!("send_waiting: req {}: attempt not counted: {}", req_id, e);
+        error_msgs.push(format!("req {}: attempt not counted: {}", req_id, e));
+    }
+}
+
+/// The record of a send that was not taken: its note, then its status with
+/// the attempt.
+async fn record_not_taken(
+    db: &D1Database,
+    req_id: i64,
+    txid: &str,
+    note: serde_json::Value,
+) -> crate::error::Result<()> {
+    crate::storage::tracker_rule::append_note(db, txid, note).await?;
+    Query::new("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
+        .bind(Utc::now().to_rfc3339())
+        .bind(req_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// A request is taken, and what its transaction's rows held is freed, only
 /// when a node is known to hold it (`services::held_by_a_node`); after any
 /// other answer the request waits for the next pass. The second source is
 /// asked at most once a request sent, so at most 100 times a pass (the
-/// `LIMIT` below).
+/// `LIMIT` of `WAITING_SQL`). No send starts once `SEND_WAITING_BUDGET_MS`
+/// has gone: a request not reached is left as it is for the next pass. Where a
+/// send's record cannot be written, its attempt is counted if the store takes
+/// that smaller write, the pass's result says what was not written, and the
+/// task goes on.
 async fn send_waiting<
     B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
     P: ProofService,
@@ -641,32 +712,30 @@ async fn send_waiting<
     broadcast: &B,
     proof_service: &P,
 ) -> Result<(u32, u32, Vec<String>)> {
-    // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
-    // accrue attempts and sink, so a wall of stuck rows can no longer
-    // permanently occupy the LIMIT-100 window and starve fresh sends
-    // (including the escalation's Rebroadcast → 'unsent' handoff).
-    let rows: Vec<UnsentTxRow> = Query::new(
-        "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx, \
-         batch, hex(input_beef) as input_beef \
-         FROM proven_tx_reqs \
-         WHERE status IN ('unsent', 'sending') \
-         ORDER BY attempts ASC, created_at ASC \
-         LIMIT 100",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| Error::from(e.to_string()))?;
+    let started_ms = crate::node_word::now_ms();
+
+    let rows: Vec<UnsentTxRow> = Query::new(WAITING_SQL)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
 
     let mut sent = 0u32;
     let mut errors = 0u32;
     let mut error_msgs: Vec<String> = Vec::new();
 
     for row in &rows {
+        if !send_may_start(started_ms, crate::node_word::now_ms()) {
+            break;
+        }
+
+        let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
         let txid = match &row.txid {
             Some(t) if !t.is_empty() => t.clone(),
-            _ => continue,
+            _ => {
+                count_attempt(db, req_id, &mut error_msgs).await;
+                continue;
+            }
         };
-        let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
         let attempts = row.attempts.unwrap_or(0.0) as i64;
 
         // Broadcast the SUBJECT TX with its ancestry: stored input_beef is
@@ -695,7 +764,8 @@ async fn send_waiting<
                     Ok(posted) => posted,
                     Err(e) => {
                         // The store did not answer: the row waits for the
-                        // next cycle as it is (no attempt counted).
+                        // next pass, its attempt counted.
+                        count_attempt(db, req_id, &mut error_msgs).await;
                         error_msgs.push(format!("{}: the stored BEEF: {}", txid, e));
                         continue;
                     }
@@ -749,7 +819,7 @@ async fn send_waiting<
                 } else if let Some(raw_hex) = raw_tx_hex {
                     broadcast.broadcast_raw_tx(raw_hex).await
                 } else {
-                    // Nothing broadcastable (no raw_tx). Bump attempts so the row
+                    // Nothing broadcastable (no raw_tx). Count the attempt so the row
                     // sinks in the ordering instead of clogging the window forever
                     // (review M-C), and surface it — this state should not exist.
                     console_error!(
@@ -757,14 +827,7 @@ async fn send_waiting<
                         req_id,
                         txid
                     );
-                    let now = Utc::now().to_rfc3339();
-                    let _ = Query::new(
-                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
-            )
-            .bind(now.as_str())
-            .bind(req_id)
-            .execute(db)
-            .await;
+                    count_attempt(db, req_id, &mut error_msgs).await;
                     continue;
                 }
             }
@@ -810,7 +873,11 @@ async fn send_waiting<
                         ],
                     );
                 }
-                let _ = batch.execute().await;
+                if let Err(e) = batch.execute().await {
+                    console_error!("send_waiting: {}: its take not recorded: {}", txid, e);
+                    error_msgs.push(format!("{}: its take not recorded: {}", txid, e));
+                    count_attempt(db, req_id, &mut error_msgs).await;
+                }
                 sent += 1;
             }
             Err(error) => {
@@ -820,19 +887,15 @@ async fn send_waiting<
                     crate::services::BroadcastError::ServiceError(_) => "serviceError",
                     crate::services::BroadcastError::PolicyRefusal(r) => r.outcome(),
                 };
-                crate::storage::tracker_rule::append_note(
-                    db,
-                    &txid,
-                    serde_json::json!({
-                        "when": Utc::now().to_rfc3339(), "what": "monitorBroadcastHint",
-                        "outcome": outcome, "words": error.hint_words(), "nextReaskMinutes": 5,
-                    }),
-                )
-                .await
-                .map_err(|e| Error::from(e.to_string()))?;
-                Query::new("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
-                    .bind(Utc::now().to_rfc3339()).bind(req_id).execute(db).await
-                    .map_err(|e| Error::from(e.to_string()))?;
+                let note = serde_json::json!({
+                    "when": Utc::now().to_rfc3339(), "what": "monitorBroadcastHint",
+                    "outcome": outcome, "words": error.hint_words(), "nextReaskMinutes": 5,
+                });
+                if let Err(e) = record_not_taken(db, req_id, &txid, note).await {
+                    console_error!("send_waiting: {}: its send not recorded: {}", txid, e);
+                    error_msgs.push(format!("{}: its send not recorded: {}", txid, e));
+                    count_attempt(db, req_id, &mut error_msgs).await;
+                }
                 errors += 1;
                 if error_msgs.len() < 5 {
                     error_msgs.push(error.to_string());
@@ -1194,9 +1257,10 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
 ///   * ConfirmedDoubleSpend — an input is consumed by a DIFFERENT
 ///     network-known tx: req 'doubleSpend', tx 'failed', inputs released,
 ///     created outputs de-recognized (the one factual non-ARC fail path).
-///   * Rebroadcast — nothing conflicts: requeue 'unsent' (attempts reset) so
-///     send_waiting re-broadcasts and ARC delivers a real verdict (Go
-///     proofTimeoutUpdates semantics: timeout → unsent, never → invalid).
+///   * Rebroadcast — nothing conflicts: requeue 'unsent' (attempts kept, so
+///     it goes behind a request tried less) so send_waiting re-broadcasts and
+///     ARC delivers a real verdict (Go proofTimeoutUpdates: timeout → unsent,
+///     never → invalid).
 ///   * Hold — evidence incomplete: change nothing.
 async fn escalate_unknown_req<P: ProofService>(
     db: &D1Database,
@@ -1318,15 +1382,12 @@ async fn escalate_unknown_req<P: ProofService>(
                 "escalation: txid={} network-unknown with no conflicting spend — requeueing for re-broadcast (ARC verdict)",
                 txid
             );
-            Query::new(
-                "UPDATE proven_tx_reqs SET status = 'unsent', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ? \
-                 AND status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'reorg')",
-            )
-            .bind(now.as_str())
-            .bind(req_id)
-            .execute(db)
-            .await
-            .map_err(|e| Error::from(e.to_string()))?;
+            Query::new(PUT_BACK_SQL)
+                .bind(now.as_str())
+                .bind(req_id)
+                .execute(db)
+                .await
+                .map_err(|e| Error::from(e.to_string()))?;
         }
         EscalationVerdict::Hold => {}
     }
@@ -2859,6 +2920,7 @@ async fn check_chain_reorg<P: ProofService, H: HeaderService>(
     blobs: &worker::Bucket,
     proof_service: &P,
     headers: &H,
+    minute: u32,
 ) -> Result<(bool, u32, u32)> {
     // Step 1: Fetch current chain height
     let current_height = match proof_service.get_chain_height().await {
@@ -2909,7 +2971,7 @@ async fn check_chain_reorg<P: ProofService, H: HeaderService>(
             // (minute 0-4 of each hour). Every-cycle sweep × 200 recent rows
             // would burn ~57k WoC calls/day; once/hour keeps us at ~5k/day
             // while still catching orphans within an hour of the reorg.
-            let shallow = if Utc::now().minute() < 5 {
+            let shallow = if minute < 5 {
                 shallow_reorg_sweep(db, blobs, proof_service, headers, current_height)
                     .await
                     .unwrap_or(0)
@@ -2920,7 +2982,7 @@ async fn check_chain_reorg<P: ProofService, H: HeaderService>(
         }
         _ => {
             store_chain_height(db, current_height).await?;
-            let shallow = if Utc::now().minute() < 5 {
+            let shallow = if minute < 5 {
                 shallow_reorg_sweep(db, blobs, proof_service, headers, current_height)
                     .await
                     .unwrap_or(0)
@@ -4421,13 +4483,29 @@ mod tests {
     // =========================================================================
 
     #[test]
+    fn a_send_starts_only_inside_the_first_ninety_seconds_of_the_task() {
+        let started = 1_700_000_000_000;
+        for (gone, may) in [(0, true), (89_999, true), (90_000, false), (900_000, false)] {
+            assert_eq!(send_may_start(started, started + gone), may, "{gone} ms");
+        }
+    }
+
+    #[test]
+    fn a_send_begun_inside_the_budget_is_finished_and_none_starts_after_it() {
+        // Each send takes this long on the test's clock, in milliseconds.
+        for (takes, starts) in [(25_000, 4), (89_999, 2), (90_000, 1), (600_000, 1)] {
+            let (mut clock, mut begun) = (0, 0);
+            while send_may_start(0, clock) {
+                begun += 1;
+                clock += takes;
+            }
+            assert_eq!(begun, starts, "{takes} ms a send");
+        }
+    }
+
+    #[test]
     fn test_send_waiting_query_targets_correct_statuses() {
-        let sql = "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx, \
-                   batch, hex(input_beef) as input_beef \
-                   FROM proven_tx_reqs \
-                   WHERE status IN ('unsent', 'sending') \
-                   ORDER BY created_at ASC \
-                   LIMIT 100";
+        let sql = WAITING_SQL;
         assert!(sql.contains("'unsent'"));
         assert!(sql.contains("'sending'"));
         assert!(!sql.contains("'unmined'"));
@@ -4435,7 +4513,157 @@ mod tests {
         assert!(!sql.contains("'unconfirmed'"));
         assert!(!sql.contains("'callback'"));
         assert!(!sql.contains("'unprocessed'"));
-        assert!(sql.contains("ORDER BY created_at ASC"));
+        assert!(sql.contains("ORDER BY attempts ASC, created_at ASC LIMIT 100"));
+    }
+
+    /// Waiting requests in the store's own tables, their times on a count.
+    struct Waiting(rusqlite::Connection, i64);
+
+    impl Waiting {
+        fn new() -> Self {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .unwrap();
+            Self(conn, 0)
+        }
+
+        fn now(&mut self) -> String {
+            self.1 += 1;
+            format!("2026-01-01T00:00:00.{:09}+00:00", self.1)
+        }
+
+        fn make(&mut self, attempts: i64) -> i64 {
+            let now = self.now();
+            self.0
+                .execute(
+                    "INSERT INTO proven_tx_reqs (txid, raw_tx, status, attempts, created_at, updated_at) \
+                     VALUES (?1, x'00', 'unsent', ?2, ?1, ?1)",
+                    rusqlite::params![now, attempts],
+                )
+                .unwrap();
+            self.0.last_insert_rowid()
+        }
+
+        /// A request the network does not know, put back by the proof task.
+        fn put_back(&mut self, attempts: i64) -> i64 {
+            let id = self.make(attempts);
+            let now = self.now();
+            self.0
+                .execute(
+                    "UPDATE proven_tx_reqs SET status = 'unmined' WHERE proven_tx_req_id = ?1",
+                    [id],
+                )
+                .unwrap();
+            let put = self.0.execute(PUT_BACK_SQL, rusqlite::params![now, id]);
+            assert_eq!(put.unwrap(), 1);
+            id
+        }
+
+        fn attempts(&self, id: i64) -> i64 {
+            let read = "SELECT attempts FROM proven_tx_reqs WHERE proven_tx_req_id = ?1";
+            self.0.query_row(read, [id], |r| r.get(0)).unwrap()
+        }
+
+        fn order(&self) -> Vec<i64> {
+            let mut read = self.0.prepare(WAITING_SQL).unwrap();
+            let ids = read.query_map([], |r| r.get(0)).unwrap();
+            ids.map(|id| id.unwrap()).collect()
+        }
+
+        /// A pass of `sends` sends, none ending in a take.
+        fn pass(&mut self, sends: usize) -> Vec<i64> {
+            let sent: Vec<i64> = self.order().into_iter().take(sends).collect();
+            for id in &sent {
+                self.0.execute(COUNT_ATTEMPT_SQL, [id]).unwrap();
+            }
+            sent
+        }
+    }
+
+    #[test]
+    fn the_sends_of_a_pass_go_to_the_least_tried_then_the_oldest_made() {
+        let mut w = Waiting::new();
+        let made = [9, 2, 5, 2, 0].map(|attempts| w.make(attempts));
+        let order = [4, 1, 3, 2, 0].map(|i| made[i]);
+        assert_eq!(w.order(), order);
+        // A pass that sends three of them: each has one attempt more.
+        assert_eq!(w.pass(3), order[..3]);
+        assert_eq!(w.order(), [4, 1, 3, 2, 0].map(|i| made[i]));
+        assert_eq!(w.pass(3), order[..3]);
+        assert_eq!(w.pass(3), order[..3]);
+        // 3, 5, 5 and 5 now, then 9: among equals the oldest made is first.
+        assert_eq!(w.order(), [4, 1, 2, 3, 0].map(|i| made[i]));
+        // Requests the proof task puts back stand at the attempts they have:
+        // among those tried as often, by when they were made.
+        let back = [w.put_back(3), w.put_back(7)];
+        assert_eq!(back.map(|id| w.attempts(id)), [3, 7]);
+        assert_eq!(
+            w.order(),
+            [made[4], back[0], made[1], made[2], made[3], back[1], made[0]]
+        );
+        // A pass reads at most 100.
+        let mut many = Waiting::new();
+        let new: Vec<i64> = (0..120).map(|_| many.make(0)).collect();
+        assert_eq!(many.order(), new[..100]);
+    }
+
+    #[test]
+    fn a_new_request_is_sent_in_the_first_pass_after_it_was_made() {
+        for sends in 1..=6usize {
+            let mut w = Waiting::new();
+            for i in 0..200 {
+                w.make(1 + i % 40);
+            }
+            for _ in 0..5 {
+                let mine = w.make(0);
+                assert_eq!(w.pass(sends)[0], mine, "{sends} sends a pass");
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_tried_once_is_sent_before_those_put_back_which_keep_their_attempts() {
+        for count in [5, 50] {
+            for sends in 1..=6usize {
+                let mut w = Waiting::new();
+                let back: Vec<i64> = (0..count)
+                    .map(|i| w.put_back(UNKNOWN_ESCALATION_ATTEMPTS + i % 4))
+                    .collect();
+                for (i, id) in (0..).zip(&back) {
+                    assert_eq!(w.attempts(*id), UNKNOWN_ESCALATION_ATTEMPTS + i % 4);
+                }
+                // A pass's proof task puts back as many as it may; then a
+                // request is made, tried once, and the next pass sends.
+                for _ in 0..5 {
+                    for _ in 0..ESCALATION_BUDGET_PER_RUN {
+                        w.put_back(UNKNOWN_ESCALATION_ATTEMPTS);
+                    }
+                    let mine = w.make(1);
+                    assert_eq!(w.pass(sends)[0], mine, "{count} back, {sends} sends");
+                    // Taken: it waits no more.
+                    w.0.execute(
+                        "UPDATE proven_tx_reqs SET status = 'unmined' WHERE proven_tx_req_id = ?1",
+                        [mine],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_counted_attempt_is_a_waiting_request_s_alone() {
+        let mut w = Waiting::new();
+        let id = w.make(1);
+        let count = |status: &str| {
+            w.0.execute("UPDATE proven_tx_reqs SET status = ?1", [status])
+                .unwrap();
+            w.0.execute(COUNT_ATTEMPT_SQL, [id]).unwrap()
+        };
+        assert_eq!(
+            ["unsent", "sending", "unmined", "completed"].map(count),
+            [1, 1, 0, 0]
+        );
     }
 
     #[test]

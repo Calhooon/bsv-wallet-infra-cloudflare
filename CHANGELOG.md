@@ -4,6 +4,20 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.8, 2026-12-27: the monitor's send ends inside its period
+
+- **The monitor's send starts no request once 90 seconds of its task have
+  gone**, and finishes the one it has begun; requests it did not reach wait
+  for the next pass as they are, and every pass runs its other tasks.
+- Its sends go to the least-tried requests first, then the oldest; a request
+  the monitor puts back among the waiting ones keeps its count of tries.
+  Where a send's record cannot be written, the try is counted if the store
+  takes that smaller write, the pass's result says what was not written, and
+  the pass goes on. The pass reads the time once, at its start, for every
+  task that runs on a minute of the hour or the day.
+- A caller meets what it met before: a send not yet taken is sent again by a
+  later pass.
+
 ## 0.8.7, 2026-12-27: a payment is credited when the network holds it
 
 - **A payment the network does not hold yet is not credited**: the call is
