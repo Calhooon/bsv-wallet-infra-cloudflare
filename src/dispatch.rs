@@ -46,17 +46,30 @@ use crate::types::{
 ///   - If array with 1+ elements: return index 0
 ///   - If object: return as-is
 pub(crate) fn extract_args(params: &Value, auth_method: bool) -> Value {
+    args_of(params, auth_method).clone()
+}
+
+/// What a call without arguments is read as.
+static NO_ARGS: Value = Value::Null;
+
+/// [`extract_args`], borrowed.
+fn args_of(params: &Value, auth_method: bool) -> &Value {
     match params {
-        Value::Array(arr) => {
-            if auth_method && arr.len() >= 2 {
-                arr[1].clone()
-            } else if !arr.is_empty() {
-                arr[0].clone()
-            } else {
-                Value::Null
-            }
+        Value::Array(arr) if auth_method && arr.len() >= 2 => &arr[1],
+        Value::Array(arr) => arr.first().unwrap_or(&NO_ARGS),
+        _ => params,
+    }
+}
+
+/// The value the paths of `door::text::TEXT` start from: the arguments
+/// `method` reads. `updateTransactionStatusAfterBroadcast` has its `notes` in
+/// the last member of its positional forms.
+pub(crate) fn text_args<'a>(method: &str, params: &'a Value) -> &'a Value {
+    match method {
+        "updateTransactionStatusAfterBroadcast" => {
+            after_broadcast_members(params).2.unwrap_or(&NO_ARGS)
         }
-        _ => params.clone(),
+        _ => args_of(params, method != "findOrInsertUser"),
     }
 }
 
@@ -759,18 +772,8 @@ async fn handle_update_tx_status<
 /// notes}`. The `auth` member is passed over unread: the user is the
 /// connection's.
 fn after_broadcast_args(params: &Value) -> Result<(&str, bool, Vec<Value>), Error> {
-    let (txid, success, notes) = match params.as_array().map(Vec::as_slice) {
-        Some([Value::Object(_), rest @ ..] | rest) => (
-            rest.first(),
-            rest.get(1),
-            rest.get(2).and_then(|last| last.get("notes")),
-        ),
-        None => (
-            params.get("txid"),
-            params.get("success"),
-            params.get("notes"),
-        ),
-    };
+    let (txid, success, last) = after_broadcast_members(params);
+    let notes = last.and_then(|last| last.get("notes"));
     let txid = txid
         .and_then(Value::as_str)
         .ok_or_else(|| Error::ValidationError("missing txid".to_string()))?;
@@ -780,6 +783,14 @@ fn after_broadcast_args(params: &Value) -> Result<(&str, bool, Vec<Value>), Erro
         None => Vec::new(),
     };
     Ok((txid, success, notes))
+}
+
+/// The txid, the success and the value whose member `notes` is, unread.
+fn after_broadcast_members(params: &Value) -> (Option<&Value>, Option<&Value>, Option<&Value>) {
+    match params.as_array().map(Vec::as_slice) {
+        Some([Value::Object(_), rest @ ..] | rest) => (rest.first(), rest.get(1), rest.get(2)),
+        None => (params.get("txid"), params.get("success"), Some(params)),
+    }
 }
 
 // =============================================================================

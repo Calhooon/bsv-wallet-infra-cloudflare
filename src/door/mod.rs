@@ -7,7 +7,8 @@
 //! limits, the request budgets, the response bound. A caller's BEEF is
 //! measured before the storage parses it (`beef_measure`), and a payment's
 //! bytes are read no further than the payment figure, the setting
-//! `MAX_PAYMENT_BYTES` (614,400 bytes, 600 KiB, by default; `payment`).
+//! `MAX_PAYMENT_BYTES` (614,400 bytes, 600 KiB, by default; `payment`). The text
+//! a call stores is bounded before anything is written (`text`).
 
 pub mod beef_measure;
 pub mod bounds;
@@ -16,6 +17,7 @@ pub mod inflight;
 pub mod payment;
 pub mod policy;
 pub mod rate;
+pub mod text;
 
 use serde_json::Value;
 
