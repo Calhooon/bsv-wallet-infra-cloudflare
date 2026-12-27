@@ -1,7 +1,8 @@
 //! The text a call stores, bounded before anything is written: a label, an
 //! output tag and a basket name each, and all the text of one call together,
 //! with a fixed weight for each name and each certificate field, within a bound
-//! that grows with the outputs the call names.
+//! that grows with the outputs the call names; no single text is longer than
+//! [`MAX_TEXT_BYTES`], whatever the outputs.
 //! [`TEXT`] is the one list of what is counted and what is not; the check
 //! ([`check_text`]) and its tests read it, and every method the server answers
 //! stands in it or in [`STORES_NO_TEXT`].
@@ -22,6 +23,11 @@ pub const MAX_NAME_BYTES: u64 = 300;
 /// ([`NAME_BYTES`], [`ROW_BYTES`]) among them: 64 KiB, and [`OUTPUT_BYTES`]
 /// more for each output the call names. This server's own bound.
 pub const MAX_CALL_TEXT_BYTES: u64 = 65_536;
+
+/// The most bytes of any single text of a call, whatever outputs the call names:
+/// what an output adds to the call's bound is for the outputs' own small fields.
+/// This server's own bound.
+pub const MAX_TEXT_BYTES: u64 = 65_536;
 
 /// What a label or an output tag counts beside its bytes at each mention, for
 /// the row that maps it, and as much again once for each different name of the
@@ -52,9 +58,10 @@ pub enum Held {
         mention: u64,
         once: u64,
     },
-    /// Counted in the call's text; no bound of its own.
+    /// Counted in the call's text, and at most [`MAX_TEXT_BYTES`].
     Counted,
-    /// JSON kept as it is given: its whole text is counted.
+    /// JSON kept as it is given: its whole text is counted, and held as
+    /// [`Held::Counted`] is.
     Json,
     /// A certificate's field: its weight, [`ROW_BYTES`]. Its texts are counted
     /// in their own lines.
@@ -297,14 +304,44 @@ fn weigh(method: &str, params: &Value) -> Result<(u64, u64, u64), String> {
     Ok((text, weights, bound))
 }
 
-/// Holds the text `method` would store of `params` to the two bounds. The
-/// refusal's text names the argument, or the call's text, and the bound as it is
-/// for this call; where the text alone is inside the bound, what counts a weight
-/// too.
+/// The first argument of `method` with a text in `params` longer than
+/// [`MAX_TEXT_BYTES`], as a refusal names it.
+fn over_long(method: &str, params: &Value) -> Option<String> {
+    let args = crate::dispatch::text_args(method, params);
+    let row = TEXT.iter().filter(|row| row.method == method).find(|row| {
+        let mut over = false;
+        match row.held {
+            Held::Counted => visit(args, row.field, &mut |value| {
+                over |= value
+                    .as_str()
+                    .is_some_and(|given| given.len() as u64 > MAX_TEXT_BYTES);
+            }),
+            Held::Json => visit(args, row.field, &mut |value| {
+                over |= super::bounds::json_len(value) > MAX_TEXT_BYTES;
+            }),
+            // A name is held to its own, smaller bound; the rest is no text
+            // that is counted.
+            Held::Name { .. } | Held::Row | Held::Output | Held::Not(_) => {}
+        }
+        over
+    })?;
+    Some(public_name(row.field))
+}
+
+/// Holds the text `method` would store of `params` to its bounds: each name's,
+/// the call's, and each single text's. The refusal's text names the argument, or
+/// the call's text, and the bound as it is for this call; where the text alone
+/// is inside the call's bound, what counts a weight too.
 pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
     let (text, weights, bound) = weigh(method, params)?;
     if text > bound {
         return Err(format!("the call's text must be at most {bound} bytes"));
+    }
+    // No single text is over its bound where all of them together are not.
+    if text > MAX_TEXT_BYTES {
+        if let Some(field) = over_long(method, params) {
+            return Err(format!("{field} must be at most {MAX_TEXT_BYTES} bytes"));
+        }
     }
     if text.saturating_add(weights) > bound {
         return Err(format!(
@@ -334,6 +371,11 @@ mod tests {
     }
     fn total_with_rows(outputs: u64) -> String {
         TOTAL_WITH_ROWS.replace("65536", &(65_536 + 256 * outputs).to_string())
+    }
+
+    /// The refusal of a call with a text at `row` over the single text's bound.
+    fn single_text(row: &Text) -> String {
+        format!("{} must be at most 65536 bytes", public_name(row.field))
     }
 
     /// The outputs a call with one value at `row` and nothing else names: one
@@ -447,12 +489,12 @@ mod tests {
                     MAX_NAME_BYTES,
                     format!("{} must be at most 300 bytes", public_name(row.field)),
                 ),
-                Held::Counted | Held::Json => match rows_to(row) {
-                    0 => (
-                        MAX_CALL_TEXT_BYTES + outputs_to(row) * OUTPUT_BYTES,
-                        total_text(outputs_to(row)),
-                    ),
-                    rows => (
+                // An output's text is inside the call's bound at one byte over
+                // its own.
+                Held::Counted | Held::Json => match (rows_to(row), outputs_to(row)) {
+                    (0, 0) => (MAX_CALL_TEXT_BYTES, TOTAL_TEXT.to_string()),
+                    (0, _) => (MAX_TEXT_BYTES, single_text(row)),
+                    (rows, _) => (
                         MAX_CALL_TEXT_BYTES - rows * ROW_BYTES,
                         TOTAL_WITH_ROWS.to_string(),
                     ),
@@ -722,6 +764,50 @@ mod tests {
         assert_eq!(check_text("createAction", &call), Ok(()));
         call[1]["description"] = json!("d".repeat(65_537));
         assert_eq!(check_text("createAction", &call), Err(total_text(2_000)));
+    }
+
+    /// Each text of an action and of a payment's call, in a call that names
+    /// 10,000 outputs.
+    #[test]
+    fn no_single_text_is_over_64_kib_whatever_the_outputs() {
+        let mut held = Vec::new();
+        for row in TEXT
+            .iter()
+            .filter(|row| ["createAction", "internalizeAction"].contains(&row.method))
+            .filter(|row| row.held == Held::Counted)
+        {
+            let call = |bytes: u64| {
+                let mut args = named(row.field, 0, sized(row.held, bytes));
+                let mut outputs = args["outputs"].as_array().cloned().unwrap_or_default();
+                outputs.resize(10_000, json!({}));
+                args["outputs"] = json!(outputs);
+                json!([{}, args])
+            };
+            assert_eq!(check_text(row.method, &call(65_536)), Ok(()), "{row:?}");
+            for bytes in [65_537, 2_000_001] {
+                assert_eq!(
+                    check_text(row.method, &call(bytes)),
+                    Err(single_text(row)),
+                    "{row:?} {bytes}"
+                );
+            }
+            held.push(row.field);
+        }
+        assert_eq!(held.len(), 9, "{held:?}");
+    }
+
+    #[test]
+    fn two_texts_of_64_kib_are_served_where_the_outputs_leave_room() {
+        let call = |bytes: usize| {
+            let mut outputs = vec![json!({}); 1_000];
+            outputs[0] = json!({ "customInstructions": "c".repeat(bytes) });
+            json!([{}, { "description": "d".repeat(65_536), "outputs": outputs }])
+        };
+        assert_eq!(check_text("createAction", &call(65_536)), Ok(()));
+        assert_eq!(
+            check_text("createAction", &call(65_537)),
+            Err("outputs[].customInstructions must be at most 65536 bytes".to_string())
+        );
     }
 
     #[test]

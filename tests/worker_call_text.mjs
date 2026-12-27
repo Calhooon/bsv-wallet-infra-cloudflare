@@ -2,7 +2,8 @@
 // fully local: a label, an output tag and a basket name at 300 bytes each, all the text of
 // one call at 65,536 and 256 more for each output the call names, where a label and an output
 // tag count 128 a mention beside their own and 128 more once for each different name of the
-// call, and a basket name, once a call, and a certificate's field count 256. The list of
+// call, and a basket name, once a call, and a certificate's field count 256; no single text
+// is longer than 65,536, whatever the outputs. The list of
 // arguments is the server's own (`TEXT` in src/door/text.rs), read here: each counted one is
 // sent at its bound and one byte under, and is served and stored; one byte over, the call is
 // refused as an invalid parameter and every table and the bucket hold what they held. As many
@@ -216,6 +217,26 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
       }
       const { args } = await sized(bound + 1)
       await refused(rpc, method, args, isName(held) ? `${publicName(field)} must be at most 300 bytes` : refusalOf(method, args))
+    })
+  }
+
+  // Each text of a call that names 10,000 outputs: one byte over 65,536 it is refused by its
+  // name; at 65,536 the call goes on to what it is refused for next, an action by the named
+  // input it asks for and does not give, a payment by an output its transaction does not have.
+  const wide = {
+    createAction: [() => ({ description: '', options: { namedInputsOnly: true }, outputs: Array.from({ length: 10000 }, () => ({ lockingScript: '51', satoshis: 1, outputDescription: '', customInstructions: '' })) }),
+      'createAction: options.namedInputsOnly requires at least one named input'],
+    internalizeAction: [n => ({ tx: payment(n, 2).tx, description: '', outputs: Array.from({ length: 10000 }, (_, i) => i === 1 ? { outputIndex: 1, protocol: 'basket insertion', insertionRemittance: { basket: 'a basket', customInstructions: '' } } : paid(i)) }),
+      'Output index 2 is out of range (transaction has 2 outputs)'],
+  }
+  for (const { method, field } of rows.filter(row => wide[row.method] && row.held === 'counted' && !row.field.startsWith('inputs'))) {
+    await check(`${method} of 10,000 outputs, ${publicName(field)}: one byte over 65,536 the call is refused for it and nothing of it is stored, at 65,536 it is not refused for it`, async () => {
+      const [build, next] = wide[method]
+      for (const [bytes, message] of [[CALL + 1, `${publicName(field)} must be at most 65536 bytes`], [CALL, next]]) {
+        const args = build(n += 2)
+        put(args, field, 'w'.repeat(bytes))
+        await refused(rpc, method, args, message)
+      }
     })
   }
 

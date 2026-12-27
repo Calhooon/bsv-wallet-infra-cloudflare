@@ -43,12 +43,13 @@ the parse's budget, 24 MiB of heap, answered `-32602` as too large to process;
 `door::beef_measure`), the text a call stores (a label, an output tag and a
 basket name at 300 bytes each, the wallet interface's own bound; all the text
 of one call at 64 KiB and 256 bytes more for each output the call names, so an
-output's own fields within 256 bytes take nothing from the 64 KiB, however many
-outputs there are; a label and an output tag each count 128 bytes a
-mention beside their own and 128 more once for each different name of the call,
-and a basket name, once however many outputs name it, and a certificate's field
-each count 256; a call over either refused whole, `-32602`,
-before anything of it is stored; `door::text`), and two rate limits counted by the platform's
+output's own fields within 256 bytes take nothing from the call's 64 KiB: the
+text's bound refuses no count of outputs; no single text of a call is longer
+than 64 KiB; a label and an output tag each count 128 bytes a mention beside
+their own and 128 more once for each different name of the call, and a basket
+name, once however many outputs name it, and a certificate's field each count
+256; a call over any of these refused whole, `-32602`, before anything of it is
+stored; `door::text`), and two rate limits counted by the platform's
 rate-limit bindings, 300 a minute per address before authentication and
 1,000 a minute per identity after it (429 with the draft-8 `RateLimit`
 headers). The bindings are approximate by the platform's own design: each

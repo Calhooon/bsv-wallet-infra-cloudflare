@@ -12,7 +12,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   for each different name of the call; a basket name and a certificate's field
   each count 256.
 - An output's own fields within 256 bytes take nothing from the call's 64 KiB:
-  an action and a payment are served whatever their count of outputs.
+  the text's bound refuses no count of outputs.
+- No single text of a call is longer than 64 KiB.
 - A payment whose outputs' own fields are longer than that, and together over
   the call's bound, is presented in several calls; each output is credited
   once.
