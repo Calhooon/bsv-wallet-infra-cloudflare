@@ -18,10 +18,15 @@ mod list_binds;
 #[cfg(test)]
 mod relinquish_rows;
 
+use std::cell::Cell;
+use std::sync::atomic::AtomicBool;
+
 use worker::{Bucket, D1Database};
 
 use crate::beef_at_rest::AtRestBucket;
+use crate::door::ceiling;
 use crate::entities::TableSettings;
+use crate::error::{Error, Result};
 use crate::services::chaintracker::HeaderProvider;
 use crate::services::{BroadcastService, ProofService};
 use crate::types::BeefVerificationMode;
@@ -46,7 +51,19 @@ pub struct StorageD1<'a, B: BroadcastService + ProofService = crate::services::w
     /// The most bytes of a payment a door reads (`crate::door::payment`,
     /// the Worker's setting `MAX_PAYMENT_BYTES`).
     payment_budget: u64,
+    /// The database's size at which the store takes on no more
+    /// (`crate::door::ceiling`, the Worker's setting `STORE_CEILING_BYTES`).
+    /// `None`: no ceiling.
+    ceiling: Option<u64>,
+    /// The database's size as this call's lookup of its user read it. This
+    /// storage is made for one call, so the reading is never another's.
+    size: Cell<Option<u64>>,
 }
+
+/// Set once this isolate's log has said that the store is full, and that a
+/// lookup's result carried no size.
+static FULL_SAID: AtomicBool = AtomicBool::new(false);
+static UNREAD_SAID: AtomicBool = AtomicBool::new(false);
 
 impl<'a, B: BroadcastService + ProofService> StorageD1<'a, B> {
     pub fn new(db: &'a D1Database, blobs: &'a Bucket, broadcast: &'a B) -> Self {
@@ -60,7 +77,44 @@ impl<'a, B: BroadcastService + ProofService> StorageD1<'a, B> {
             internalize_zero_conf: false,
             beef_at_rest: None,
             payment_budget: crate::door::payment::DEFAULT_MAX_PAYMENT_BYTES,
+            ceiling: None,
+            size: Cell::new(None),
         }
+    }
+
+    /// The database's size at which the store takes on no more (the setting
+    /// `STORE_CEILING_BYTES`).
+    pub fn with_ceiling(mut self, ceiling: Option<u64>) -> Self {
+        self.ceiling = ceiling;
+        self
+    }
+
+    /// Keep the size this call's lookup of its user read.
+    fn note_size(&self, size: Option<u64>) {
+        self.size.set(size);
+        if self.ceiling.is_some() && size.is_none() {
+            ceiling::log_once(&UNREAD_SAID, || {
+                "store.size_unread the database's result carries no size; the store is not taken to be full"
+                    .to_string()
+            });
+        }
+    }
+
+    /// Refuse a call that would add to a store at its ceiling
+    /// (`crate::door::ceiling`): asked before the call's first write.
+    fn refuse_if_full(&self) -> Result<()> {
+        if !ceiling::is_full(self.size.get(), self.ceiling) {
+            return Ok(());
+        }
+        ceiling::log_once(&FULL_SAID, || {
+            format!(
+                "store.full code={} size={} ceiling={}",
+                ceiling::CODE,
+                self.size.get().unwrap_or_default(),
+                self.ceiling.unwrap_or_default()
+            )
+        });
+        Err(Error::StoreFull)
     }
 
     /// The setting `INTERNALIZE_ZERO_CONF`, which moves nothing (see the field).

@@ -341,6 +341,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         user_id: i64,
         args: InsertCertificateArgs,
     ) -> Result<CertificateResult> {
+        // A store at its ceiling takes no certificate.
+        self.refuse_if_full()?;
+
         let now = Utc::now();
         let revocation_outpoint = args.revocation_outpoint.unwrap_or_else(|| {
             "0000000000000000000000000000000000000000000000000000000000000000.0".to_string()

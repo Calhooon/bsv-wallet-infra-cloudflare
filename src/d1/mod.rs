@@ -167,6 +167,26 @@ impl Query {
             .map_err(|e| Error::DatabaseError(e.to_string()))
     }
 
+    /// [`Self::fetch_optional`], and beside the row the database's size in
+    /// bytes as the same result carries it ([`size_of`]).
+    pub async fn fetch_optional_sized<T: DeserializeOwned>(
+        self,
+        db: &D1Database,
+    ) -> Result<(Option<T>, Option<u64>)> {
+        let stmt = self.prepare(db)?;
+        let ran = stmt.inner().all().map_err(database_error)?;
+        let result = JsFuture::from(ran).await.map_err(database_error)?;
+        let result: &D1Result = result.unchecked_ref();
+        let row = match result.results().map_err(database_error)? {
+            Some(rows) if rows.length() > 0 => Some(
+                serde_wasm_bindgen::from_value(rows.get(0))
+                    .map_err(|e| Error::DatabaseError(worker::Error::from(e).to_string()))?,
+            ),
+            _ => None,
+        };
+        Ok((row, size_of(result)))
+    }
+
     /// Execute and return the first row (error if none).
     pub async fn fetch_one<T: DeserializeOwned>(self, db: &D1Database) -> Result<T> {
         self.fetch_optional(db)
@@ -243,6 +263,17 @@ impl ExecMeta {
             changes: meta.changes.unwrap_or(0),
         })
     }
+}
+
+/// The database's size in bytes after the statement, as its result carries it
+/// (`meta.size_after`): read as a 64-bit number, whole to 2^53. `None` where
+/// the result carries none, or something that is not a number.
+pub fn size_of(result: &D1Result) -> Option<u64> {
+    let meta = result.meta().ok()?;
+    let size = js_sys::Reflect::get(&meta, &JsValue::from_str("size_after"))
+        .ok()?
+        .as_f64()?;
+    (size.is_finite() && size >= 0.0).then_some(size as u64)
 }
 
 /// A database error in the words `worker` gives it: one the binding names

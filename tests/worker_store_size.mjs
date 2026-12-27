@@ -2,6 +2,10 @@
 // compiled Worker, fully local. The entry below stands between the Worker and its database: it
 // hands every result on as it is, with the size the case names in place of the real one, so a
 // size is tried with no bytes written.
+// A result of any size is answered. Under a ceiling (the setting STORE_CEILING_BYTES), a store at
+// it or over it refuses a caller with no wallet yet, a claim that only adds and a certificate,
+// with every table and the bucket as they were, and serves everything else; one byte under it,
+// with a size that cannot be read, and with no ceiling set, it serves every call.
 // Nothing leaves this process. No deploy.
 //
 // worker-build --release
@@ -16,7 +20,16 @@ const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE ?? '@bsv/sdk')
 // Past the largest 32-bit number, 4,294,967,295.
 const LARGE = 5000000000
+const CEILING = 3500000000
 const KEY = 'fixture-monitor'
+const FULL = { code: -32004, message: 'This store is full: it takes no new wallet, basket insertion or certificate now. Wallets it holds receive and spend as before.', data: { code: 'ERR_STORE_FULL' } }
+// Every method the server answers, from its own dispatch.
+const METHODS = readFileSync('src/dispatch.rs', 'utf8').split('let result = match method {')[1].split('// Not yet implemented')[0]
+  .split('\n').filter(line => line.includes('=>') && !line.trim().startsWith('//')).flatMap(line => [...line.split('=>')[0].matchAll(/"(\w+)"/g)].map(m => m[1]))
+assert.ok(METHODS.length > 25, METHODS.join())
+// Those that look up no user.
+const NO_USER = ['makeAvailable', 'getSettings', 'migrate', 'getCapabilities', 'destroy', 'reviewStatus', 'beginStorageTransaction', 'commitStorageTransaction', 'rollbackStorageTransaction']
+const CERTIFICATES = ['insertCertificate', 'insertCertificateAuth']
 
 const sha = b => createHash('sha256').update(b).digest()
 const hash = b => sha(sha(b))
@@ -134,7 +147,18 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     }
     return { rpc, user, identity, coin, action }
   }
-  return { mf, db, blobs, session, exec, first, size, pass, wallet }
+  // Every table's rows and the bucket's objects, counted.
+  const counts = async () => {
+    const tables = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY name").all()).results.map(t => t.name)
+    assert.ok(tables.length >= 15, tables.join())
+    const held = {}
+    for (const t of tables) held[t] = (await first(`SELECT COUNT(*) AS n FROM ${t}`)).n
+    const { objects, truncated } = await blobs.list()
+    assert.ok(!truncated)
+    return { ...held, objects: objects.length }
+  }
+  await exec("INSERT INTO settings (storage_identity_key, storage_name, chain, dbtype, max_output_script) VALUES (?, 'fixture', 'mainnet', 'D1', 10000)", SENDER)
+  return { mf, db, blobs, session, exec, first, size, pass, wallet, counts }
 }
 // A payment of `outputs` outputs of 1,000 satoshis, its input proven.
 const payment = (n, outputs) => {
@@ -212,5 +236,181 @@ const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${n
     })
   } finally { await s.mf.dispose() }
 }
+
+// The rows of `of` a wallet holds, by output: whether each is spendable.
+const rowsOf = async (s, user, of) => (await s.db.prepare('SELECT vout, spendable FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(of, user).all()).results.map(o => [o.vout, o.spendable])
+// Each call that a wallet the store holds is served at any size, by its method. Each is made of
+// a store at the size `at`; what it needs is written first, at the real one.
+const SERVED = {
+  ...Object.fromEntries(NO_USER.map(method => [method, async (s, w) => { served(await w.rpc(method, method === 'reviewStatus' ? [AUTH, {}] : [])) }])),
+  findOrInsertUser: async (s, w) => { assert.equal(served(await w.rpc('findOrInsertUser', [w.identity])).isNew, false) },
+  listOutputs: async (s, w) => { served(await w.rpc('listOutputs', [AUTH, { basket: 'default', limit: 10 }])) },
+  listActions: async (s, w) => { served(await w.rpc('listActions', [AUTH, { labels: [], limit: 10 }])) },
+  listCertificates: async (s, w) => { served(await w.rpc('listCertificates', [AUTH, { certifiers: ['a certifier'], includeFields: true }])) },
+  findProvenTxReqs: async (s, w) => { served(await w.rpc('findProvenTxReqs', [AUTH, { txids: ['ab'.repeat(32)] }])) },
+  getBalance: async (s, w) => { served(await w.rpc('getBalance', [AUTH, { basket: 'default' }])) },
+  getAnalyticsSummary: async (s, w) => { served(await w.rpc('getAnalyticsSummary', [AUTH, { nowMs: Date.now() }])) },
+  getBeefForTxid: async (s, w) => { served(await w.rpc('getBeefForTxid', [AUTH, { txid: 'ab'.repeat(32) }])) },
+  internalizeAction: async (s, w) => {
+    const { tx, txid: of } = payment(n += 2, 2), first = served(await take(w.rpc, tx, [paid(0)]))
+    assert.deepEqual([first.accepted, first.isMerge, first.satoshis], [true, false, 1000])
+    assert.deepEqual(await rowsOf(s, w.user, of), [[0, 1]])
+    // A claim on the transaction the wallet now holds.
+    assert.equal(served(await take(w.rpc, tx, [claimed(1)])).isMerge, true)
+    assert.deepEqual(await rowsOf(s, w.user, of), [[0, 1], [1, 1]])
+    // A call that carries a payment and a claim, in either order.
+    for (const outputs of [[paid(0), claimed(1)], [claimed(0), paid(1)]]) {
+      const both = payment(n += 2, 2), r = served(await take(w.rpc, both.tx, outputs))
+      assert.deepEqual([r.accepted, r.isMerge, r.satoshis], [true, false, 1000])
+      assert.deepEqual(await rowsOf(s, w.user, both.txid), [[0, 1], [1, 1]])
+    }
+  },
+  createAction: async (s, w) => {
+    const made = served(await create(w.rpc, [await w.coin(n += 2)]))
+    assert.equal((await s.first('SELECT status FROM transactions WHERE reference = ?', made.reference)).status, 'unsigned')
+  },
+  processAction: async (s, w) => {
+    const a = await w.action(n += 2)
+    served(await process_(w.rpc, a))
+    assert.equal((await s.first('SELECT status FROM transactions WHERE reference = ?', a.reference)).status, 'unproven')
+  },
+  updateTransactionStatusAfterBroadcast: async (s, w) => {
+    const a = await w.action(n += 2)
+    served(await w.rpc('updateTransactionStatusAfterBroadcast', { txid: a.txid, success: true, notes: [{ what: 'a note' }] }))
+    assert.match((await s.first('SELECT history FROM proven_tx_reqs WHERE txid = ?', a.txid)).history, /a note/)
+  },
+  abortAction: async (s, w) => {
+    const coin = await w.coin(n += 2), made = served(await create(w.rpc, [coin]))
+    assert.deepEqual(await rowsOf(s, w.user, coin), [[0, 0]])
+    assert.equal(served(await w.rpc('abortAction', [AUTH, { reference: made.reference }])).aborted, true)
+    assert.deepEqual(await rowsOf(s, w.user, coin), [[0, 1]])
+  },
+  relinquishOutput: async (s, w) => {
+    const coin = await w.coin(n += 2)
+    served(await w.rpc('relinquishOutput', [AUTH, { basket: 'default', output: `${coin}.0` }]))
+    assert.equal((await s.first('SELECT basket_id FROM outputs WHERE txid = ?', coin)).basket_id, null)
+  },
+  relinquishCertificate: async (s, w) => {
+    const serial = `held ${n += 2}`
+    await s.exec("INSERT INTO certificates (user_id, type, serial_number, certifier, subject, revocation_outpoint, signature) VALUES (?, 'a type', ?, 'a certifier', 'a subject', 'an outpoint', 'a signature')", w.user, serial)
+    served(await w.rpc('relinquishCertificate', [AUTH, { serialNumber: serial }]))
+    assert.equal((await s.first('SELECT is_deleted FROM certificates WHERE serial_number = ?', serial)).is_deleted, 1)
+  },
+  reserveOutputs: async (s, w) => {
+    const coin = await w.coin(n += 2)
+    assert.deepEqual(served(await w.rpc('reserveOutputs', [AUTH, { basket: 'default', outputs: [{ txid: coin, vout: 0 }], ttlSeconds: 60 }])).reserved, [`${coin}.0`])
+  },
+  unreserveOutputs: async (s, w) => {
+    const outputs = [{ txid: await w.coin(n += 2), vout: 0 }]
+    served(await w.rpc('reserveOutputs', [AUTH, { basket: 'default', outputs, ttlSeconds: 60 }]))
+    assert.deepEqual(served(await w.rpc('unreserveOutputs', [AUTH, { basket: 'default', outputs }])).unreserved, [`${outputs[0].txid}.0`])
+  },
+}
+await check('every method the server answers is served at any size to a wallet the store holds, or is a certificate\'s', async () => {
+  assert.deepEqual([...Object.keys(SERVED), ...CERTIFICATES].sort(), [...METHODS].sort())
+})
+// The calls of a caller the server has not seen, by method: each looks up its user.
+const asked = (method, identity) => ({
+  findOrInsertUser: () => [identity],
+  internalizeAction: () => [AUTH, { tx: payment(n += 2, 1).tx, description: 'a payment', labels: [], outputs: [paid(0)] }],
+  insertCertificate: () => [AUTH, certificate(n += 2)],
+  insertCertificateAuth: () => [AUTH, certificate(n += 2)],
+  updateTransactionStatusAfterBroadcast: () => ['ab'.repeat(32), true],
+})[method]?.() ?? [AUTH, {}]
+const stranger = s => { const key = PrivateKey.fromRandom(); return { rpc: s.session(key), identity: key.toPublicKey().toString() } }
+const at = async (s, size, f) => {
+  const before = await s.size(size)
+  try { await f() } finally { assert.ok(await s.size('real') > before, 'no result carried the size') }
+}
+const servesAll = async (s, size, what) => {
+  const w = await s.wallet()
+  for (const [method, f] of Object.entries(SERVED)) await check(`${what}: ${method} of a wallet the store holds is served`, () => NO_USER.includes(method) ? f(s, w) : at(s, size, () => f(s, w)))
+  return w
+}
+// A store that is not full: a new caller, a claim and a certificate are served beside the rest.
+const servesEveryCall = async (s, size, what) => {
+  const w = await servesAll(s, size, what)
+  await check(`${what}: a first-time caller is given its row, by findOrInsertUser and by a read, and its payment is credited`, () => at(s, size, async () => {
+    const [a, b, c] = [stranger(s), stranger(s), stranger(s)]
+    assert.equal(served(await a.rpc('findOrInsertUser', [a.identity])).isNew, true)
+    served(await b.rpc('getBalance', [AUTH, { basket: 'default' }]))
+    const { tx, txid: of } = payment(n += 2, 1)
+    assert.equal(served(await take(c.rpc, tx, [paid(0)])).satoshis, 1000)
+    const users = await Promise.all([a, b, c].map(({ identity }) => s.first('SELECT user_id FROM users WHERE identity_key = ?', identity)))
+    assert.ok(users.every(Boolean), 'a caller has no row')
+    assert.deepEqual(await rowsOf(s, users[2].user_id, of), [[0, 1]])
+  }))
+  await check(`${what}: a claim on a transaction the wallet does not hold is served, and a certificate by either name`, () => at(s, size, async () => {
+    const { tx, txid: of } = payment(n += 2, 2)
+    assert.equal(served(await take(w.rpc, tx, [claimed(0), claimed(1)])).accepted, true)
+    assert.deepEqual(await rowsOf(s, w.user, of), [[0, 1], [1, 1]])
+    const before = await s.counts()
+    for (const method of CERTIFICATES) served(await w.rpc(method, [AUTH, certificate(n += 2)]))
+    const now = await s.counts()
+    assert.deepEqual([now.certificates - before.certificates, now.certificate_fields - before.certificate_fields], [2, 2])
+  }))
+}
+const refused = async (s, rpc, method, params) => {
+  const before = await s.counts(), r = await rpc(method, params)
+  assert.deepEqual(r.error, FULL, `${method}: ${JSON.stringify(r).slice(0, 300)}`)
+  assert.deepEqual(await s.counts(), before, method)
+}
+
+{
+  const s = await boot({ STORE_CEILING_BYTES: String(CEILING) })
+  try {
+    for (const [size, what] of [[CEILING, 'at the ceiling'], [LARGE, 'over the ceiling']]) {
+      for (const method of METHODS.filter(m => !NO_USER.includes(m))) {
+        await check(`${what}: ${method} of a first-time caller is refused as ERR_STORE_FULL and nothing is written`, () => at(s, size, async () => {
+          const { rpc, identity } = stranger(s)
+          await refused(s, rpc, method, asked(method, identity))
+          assert.equal(await s.first('SELECT user_id FROM users WHERE identity_key = ?', identity), null)
+        }))
+      }
+      const w = await servesAll(s, size, what)
+      await check(`${what}: a claim on a transaction the wallet does not hold is refused as ERR_STORE_FULL and nothing is written, no default basket among it`, async () => {
+        const { rpc, identity } = stranger(s), { tx } = payment(n += 2, 2)
+        served(await rpc('findOrInsertUser', [identity]))
+        // Another wallet's holding of the transaction is not this one's.
+        served(await take(w.rpc, tx, [paid(0)]))
+        await at(s, size, async () => {
+          for (const outputs of [[claimed(1)], [claimed(0), claimed(1)], []]) await refused(s, rpc, 'internalizeAction', [AUTH, { tx, description: 'a claim', labels: ['a label'], outputs }])
+        })
+      })
+      for (const method of CERTIFICATES) {
+        await check(`${what}: ${method} of a wallet the store holds is refused as ERR_STORE_FULL and nothing is written`, () => at(s, size, () => refused(s, w.rpc, method, [AUTH, certificate(n += 2)])))
+      }
+      await check(`${what}: createAction of a wallet with no coin is answered as below the ceiling`, async () => {
+        const bare = async () => (await create((await s.wallet()).rpc, [])).error
+        const below = await bare()
+        assert.match(below.message, /Insufficient funds/)
+        const { rpc } = await s.wallet()
+        await at(s, size, async () => assert.deepEqual((await create(rpc, [])).error, below))
+      })
+      await check(`${what}: the monitor's pass is written`, () => at(s, size, async () => {
+        const a = await w.action(n += 2, 'unproven')
+        await s.exec("UPDATE proven_tx_reqs SET status = 'invalid' WHERE txid = ?", a.txid)
+        const result = await s.pass()
+        assert.equal(result.status_synced, 1, JSON.stringify(result))
+        assert.equal((await s.first('SELECT status FROM transactions WHERE reference = ?', a.reference)).status, 'failed')
+      }))
+    }
+    await servesEveryCall(s, CEILING - 1, 'one byte under the ceiling')
+    for (const [size, what] of [['absent', 'missing'], [null, 'null'], ['3500000000', 'a text']]) await servesEveryCall(s, size, `under a ceiling, the size ${what}`)
+  } finally { await s.mf.dispose() }
+}
+{
+  const s = await boot()
+  try { await servesEveryCall(s, LARGE, 'no ceiling set') } finally { await s.mf.dispose() }
+}
+await check('the ceiling is the same written as a number; a value that names none is no ceiling', async () => {
+  for (const [value, full] of [[CEILING, true], ['3.5 GB', false], ['0', false]]) {
+    const s = await boot({ STORE_CEILING_BYTES: value })
+    try {
+      const { rpc, identity } = stranger(s)
+      await at(s, LARGE, async () => full ? refused(s, rpc, 'findOrInsertUser', [identity]) : served(await rpc('findOrInsertUser', [identity])))
+    } finally { await s.mf.dispose() }
+  }
+})
 console.log(`Store size witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

@@ -278,15 +278,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
     /// Find or insert a user by identity key. Returns (user, was_inserted).
     pub async fn find_or_insert_user(&self, identity_key: &str) -> Result<(TableUser, bool)> {
-        // Try to find existing
-        let existing: Option<UserRow> = Query::new("SELECT * FROM users WHERE identity_key = ?")
-            .bind(identity_key)
-            .fetch_optional(self.db)
-            .await?;
+        // Try to find existing. The same result carries the database's size.
+        let (existing, size): (Option<UserRow>, _) =
+            Query::new("SELECT * FROM users WHERE identity_key = ?")
+                .bind(identity_key)
+                .fetch_optional_sized(self.db)
+                .await?;
+        self.note_size(size);
 
         if let Some(row) = existing {
             return Ok((row.into_table(), false));
         }
+
+        // A store at its ceiling takes no new wallet.
+        self.refuse_if_full()?;
 
         // Idempotent insert. `ON CONFLICT DO NOTHING` absorbs a concurrent insert that
         // raced us between the SELECT above and here: during signup several storage RPCs

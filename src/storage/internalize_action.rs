@@ -871,12 +871,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             extracted_outputs.iter().map(|o| o.0),
         )?;
 
+        // The transaction as the wallet holds it, read first (step 3 judges
+        // it): a store at its ceiling takes no claim that only adds, one with
+        // no wallet payment among its outputs, of a transaction the wallet
+        // does not hold. Asked before step 2, which may write the basket.
+        let existing_tx = self.find_existing_transaction(user_id, &txid).await?;
+        let pays = args
+            .outputs
+            .iter()
+            .any(|o| o.protocol == WALLET_PAYMENT_PROTOCOL);
+        if existing_tx.is_none() && !pays {
+            self.refuse_if_full()?;
+        }
+
         // Step 2: Get the user's default (change) basket
         let change_basket = self.find_or_create_default_basket(user_id).await?;
         let change_basket_id = change_basket.basket_id;
 
         // Step 3: Check for existing transaction (READ phase)
-        let existing_tx = self.find_existing_transaction(user_id, &txid).await?;
         let is_merge = existing_tx.is_some();
 
         if let Some(ref etx) = existing_tx {

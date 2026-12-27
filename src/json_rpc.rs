@@ -51,8 +51,8 @@ pub const INTERNAL_ERROR: i32 = -32603;
 /// `WERR_NOT_IMPLEMENTED`, a refused argument (and a thing it names that is
 /// not here, -32001) `WERR_INVALID_PARAMETER`, a collapsed fault
 /// `WERR_INTERNAL`, another user's identity (-32003) `WERR_UNAUTHORIZED`.
-/// Any other code (the response bound's -32005, answered 413 as the
-/// reference answers it, with no name) carries none.
+/// Any other code (a full store's -32004; the response bound's -32005,
+/// answered 413 as the reference answers it, with no name) carries none.
 pub fn wallet_error_name(code: i32) -> Option<&'static str> {
     match code {
         PARSE_ERROR | INVALID_REQUEST => Some("WERR_BAD_REQUEST"),
