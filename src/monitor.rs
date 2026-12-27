@@ -509,6 +509,10 @@ pub async fn run_monitor<
         errors: Vec::new(),
     };
 
+    // The pass's time, read once, before any task: a task that runs on a minute
+    // of the hour or the day decides by it, however long those before it took.
+    let began = Utc::now();
+
     // Task 1: Broadcast unsent/sending transactions
     match send_waiting(db, blobs, broadcast, proof_service).await {
         Ok((sent_count, err_count, send_errors)) => {
@@ -557,7 +561,7 @@ pub async fn run_monitor<
     }
 
     // Task 5: Unfail transactions (runs every ~10 min — when minute is divisible by 10)
-    if Utc::now().minute() % 10 < 5 {
+    if began.minute() % 10 < 5 {
         match unfail_transactions(db, blobs, proof_service, headers).await {
             Ok((recovered, unfail_errors)) => {
                 result.unfail_recovered = recovered;
@@ -568,7 +572,7 @@ pub async fn run_monitor<
     }
 
     // Task 6: Purge old transient data (hourly — every 12th cron cycle)
-    if Utc::now().minute() == 0 {
+    if began.minute() == 0 {
         let params = crate::types::PurgeParams {
             max_age_days: 30,
             purge_completed: true,
@@ -581,7 +585,7 @@ pub async fn run_monitor<
     }
 
     // Task 7: Check nosend transactions for external mining (daily at midnight UTC)
-    if Utc::now().hour() == 0 && Utc::now().minute() == 0 {
+    if began.hour() == 0 && began.minute() == 0 {
         match check_no_sends(db, blobs, proof_service, headers).await {
             Ok((found, nosend_errors)) => {
                 result.nosend_found = found;
@@ -592,7 +596,7 @@ pub async fn run_monitor<
     }
 
     // Task 8: Check chain height for reorgs
-    match check_chain_reorg(db, blobs, proof_service, headers).await {
+    match check_chain_reorg(db, blobs, proof_service, headers, began.minute()).await {
         Ok((detected, depth, reverified)) => {
             result.reorg_detected = detected;
             result.reorg_depth = depth;
@@ -637,43 +641,47 @@ fn send_may_start(started_ms: i64, now_ms: i64) -> bool {
     now_ms - started_ms < SEND_WAITING_BUDGET_MS
 }
 
-/// The waiting requests of a pass, in the order they are sent: two lines,
-/// one send from each in turn. The new line holds the requests with at most
-/// one attempt, the oldest made first; the other holds the rest, the one
-/// touched longest ago first. Of the two requests of a turn the one touched
-/// longer ago goes first, so a pass of a single send serves both lines too.
-/// Where one line ends the other takes every turn. The `LIMIT` is over both
-/// lines together, and the blobs are read for its rows alone.
-///
-/// Every send that does not end in a take adds an attempt and stamps
-/// `updated_at`, and half a pass's sends at least are the second line's: with
-/// N requests in it and s sends a pass, two or more, each is sent within
-/// N / (s / 2) passes, s / 2 rounded down and the whole rounded up.
-const WAITING_SQL: &str = "SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, \
-     hex(r.raw_tx) AS raw_tx, r.batch, hex(r.input_beef) AS input_beef \
-     FROM (SELECT proven_tx_req_id, attempts, updated_at, ROW_NUMBER() OVER (\
-             PARTITION BY attempts > 1 \
-             ORDER BY CASE WHEN attempts > 1 THEN updated_at ELSE created_at END, \
-                      proven_tx_req_id) AS turn \
-           FROM proven_tx_reqs WHERE status IN ('unsent', 'sending') \
-           ORDER BY turn, updated_at, attempts LIMIT 100) w \
-     JOIN proven_tx_reqs r ON r.proven_tx_req_id = w.proven_tx_req_id \
-     ORDER BY w.turn, w.updated_at, w.attempts";
+/// The waiting requests of a pass, in the order they are sent: the least
+/// tried first, then the oldest made. Every send that does not end in a take
+/// adds an attempt, so a request sent again and again sinks behind the rest.
+const WAITING_SQL: &str = "SELECT proven_tx_req_id, txid, status, attempts, \
+     hex(raw_tx) AS raw_tx, batch, hex(input_beef) AS input_beef \
+     FROM proven_tx_reqs WHERE status IN ('unsent', 'sending') \
+     ORDER BY attempts ASC, created_at ASC LIMIT 100";
 
-/// The attempt and the time of a request whose turn came and which had
-/// nothing to post. Binds: updated_at, proven_tx_req_id.
-const TURN_TAKEN_SQL: &str =
-    "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?";
+/// The attempt of a waiting request whose send wrote no record of its own.
+/// It adds nothing to the row's size, so a row with no room for a record
+/// still counts: `datetime('now')` is the shortest form of a time the table
+/// holds, shorter than a note's stamp by more than the count can grow.
+/// Binds: proven_tx_req_id.
+const COUNT_ATTEMPT_SQL: &str = "UPDATE proven_tx_reqs \
+     SET attempts = attempts + 1, updated_at = datetime('now') \
+     WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')";
 
-async fn turn_taken(db: &D1Database, req_id: i64) {
-    if let Err(e) = Query::new(TURN_TAKEN_SQL)
+/// Counts the attempt; where even that is not written, the pass's result
+/// says so and the task goes on.
+async fn count_attempt(db: &D1Database, req_id: i64, error_msgs: &mut Vec<String>) {
+    if let Err(e) = Query::new(COUNT_ATTEMPT_SQL).bind(req_id).execute(db).await {
+        console_error!("send_waiting: req {}: attempt not counted: {}", req_id, e);
+        error_msgs.push(format!("req {}: attempt not counted: {}", req_id, e));
+    }
+}
+
+/// The record of a send that was not taken: its note, then its status with
+/// the attempt.
+async fn record_not_taken(
+    db: &D1Database,
+    req_id: i64,
+    txid: &str,
+    note: serde_json::Value,
+) -> crate::error::Result<()> {
+    crate::storage::tracker_rule::append_note(db, txid, note).await?;
+    Query::new("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
         .bind(Utc::now().to_rfc3339())
         .bind(req_id)
         .execute(db)
-        .await
-    {
-        console_error!("send_waiting: req {}: its turn not written: {}", req_id, e);
-    }
+        .await?;
+    Ok(())
 }
 
 /// A request is taken, and what its transaction's rows held is freed, only
@@ -681,7 +689,8 @@ async fn turn_taken(db: &D1Database, req_id: i64) {
 /// other answer the request waits for the next pass. The second source is
 /// asked at most once a request sent, so at most 100 times a pass (the
 /// `LIMIT` of `WAITING_SQL`). No send starts once `SEND_WAITING_BUDGET_MS`
-/// has gone: a request not reached is left as it is for the next pass.
+/// has gone: a request not reached is left as it is for the next pass. A send
+/// whose record cannot be written is counted, and the task goes on.
 async fn send_waiting<
     B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
     P: ProofService,
@@ -711,7 +720,7 @@ async fn send_waiting<
         let txid = match &row.txid {
             Some(t) if !t.is_empty() => t.clone(),
             _ => {
-                turn_taken(db, req_id).await;
+                count_attempt(db, req_id, &mut error_msgs).await;
                 continue;
             }
         };
@@ -742,9 +751,9 @@ async fn send_waiting<
                 match post_stored(&stored, broadcast, &txid).await {
                     Ok(posted) => posted,
                     Err(e) => {
-                        // The store did not answer: the row waits for its
-                        // next turn.
-                        turn_taken(db, req_id).await;
+                        // The store did not answer: the row waits for the
+                        // next pass, its attempt counted.
+                        count_attempt(db, req_id, &mut error_msgs).await;
                         error_msgs.push(format!("{}: the stored BEEF: {}", txid, e));
                         continue;
                     }
@@ -798,14 +807,15 @@ async fn send_waiting<
                 } else if let Some(raw_hex) = raw_tx_hex {
                     broadcast.broadcast_raw_tx(raw_hex).await
                 } else {
-                    // Nothing broadcastable (no raw_tx). The row waits for its next
-                    // turn like any other; surface it — this state should not exist.
+                    // Nothing broadcastable (no raw_tx). Count the attempt so the row
+                    // sinks in the ordering instead of clogging the window forever
+                    // (review M-C), and surface it — this state should not exist.
                     console_error!(
                         "send_waiting: req {} for {} has no raw_tx — cannot broadcast (attempts+1)",
                         req_id,
                         txid
                     );
-                    turn_taken(db, req_id).await;
+                    count_attempt(db, req_id, &mut error_msgs).await;
                     continue;
                 }
             }
@@ -851,7 +861,11 @@ async fn send_waiting<
                         ],
                     );
                 }
-                let _ = batch.execute().await;
+                if let Err(e) = batch.execute().await {
+                    console_error!("send_waiting: {}: its take not recorded: {}", txid, e);
+                    error_msgs.push(format!("{}: its take not recorded: {}", txid, e));
+                    count_attempt(db, req_id, &mut error_msgs).await;
+                }
                 sent += 1;
             }
             Err(error) => {
@@ -861,19 +875,15 @@ async fn send_waiting<
                     crate::services::BroadcastError::ServiceError(_) => "serviceError",
                     crate::services::BroadcastError::PolicyRefusal(r) => r.outcome(),
                 };
-                crate::storage::tracker_rule::append_note(
-                    db,
-                    &txid,
-                    serde_json::json!({
-                        "when": Utc::now().to_rfc3339(), "what": "monitorBroadcastHint",
-                        "outcome": outcome, "words": error.hint_words(), "nextReaskMinutes": 5,
-                    }),
-                )
-                .await
-                .map_err(|e| Error::from(e.to_string()))?;
-                Query::new("UPDATE proven_tx_reqs SET status = 'unsent', attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ? AND status IN ('unsent', 'sending')")
-                    .bind(Utc::now().to_rfc3339()).bind(req_id).execute(db).await
-                    .map_err(|e| Error::from(e.to_string()))?;
+                let note = serde_json::json!({
+                    "when": Utc::now().to_rfc3339(), "what": "monitorBroadcastHint",
+                    "outcome": outcome, "words": error.hint_words(), "nextReaskMinutes": 5,
+                });
+                if let Err(e) = record_not_taken(db, req_id, &txid, note).await {
+                    console_error!("send_waiting: {}: its send not recorded: {}", txid, e);
+                    error_msgs.push(format!("{}: its send not recorded: {}", txid, e));
+                    count_attempt(db, req_id, &mut error_msgs).await;
+                }
                 errors += 1;
                 if error_msgs.len() < 5 {
                     error_msgs.push(error.to_string());
@@ -2900,6 +2910,7 @@ async fn check_chain_reorg<P: ProofService, H: HeaderService>(
     blobs: &worker::Bucket,
     proof_service: &P,
     headers: &H,
+    minute: u32,
 ) -> Result<(bool, u32, u32)> {
     // Step 1: Fetch current chain height
     let current_height = match proof_service.get_chain_height().await {
@@ -2950,7 +2961,7 @@ async fn check_chain_reorg<P: ProofService, H: HeaderService>(
             // (minute 0-4 of each hour). Every-cycle sweep × 200 recent rows
             // would burn ~57k WoC calls/day; once/hour keeps us at ~5k/day
             // while still catching orphans within an hour of the reorg.
-            let shallow = if Utc::now().minute() < 5 {
+            let shallow = if minute < 5 {
                 shallow_reorg_sweep(db, blobs, proof_service, headers, current_height)
                     .await
                     .unwrap_or(0)
@@ -2961,7 +2972,7 @@ async fn check_chain_reorg<P: ProofService, H: HeaderService>(
         }
         _ => {
             store_chain_height(db, current_height).await?;
-            let shallow = if Utc::now().minute() < 5 {
+            let shallow = if minute < 5 {
                 shallow_reorg_sweep(db, blobs, proof_service, headers, current_height)
                     .await
                     .unwrap_or(0)
@@ -4492,7 +4503,7 @@ mod tests {
         assert!(!sql.contains("'unconfirmed'"));
         assert!(!sql.contains("'callback'"));
         assert!(!sql.contains("'unprocessed'"));
-        assert!(sql.contains("LIMIT 100"));
+        assert!(sql.contains("ORDER BY attempts ASC, created_at ASC LIMIT 100"));
     }
 
     /// Waiting requests in the store's own tables, their times on a count.
@@ -4533,64 +4544,58 @@ mod tests {
         fn pass(&mut self, sends: usize) -> Vec<i64> {
             let sent: Vec<i64> = self.order().into_iter().take(sends).collect();
             for id in &sent {
-                let now = self.now();
-                self.0
-                    .execute(TURN_TAKEN_SQL, rusqlite::params![now, id])
-                    .unwrap();
+                self.0.execute(COUNT_ATTEMPT_SQL, [id]).unwrap();
             }
             sent
         }
     }
 
     #[test]
-    fn the_sends_of_a_pass_alternate_between_the_new_requests_and_the_one_tried_longest_ago() {
+    fn the_sends_of_a_pass_go_to_the_least_tried_then_the_oldest_made() {
         let mut w = Waiting::new();
-        let rest: Vec<i64> = [9, 2, 5].map(|attempts| w.make(attempts)).to_vec();
-        let new: Vec<i64> = [1, 0].map(|attempts| w.make(attempts)).to_vec();
-        assert_eq!(w.order(), [rest[0], new[0], rest[1], new[1], rest[2]]);
-        // One line alone takes every turn, and a pass reads at most 100.
-        let mut one = Waiting::new();
-        let new: Vec<i64> = (0..120).map(|_| one.make(0)).collect();
-        assert_eq!(one.order(), new[..100]);
+        let made = [9, 2, 5, 2, 0].map(|attempts| w.make(attempts));
+        let order = [4, 1, 3, 2, 0].map(|i| made[i]);
+        assert_eq!(w.order(), order);
+        // A pass that sends three of them: each has one attempt more.
+        assert_eq!(w.pass(3), order[..3]);
+        assert_eq!(w.order(), [4, 1, 3, 2, 0].map(|i| made[i]));
+        assert_eq!(w.pass(3), order[..3]);
+        assert_eq!(w.pass(3), order[..3]);
+        // 3, 5, 5 and 5 now, then 9: among equals the oldest made is first.
+        assert_eq!(w.order(), [4, 1, 2, 3, 0].map(|i| made[i]));
+        // A pass reads at most 100.
+        let mut many = Waiting::new();
+        let new: Vec<i64> = (0..120).map(|_| many.make(0)).collect();
+        assert_eq!(many.order(), new[..100]);
     }
 
     #[test]
-    fn every_waiting_request_is_sent_within_its_bound_while_more_arrive_than_a_pass_sends() {
+    fn a_new_request_is_sent_in_the_first_pass_after_it_was_made() {
         for sends in 1..=6usize {
             let mut w = Waiting::new();
-            let mut unsent: Vec<i64> = (0..12).map(|i| w.make(2 + i % 3)).collect();
-            // Half a pass's sends, rounded down, are the second line's; a
-            // pass of one send serves the request touched longest ago.
-            let bound = 12usize.div_ceil((sends / 2).max(1));
-            for _ in 0..bound {
-                for _ in 0..=sends {
-                    w.make(0);
-                }
-                let sent = w.pass(sends);
-                unsent.retain(|id| !sent.contains(id));
+            for i in 0..310 {
+                w.make(1 + i % 40);
             }
-            assert!(unsent.is_empty(), "{sends} sends a pass: {unsent:?}");
+            for _ in 0..5 {
+                let mine = w.make(0);
+                assert_eq!(w.pass(sends)[0], mine, "{sends} sends a pass");
+            }
         }
     }
 
     #[test]
-    fn a_new_request_is_sent_within_its_bound_behind_the_new_ones_before_it() {
-        for sends in 2..=6usize {
-            for ahead in 0..=5usize {
-                let mut w = Waiting::new();
-                for _ in 0..40 {
-                    w.make(3);
-                }
-                for _ in 0..ahead {
-                    w.make(0);
-                }
-                let mine = w.make(0);
-                // Each one ahead is sent at most twice from the new line.
-                let bound = 2 * ahead / (sends / 2) + 1;
-                let sent = (0..bound).any(|_| w.pass(sends).contains(&mine));
-                assert!(sent, "{sends} sends a pass, {ahead} ahead");
-            }
-        }
+    fn a_counted_attempt_is_a_waiting_request_s_alone() {
+        let mut w = Waiting::new();
+        let id = w.make(1);
+        let count = |status: &str| {
+            w.0.execute("UPDATE proven_tx_reqs SET status = ?1", [status])
+                .unwrap();
+            w.0.execute(COUNT_ATTEMPT_SQL, [id]).unwrap()
+        };
+        assert_eq!(
+            ["unsent", "sending", "unmined", "completed"].map(count),
+            [1, 1, 0, 0]
+        );
     }
 
     #[test]
