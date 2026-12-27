@@ -15,6 +15,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   again; when a node holds it, it is credited as a first presentation.
 - A node's word is taken for the payment's own transaction: an answer that
   names another transaction is no word for the payment.
+- The first broadcaster's word is taken for the transaction the send is for: an
+  answer on another transaction of the bundle is no word for it.
 - The monitor sends no payment that was never credited.
 - A payment a node holds is credited as before; a credited payment presented
   again is merged as before.

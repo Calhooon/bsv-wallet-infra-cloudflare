@@ -700,10 +700,11 @@ try {
 // down); `holds`: the txids the second source knows, `mined`: those it says are mined, `asks`: those it
 // was asked of; `source`: whether it answers at all; `arcSays`:
 // ARC's status for a send (null: no answer), `arcNames`: the txid in that answer (null: the posted
-// payment's own); `rawSays`: the explorer's answer to a raw send, its
+// payment's own); `arcadeSeen`: the txids Arcade names as seen, on its events stream in that order and
+// in its record of each (null: its stream answers for the submitted one by `said`); `rawSays`: the explorer's answer to a raw send, its
 // HTTP status and its text (null: no answer).
 for (const setting of ['true', 'false']) {
-  let said = 'accepted', source = true, sends = 0, arcSays = null, arcNames = null, rawSays = null, raws = 0
+  let said = 'accepted', source = true, sends = 0, arcSays = null, arcNames = null, arcadeSeen = null, rawSays = null, raws = 0
   const holds = new Set(), mined = new Set(), asks = []
   const q = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: setting, BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
     const url = new URL(request.url)
@@ -714,6 +715,8 @@ for (const setting of ['true', 'false']) {
       if (said === 'down') return json({ error: 'local fixture outage' }, 503)
       return json({ txStatus: 'RECEIVED' }, 202)
     }
+    if (arcadeSeen && url.host === 'arcade.test' && url.pathname === '/events') return new Response(arcadeSeen.map(t => `data: ${JSON.stringify({ txid: t, txStatus: 'SEEN_ON_NETWORK' })}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
+    if (arcadeSeen && url.host === 'arcade.test' && arcadeSeen.includes(url.pathname.replace('/tx/', ''))) return json({ txid: url.pathname.replace('/tx/', ''), txStatus: 'SEEN_ON_NETWORK' })
     if (url.host === 'arcade.test' && url.pathname === '/events') return new Response(`data: ${JSON.stringify({ txid: url.searchParams.get('callbackToken'), txStatus: said === 'seen' ? 'SEEN_ON_NETWORK' : 'ACCEPTED_BY_NETWORK' })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
     if (url.host === 'arcade.test' && url.pathname === '/policy') return json({ policy: { miningFee: { satoshis: 100, bytes: 1000 } } })
     if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
@@ -1009,6 +1012,47 @@ for (const setting of ['true', 'false']) {
       assert.deepEqual(await send(40, 'SEEN_ON_NETWORK', 'another'), ['sending', 'serviceError', 'sending', null, 1])
       assert.deepEqual(await send(41, 'DOUBLE_SPEND_ATTEMPTED', 'another'), ['sending', 'serviceError', 'sending', null, 1])
       assert.deepEqual(await send(42, 'SEEN_ON_NETWORK', null), ['unproven', 'success', 'unproven', 'processAction', 0])
+    })
+    // An action whose stored bundle holds two transactions with no proof: the action's own, then
+    // `other`, which stands last. `atomic`: the action's own as a payment of its output.
+    const beside = async n => {
+      const parent = raw(Buffer.alloc(32, n), 0x51, n), root = raw(Buffer.alloc(32, n + 100), 0x51, n), last = raw(hash(root), 0x51, n + 100)
+      const s = await q.seed(n)
+      roots.set(800000 + n, txid(parent)); roots.set(810000 + n, txid(root))
+      const bundle = Buffer.concat([u32(0xefbe0002), Buffer.from([2]), bumped(parent, 800000 + n).subarray(5), bumped(root, 810000 + n).subarray(5), Buffer.from([4, 1, 0]), parent, Buffer.from([1, 1]), root, Buffer.from([0]), s.child, Buffer.from([0]), last])
+      await q.exec('UPDATE transactions SET input_beef = ? WHERE transaction_id = ?', bundle, s.childId)
+      return { ...s, n, t: s.txid, bundle, other: txid(last), atomic: Buffer.concat([u32(0x01010101), hash(s.child), bumped(parent, 800000 + n), Buffer.from([2, 1, 0]), parent, Buffer.from([0]), s.child]) }
+    }
+    const whileSeen = async (seen, f) => { said = 'accepted'; arcadeSeen = seen; try { return await f() } finally { arcadeSeen = null } }
+    const sendOf = async (s, seen) => {
+      let r
+      const before = sends, asked = await askedOf(s.t, () => whileSeen(seen, async () => { r = await q.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.t, rawTx: [...s.child], sendWith: [] }]) }))
+      assert.ok(r.result, JSON.stringify(r)); assert.equal(sends, before + 1)
+      return [r.result.sendWithResults[0].status, r.result.notDelayedResults[0].status, (await q.row(s)).tx_status, (await requestOf(s.t)).taken, asked]
+    }
+    await check(`q23 ${on}: the first broadcaster's word is taken for the transaction the send is for: processAction's send of a bundle whose last entry is another transaction, that one seen: the second source is asked once, sending, no take; its own seen: the take`, async () => {
+      const waits = await beside(43), taken = await beside(44)
+      assert.deepEqual(await sendOf(waits, [waits.other]), ['sending', 'serviceError', 'sending', null, 1])
+      assert.deepEqual(await sendOf(taken, [taken.other, taken.t]), ['unproven', 'success', 'unproven', 'processAction', 0])
+    })
+    await check(`q24 ${on}: the first broadcaster's word is taken for the transaction the send is for: the monitor's send of such a bundle, the other seen: the second source is asked once, the request waits, no take; its own seen: the take`, async () => {
+      const s = await beside(45)
+      await q.exec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE status IN ('unsent', 'sending')")
+      await q.exec("UPDATE proven_tx_reqs SET status = 'unsent', input_beef = ? WHERE txid = ?", s.bundle, s.t)
+      const before = sends
+      assert.equal(await askedOf(s.t, () => whileSeen([s.other], pass)), 1); assert.equal(sends, before + 1)
+      assert.deepEqual(await requestOf(s.t), { status: 'unsent', taken: null })
+      await whileSeen([s.other, s.t], pass)
+      assert.deepEqual(await requestOf(s.t), { status: 'unmined', taken: 'monitor' })
+    })
+    await check(`q25 ${on}: the first broadcaster's word is taken for the transaction the send is for: a payment of that transaction to another user, the other seen: ERR_NOT_JUDGED, nothing credited; its own seen: credited`, async () => {
+      const s = await beside(46), before = await balance()
+      await sendOf(s, [s.other])
+      const held = await whileSeen([s.other], () => inline(s))
+      notHeldYet(held.r, s.t); assert.equal(held.sent, 1, 'the call did not send it')
+      assert.deepEqual(await spendable(s.t), []); assert.equal(await balance(), before)
+      const { r } = await whileSeen([s.other, s.t], () => inline(s))
+      assert.deepEqual(r.result, honest(s.t), JSON.stringify(r)); assert.deepEqual(await spendable(s.t), [1]); assert.equal(await balance(), before + 1000)
     })
   } finally { await q.mf.dispose() }
 }

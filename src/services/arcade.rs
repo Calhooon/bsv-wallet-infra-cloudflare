@@ -214,6 +214,19 @@ pub fn beef_to_ef_batch(beef_hex: &str) -> std::result::Result<(Vec<EfTx>, Strin
     Ok((efs, subject_txid))
 }
 
+/// What a send for `txid` submits and watches: the BEEF's EF batch ([`beef_to_ef_batch`]) and
+/// the other transactions of it. The answer waited on is `txid`'s, wherever it stands in the
+/// batch: a word on another entry is none for it.
+fn batch_for(beef_hex: &str, txid: &str) -> std::result::Result<(Vec<EfTx>, Vec<String>), String> {
+    let (efs, _) = beef_to_ef_batch(beef_hex)?;
+    let others = efs
+        .iter()
+        .map(|(entry, _)| entry.clone())
+        .filter(|entry| entry != txid)
+        .collect();
+    Ok((efs, others))
+}
+
 /// One input's checked parts: the outpoint it spends, its own unlocking script, and the
 /// output it spends, read in place from the source the BEEF holds.
 struct Spend<'a> {
@@ -513,16 +526,18 @@ impl ArcadeProvider {
     }
 
     /// Broadcast a BEEF via Arcade: convert every unproven tx to EF, batch-submit, gate on
-    /// the SSE SEEN_ON_NETWORK verdict.
+    /// the SSE SEEN_ON_NETWORK verdict of `txid`, the transaction the send is for.
     pub async fn broadcast_beef_arcade(
         &self,
         beef_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, ArcadeFailure> {
         // Structural failure of the conversion itself (unparseable BEEF, inconsistent
         // atomic subject, missing source data) — the tx never left this process, and no
         // other provider gets a better BEEF: permanent, inputs released. Money-safe: a
         // never-submitted tx cannot spend anything.
-        let (efs, subject_txid) = beef_to_ef_batch(beef_hex)
+        // The batch's other transactions (ancestors riding it) are fatal-watched on SSE.
+        let (efs, batch_txids) = batch_for(beef_hex, txid)
             .map_err(|e| ArcadeFailure::Permanent(BroadcastError::InvalidTx(e)))?;
 
         if efs.is_empty() {
@@ -530,18 +545,12 @@ impl ArcadeProvider {
             // no fresh Arcade verdict to report. The ARC/WoC path handles a re-broadcast of
             // an already-mined tx gracefully ("already known" = success), so route there.
             return Err(ArcadeFailure::Outage(format!(
-                "Arcade: BEEF for {subject_txid} contains no unproven tx — nothing to \
+                "Arcade: BEEF for {txid} contains no unproven tx — nothing to \
                  submit; deferring to the fallback provider"
             )));
         }
 
         let tx_count = efs.len();
-        // Ancestors riding the batch (everything except the subject) — fatal-watched on SSE.
-        let batch_txids: Vec<String> = efs
-            .iter()
-            .map(|(txid, _)| txid.clone())
-            .filter(|t| t != &subject_txid)
-            .collect();
         let (endpoint, body): (String, Vec<u8>) = if tx_count == 1 {
             (
                 format!("{}/tx", self.base_url),
@@ -555,7 +564,7 @@ impl ArcadeProvider {
         };
 
         let t0 = js_sys::Date::now();
-        self.submit(&endpoint, body, &subject_txid, /*beef_path=*/ true)
+        self.submit(&endpoint, body, txid, /*beef_path=*/ true)
             .await?;
         worker::console_log!(
             "BENCH broadcast.arcade[submit,txs={}]: {:.0} ms",
@@ -564,7 +573,7 @@ impl ArcadeProvider {
         );
 
         let t1 = js_sys::Date::now();
-        let r = self.sse_wait(&subject_txid, &batch_txids).await;
+        let r = self.sse_wait(txid, &batch_txids).await;
         worker::console_log!(
             "BENCH broadcast.arcade[verdict,outcome={}]: {:.0} ms",
             match &r {
@@ -583,23 +592,22 @@ impl ArcadeProvider {
     /// non-EF raw tx only when it already knows the input sources — on a sync 4xx we
     /// classify as `Outage` so the selector's ARC/WoC fallback (which handles bare raw
     /// txs natively) preserves today's behavior instead of failing the action on an
-    /// Arcade capability limit.
+    /// Arcade capability limit. The verdict waited on is `txid`'s, the transaction the
+    /// send is for.
     pub async fn broadcast_raw_tx_arcade(
         &self,
         raw_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, ArcadeFailure> {
-        let subject_txid = Transaction::from_hex(raw_hex)
-            .map(|t| t.id())
-            .map_err(|e| {
-                ArcadeFailure::Permanent(BroadcastError::InvalidTx(format!(
-                    "Arcade: raw tx unparseable: {e:?}"
-                )))
-            })?;
+        Transaction::from_hex(raw_hex).map_err(|e| {
+            ArcadeFailure::Permanent(BroadcastError::InvalidTx(format!(
+                "Arcade: raw tx unparseable: {e:?}"
+            )))
+        })?;
 
         let endpoint = format!("{}/tx", self.base_url);
-        self.submit_raw_hex(&endpoint, raw_hex, &subject_txid)
-            .await?;
-        self.sse_wait(&subject_txid, &[]).await
+        self.submit_raw_hex(&endpoint, raw_hex, txid).await?;
+        self.sse_wait(txid, &[]).await
     }
 
     /// POST an EF body (octet-stream) with the callback registration headers.
@@ -1185,6 +1193,82 @@ mod tests {
         let err = beef_to_ef_batch(&atomic_bad).expect_err("inconsistent atomic must STOP");
         assert!(err.contains("inconsistent BEEF"), "{err}");
         assert!(err.contains(&parent_txid), "{err}");
+    }
+
+    /// A second source that knows nothing and counts the times it is asked.
+    struct Asked(std::cell::Cell<u32>);
+
+    impl crate::services::ProofService for Asked {
+        async fn get_proof(
+            &self,
+            _: &str,
+        ) -> std::result::Result<Option<crate::services::ProofResult>, String> {
+            Ok(None)
+        }
+        async fn get_raw_tx(&self, _: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        async fn get_chain_height(&self) -> std::result::Result<u32, String> {
+            Err("not asked here".to_string())
+        }
+        async fn get_status_for_txids(
+            &self,
+            _: &[String],
+        ) -> std::result::Result<Vec<crate::services::TxStatusDetail>, String> {
+            self.0.set(self.0.get() + 1);
+            Ok(Vec::new())
+        }
+    }
+
+    /// The first broadcaster's word is taken for the transaction the send is for: in a bundle
+    /// whose last entry is another transaction, that one's word is none for it.
+    #[tokio::test]
+    async fn the_first_broadcasters_word_is_taken_for_the_transaction_the_send_is_for() {
+        let mut beef = Beef::new();
+        let mut entries = Vec::new();
+        for (height, seed) in [(842_000, "11"), (842_001, "22")] {
+            let root = raw_tx(&seed.repeat(32), 0, &[0x51], &[(5000, lock(0x22))]);
+            let root_txid = display_txid(&root);
+            let bump = MerklePath::new_unchecked(
+                height,
+                vec![vec![MerklePathLeaf::new_txid(0, tid(&root_txid))]],
+            )
+            .unwrap();
+            let index = beef.merge_bump(bump);
+            beef.merge_raw_tx(root, Some(index)).unwrap();
+            entries.push(raw_tx(&root_txid, 0, &[0x52], &[(4000, lock(0x33))]));
+        }
+        for entry in &entries {
+            beef.merge_raw_tx(entry.clone(), None).unwrap();
+        }
+        let (own, other) = (display_txid(&entries[0]), display_txid(&entries[1]));
+        let beef_hex = to_hex(&beef.to_binary().unwrap());
+        assert_eq!(beef_to_ef_batch(&beef_hex).unwrap().1, other, "last");
+
+        let (efs, others) = batch_for(&beef_hex, &own).unwrap();
+        assert_eq!(efs.len(), 2, "both are submitted");
+        assert_eq!(others, [other.clone()]);
+        let seen = |txid: &str| {
+            format!("data: {{\"txid\":\"{txid}\",\"txStatus\":\"SEEN_ON_NETWORK\"}}\n")
+        };
+        let mut scanner = SseVerdictScanner::new(&own, &others, ARCADE_GATE_STATUS).unwrap();
+
+        // The other's word: no verdict, so no take, and the second source is asked once.
+        assert_eq!(scanner.feed(seen(&other).as_bytes()), None);
+        let failure = ArcadeFailure::Unverified("no verdict".to_string());
+        let Err(no_word) = crate::services::selected::fallback_or_error(failure) else {
+            panic!("a submitted transaction has no fallback");
+        };
+        let source = Asked(std::cell::Cell::new(0));
+        let held = crate::services::held_by_a_node(Err(no_word), &source, &own).await;
+        assert!(matches!(held, Err(BroadcastError::ServiceError(_))));
+        assert_eq!(source.0.get(), 1);
+
+        // Its own word: the take.
+        assert_eq!(
+            scanner.feed(seen(&own).as_bytes()),
+            Some(SseVerdict::Reached("SEEN_ON_NETWORK".to_string()))
+        );
     }
 
     #[test]
