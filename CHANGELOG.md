@@ -9,25 +9,31 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - **A payment the network does not hold yet is not credited**: the call is
   answered `ERR_NOT_JUDGED`, `cause: "other"`, the payment on record and none
   of its outputs spendable; present the same payment again, and do not pay a
-  second time. The network is asked at every presentation until a node is
-  known to hold the payment: a broadcaster's status says so
-  (`SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES`, `MINED`, `IMMUTABLE`, the same
-  list for every broadcaster), a network source answers known or mined, or
-  the payment carries its proof. It is then credited, once.
-- **The presentation that credits a payment answers as a first one**:
-  `isMerge: false` and its satoshis; a presentation after the credit is a
-  merge.
+  second time. A node is known to hold a payment when a broadcaster's status
+  says so (`SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES`, `MINED`, `IMMUTABLE`,
+  the same list for every broadcaster) or a network source answers known or
+  mined; a payment that carries its checked proof needs no such word.
+- **Presented again once a node holds it, the payment is credited once.** In
+  the ordinary order, one call after another, the presentation that credits
+  it answers as a first credit (`isMerge: false` and its satoshis) and a
+  later one as a merge. Where the monitor's send credited it before the
+  presentation, the answer is a merge. A caller treats `accepted: true` for a
+  payment it holds open, a merge included, as that payment's credit.
 - **The monitor's send and `processAction`'s own** record a transaction as
-  taken, and the monitor offers its outputs, on the same word; until then the
+  taken on a node's word: the broadcaster's status, or, where its answer is
+  neither that nor a verdict (a double spend, an invalid transaction), the
+  network source's known or mined, asked once a send. With the take the
+  monitor offers the held outputs; a basket insertion without
+  `customInstructions` is offered by the next presentation. Until then the
   request waits for the next pass, and `processAction` answers `sending`.
 - `INTERNALIZE_ZERO_CONF` governs nothing: the answers are the same under
   either value.
 
 ### Tests
 
-- `tests/worker_answers.mjs`, `q1` to `q16`, under each value of the setting;
-  unit tests in `src/services/arc.rs`, `src/services/woc.rs` and
-  `src/storage/internalize_action.rs`.
+- `tests/worker_answers.mjs`, `q1` to `q18`, under each value of the setting;
+  unit tests in `src/services/mod.rs`, `src/services/arc.rs`,
+  `src/services/woc.rs` and `src/storage/internalize_action.rs`.
 
 ## 0.8.6, 2026-12-26: the lock holds serde_json 1.0.157 and ecdsa 0.17.1
 

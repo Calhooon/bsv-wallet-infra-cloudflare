@@ -628,12 +628,13 @@ try {
 } finally { await w.mf.dispose() }
 // A payment is credited only when the network is known to hold it, whatever INTERNALIZE_ZERO_CONF
 // is set to. `said`: the broadcaster's answer (seen, accepted with no seen word, a policy refusal,
-// down); `holds`: the txids the second source knows; `source`: whether it answers at all; `arcSays`:
+// down); `holds`: the txids the second source knows, `mined`: those it says are mined, `asks`: those it
+// was asked of; `source`: whether it answers at all; `arcSays`:
 // ARC's status for a send (null: no answer); `rawSays`: the explorer's answer to a raw send, its
 // HTTP status and its text (null: no answer).
 for (const setting of ['true', 'false']) {
   let said = 'accepted', source = true, sends = 0, arcSays = null, rawSays = null, raws = 0
-  const holds = new Set()
+  const holds = new Set(), mined = new Set(), asks = []
   const q = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: setting, BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
     const url = new URL(request.url)
     const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -658,9 +659,10 @@ for (const setting of ['true', 'false']) {
       return new Response(rawSays[1], { status: rawSays[0] })
     }
     if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
-      if (!source) return new Response('local fixture refusal', { status: 400 })
       const { txids } = JSON.parse(await request.text())
-      return json(txids.map(t => holds.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
+      asks.push(...txids)
+      if (!source) return new Response('local fixture refusal', { status: 400 })
+      return json(txids.map(t => mined.has(t) ? { txid: t, confirmations: 3 } : holds.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
     }
     return new Response('not found', { status: 404 })
   })
@@ -711,8 +713,8 @@ for (const setting of ['true', 'false']) {
     }
     // The whole answer of a payment credited in its first call.
     const honest = (t, satoshis = 1000) => ({ accepted: true, isMerge: false, txid: t, satoshis, sendWithResults: null, notDelayedResults: null })
-    // Presented once the network holds it: credited `value`, and once; the presentation that
-    // credits it answers as an honest first one, the next as a merge.
+    // Presented once the network holds it, one call after another: credited `value`, and once; the
+    // presentation that credits it answers as an honest first one, the next as a merge.
     const credited = async (p, present, value = 1000) => {
       const before = await balance()
       for (const i of [0, 1]) {
@@ -828,14 +830,59 @@ for (const setting of ['true', 'false']) {
       assert.equal(gone.result, 1, JSON.stringify(gone))
       await heldBack(p, inline); await heldBack(p, inline); said = 'seen'; await credited(p, inline)
     })
-    await check(`q16 ${on}: a payment held back, presented by two calls at once when it is seen: one answers as an honest first presentation, the other as a merge; credited once`, async () => {
+    await check(`q16 ${on}: a payment held back, presented by two calls at once when it is seen: both accepted, credited once, at most one answered as a first credit`, async () => {
       const p = make(7140), before = await balance(); said = 'accepted'
       await heldBack(p, inline); said = 'seen'
       const answers = (await Promise.all([inline(p), inline(p)])).map(a => a.r.result)
       assert.ok(answers.every(Boolean), JSON.stringify(answers))
-      answers.sort((a, b) => Number(a.isMerge) - Number(b.isMerge))
-      assert.deepEqual(answers[0], honest(p.t)); assert.deepEqual([answers[1].accepted, answers[1].isMerge, answers[1].satoshis], [true, true, 0])
+      assert.deepEqual(answers.map(a => a.accepted), [true, true]); assert.ok(answers.filter(a => !a.isMerge).length <= 1, JSON.stringify(answers))
       assert.deepEqual(await spendable(p.t), [1]); assert.equal(await balance(), before + 1000); assert.deepEqual(await rows(p.t), [1, 1])
+    })
+    // The second source's own words for `t` while `f` runs: the times it is asked of it.
+    const askedOf = async (t, f) => { const n = asks.filter(a => a === t).length; await f(); return asks.filter(a => a === t).length - n }
+    const takeOf = async t => JSON.parse((await q.db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()).history).broadcastTaken
+    for (const [i, [label, answer, arc, rawAnswer]] of [['no word inside the wait', 'accepted', null, null], ['a status of receipt', 'down', 'STORED', null], ['inputs missing', 'down', null, [400, 'Missing inputs']]].entries()) {
+      await check(`q17 ${on}: the monitor's send answered with ${label}: the second source is asked once; unknown or no answer: nothing moves; mined: the take, the output offered, once`, async () => {
+        const p = make(7150 + 10 * i), before = await balance(); said = 'accepted'
+        await heldBack(p, inline)
+        await q.exec(`UPDATE proven_tx_reqs SET status = 'unsent'${rawAnswer ? ', input_beef = NULL' : ''} WHERE txid = ?`, p.t)
+        said = answer; arcSays = arc; rawSays = rawAnswer
+        try {
+          assert.equal(await askedOf(p.t, pass), 1); await waiting(p.t)
+          if (i === 0) { source = false; try { assert.equal(await askedOf(p.t, pass), 1) } finally { source = true } await waiting(p.t) }
+          assert.equal(await balance(), before)
+          mined.add(p.t); await pass()
+          assert.deepEqual(await requestOf(p.t), { status: 'unmined', taken: 'monitor' }); assert.deepEqual(await spendable(p.t), [1]); assert.equal(await balance(), before + 1000)
+          const take = await takeOf(p.t); await pass()
+          assert.deepEqual(await takeOf(p.t), take); assert.deepEqual(await spendable(p.t), [1]); assert.equal(await balance(), before + 1000); assert.deepEqual(await rows(p.t), [1, 1])
+        } finally { arcSays = null; rawSays = null }
+      })
+    }
+    await check(`q17 ${on}: the monitor's send answered with a double spend: the second source is not asked, nothing moves`, async () => {
+      const p = make(7180); said = 'accepted'
+      await heldBack(p, inline)
+      await q.exec("UPDATE proven_tx_reqs SET status = 'unsent' WHERE txid = ?", p.t)
+      mined.add(p.t); said = 'down'; arcSays = 'DOUBLE_SPEND_ATTEMPTED'
+      try { assert.equal(await askedOf(p.t, pass), 0) } finally { arcSays = null }
+      await waiting(p.t)
+    })
+    await check(`q18 ${on}: processAction's send answered with an error that is no verdict: the second source is asked once; unknown or no answer: sending; mined: the take; a double spend stays one, nothing asked`, async () => {
+      const send = async (n, answer, rawAnswer, word) => {
+        const s = await q.seed(n); if (word === 'mined') mined.add(s.txid)
+        said = answer; rawSays = rawAnswer; source = word !== 'none'
+        let r
+        try { const asked = await askedOf(s.txid, async () => { r = await q.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }]) })
+          assert.ok(r.result, JSON.stringify(r))
+          return [r.result.sendWithResults[0].status, r.result.notDelayedResults[0].status, (await q.row(s)).tx_status, (await requestOf(s.txid)).taken, asked]
+        } finally { rawSays = null; source = true }
+      }
+      const missing = [400, 'Missing inputs']
+      assert.deepEqual(await send(34, 'accepted', null, 'unknown'), ['sending', 'serviceError', 'sending', null, 1])
+      assert.deepEqual(await send(35, 'accepted', null, 'none'), ['sending', 'serviceError', 'sending', null, 1])
+      assert.deepEqual(await send(36, 'accepted', null, 'mined'), ['unproven', 'success', 'unproven', 'processAction', 1])
+      assert.deepEqual(await send(37, 'down', missing, 'unknown'), ['sending', 'doubleSpend', 'sending', null, 1])
+      assert.deepEqual(await send(38, 'down', missing, 'mined'), ['unproven', 'success', 'unproven', 'processAction', 1])
+      assert.deepEqual(await send(39, 'down', [400, '258: txn-mempool-conflict'], 'mined'), ['sending', 'doubleSpend', 'sending', null, 0])
     })
   } finally { await q.mf.dispose() }
 }

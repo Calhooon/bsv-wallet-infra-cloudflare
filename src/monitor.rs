@@ -629,7 +629,9 @@ pub async fn run_monitor<
 
 /// A request is taken, and what its transaction's rows held is freed, only
 /// when a node is known to hold it (`services::held_by_a_node`); after any
-/// other answer the request waits for the next pass.
+/// other answer the request waits for the next pass. The second source is
+/// asked at most once a request sent, so at most 100 times a pass (the
+/// `LIMIT` below).
 async fn send_waiting<
     B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
     P: ProofService,

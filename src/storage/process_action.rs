@@ -746,8 +746,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             };
 
-            // A take only when a node is known to hold it; any other answer
-            // leaves the row `sending` for the monitor's send.
+            // A take only when a node is known to hold it, by the send's own
+            // answer or the second source's, asked at most once; any other
+            // answer leaves the row `sending` for the monitor's send.
             match crate::services::held_by_a_node(broadcast_result, self.broadcast, provided_txid)
                 .await
             {

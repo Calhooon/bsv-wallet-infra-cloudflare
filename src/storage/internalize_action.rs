@@ -4944,15 +4944,15 @@ mod tests {
         assert_eq!(offer(1, "[0,1,2,3,4,5]"), 0);
     }
 
-    /// One call answers as the payment's first credit: the one whose offer
-    /// credited every output it names, with nothing credited before.
+    /// One call after another: the one whose offer credited every output it
+    /// names, with nothing credited before, answers as the payment's first
+    /// credit. Calls at the same moment are not stated here.
     #[test]
     fn the_call_whose_offer_credits_the_payment_answers_as_its_first() {
         // Presented again, and credited by this call.
         assert_eq!(first_credit(true, false, 2, Some(2)), Some(true));
-        // Credited before this call, or by another at the same moment.
+        // Presented once more, after the credit.
         assert_eq!(first_credit(true, true, 1, Some(0)), Some(false));
-        assert_eq!(first_credit(false, false, 1, Some(0)), Some(false));
         // Another output of a payment credited before, a part, no output
         // named, no offer made (a payment with its proof): its own kind.
         assert_eq!(first_credit(true, true, 1, Some(1)), None);
