@@ -858,8 +858,7 @@ impl ArcadeProvider {
             Ok(SseVerdict::Reached(status)) => Ok(BroadcastResult {
                 txid: subject_txid.to_string(),
                 tx_status: status.clone(),
-                seen_on_network: arcade_status_rank(&status)
-                    >= arcade_status_rank(ARCADE_GATE_STATUS),
+                seen_on_network: super::node_holds(&status),
             }),
             Ok(SseVerdict::Fatal { txid, status }) => Err(ArcadeFailure::Permanent(
                 fatal_to_broadcast_error(&txid, &status, subject_txid),
@@ -875,10 +874,7 @@ impl ArcadeProvider {
                             subject_txid,
                         )))
                     }
-                    Some(status)
-                        if arcade_status_rank(&status)
-                            >= arcade_status_rank(ARCADE_GATE_STATUS) =>
-                    {
+                    Some(status) if super::node_holds(&status) => {
                         worker::console_log!(
                             "Arcade: {} verdict via status poll: {} (SSE: {})",
                             subject_txid,

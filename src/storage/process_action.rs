@@ -746,19 +746,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             };
 
-            match broadcast_result {
+            // A take only when a node is known to hold it, by the send's own
+            // answer or the second source's, asked at most once; any other
+            // answer leaves the row `sending` for the monitor's send.
+            match crate::services::held_by_a_node(broadcast_result, self.broadcast, provided_txid)
+                .await
+            {
                 Ok(result) => {
-                    if result.seen_on_network {
-                        worker::console_log!(
-                            "processAction: broadcast seen on network for txid={}",
-                            provided_txid
-                        );
-                    } else {
-                        worker::console_log!(
-                            "processAction: broadcast OK for txid={}",
-                            provided_txid
-                        );
-                    }
+                    worker::console_log!("processAction: a node holds txid={}", provided_txid);
                     self.record_hint(
                         provided_txid,
                         "immediateBroadcastHint",
@@ -767,7 +762,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         false,
                     )
                     .await?;
-                    // Update to unproven/unmined (broadcast succeeded)
+                    // Update to unproven/unmined (a node holds it)
                     let mut bcast_batch = BatchCollector::new(self.db);
                     let _ = bcast_batch.add(
                         "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE transaction_id = ?",
