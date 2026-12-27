@@ -1,5 +1,6 @@
 //! The text a call stores, bounded before anything is written: a label, an
-//! output tag and a basket name each, and all the text of one call together.
+//! output tag and a basket name each, and all the text of one call together,
+//! with a fixed weight for each row the text makes.
 //! [`TEXT`] is the one list of what is counted and what is not; the check
 //! ([`check_text`]) and its tests read it, and every method the server answers
 //! stands in it or in [`STORES_NO_TEXT`].
@@ -14,20 +15,31 @@ use serde_json::Value;
 /// bytes (`validationHelpers.ts`), at `@bsv/sdk` 3.2.0.
 pub const MAX_NAME_BYTES: u64 = 300;
 
-/// The most bytes of all the text one call stores, together: 64 KiB. This
-/// server's own bound.
+/// The most bytes of all the text one call stores, together, the weight of
+/// each row it makes ([`ROW_BYTES`]) among them: 64 KiB. This server's own
+/// bound.
 pub const MAX_CALL_TEXT_BYTES: u64 = 65_536;
+
+/// What a row counts in the call's text beside the bytes of its own text. The
+/// largest row a call makes for one item, a created output, takes about 340
+/// bytes of the database with its index entries and no text of the caller's;
+/// this is that figure rounded up to a power of two.
+pub const ROW_BYTES: u64 = 512;
 
 /// How one argument of a method is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
     /// A name under the wallet interface's type named here: at most
-    /// [`MAX_NAME_BYTES`], and counted in the call's text.
+    /// [`MAX_NAME_BYTES`], and counted in the call's text with the row it
+    /// makes.
     Name(&'static str),
     /// Counted in the call's text; no bound of its own.
     Counted,
     /// JSON kept as it is given: its whole text is counted.
     Json,
+    /// Each item of a list that is stored apart: its weight, [`ROW_BYTES`].
+    /// Its texts are counted in their own lines.
+    Row,
     /// Not counted, and why.
     Not(&'static str),
 }
@@ -69,6 +81,7 @@ pub const TEXT: &[Text] = &[
     text("createAction", "inputs@2[].outpoint@0", LOOKED_UP),
     text("createAction", "inputs@2[].inputDescription@1", Held::Counted),
     text("createAction", "inputs@2[].unlockingScript@2", SCRIPT),
+    text("createAction", "outputs@3[]", Held::Row),
     text("createAction", "outputs@3[].lockingScript@0", SCRIPT),
     text("createAction", "outputs@3[].outputDescription@2", Held::Counted),
     text("createAction", "outputs@3[].basket@3", BASKET),
@@ -84,6 +97,7 @@ pub const TEXT: &[Text] = &[
 
     text("internalizeAction", "tx@0", PAYMENT),
     text("internalizeAction", "beefAtRest", PAYMENT),
+    text("internalizeAction", "outputs@1[]", Held::Row),
     text("internalizeAction", "outputs@1[].protocol@1", Held::Not("one of two words, or refused")),
     text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationPrefix@0", Held::Counted),
     text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationSuffix@1", Held::Counted),
@@ -101,6 +115,7 @@ pub const TEXT: &[Text] = &[
     text("insertCertificate", "verifier@4", Held::Counted),
     text("insertCertificate", "revocationOutpoint@5", Held::Counted),
     text("insertCertificate", "signature@6", Held::Counted),
+    text("insertCertificate", "fields@7[]", Held::Row),
     text("insertCertificate", "fields@7[].fieldName@0", Held::Counted),
     text("insertCertificate", "fields@7[].fieldValue@1", Held::Counted),
     text("insertCertificate", "fields@7[].masterKey@2", Held::Counted),
@@ -112,12 +127,14 @@ pub const TEXT: &[Text] = &[
     text("insertCertificateAuth", "verifier@4", Held::Counted),
     text("insertCertificateAuth", "revocationOutpoint@5", Held::Counted),
     text("insertCertificateAuth", "signature@6", Held::Counted),
+    text("insertCertificateAuth", "fields@7[]", Held::Row),
     text("insertCertificateAuth", "fields@7[].fieldName@0", Held::Counted),
     text("insertCertificateAuth", "fields@7[].fieldValue@1", Held::Counted),
     text("insertCertificateAuth", "fields@7[].masterKey@2", Held::Counted),
 
     text("updateTransactionStatusAfterBroadcast", "txid", LOOKED_UP),
     text("updateTransactionStatusAfterBroadcast", "notes", Held::Json),
+    text("updateTransactionStatusAfterBroadcast", "notes[]", Held::Row),
 ];
 
 /// The methods that store no text of a caller's: they read, or they write a
@@ -200,24 +217,30 @@ fn visit(args: &Value, path: &str, found: &mut dyn FnMut(&Value)) {
 }
 
 /// Holds the text `method` would store of `params` to the two bounds. The
-/// refusal's text names the argument, or the call's text, and the bound.
+/// refusal's text names the argument, or the call's text, and the bound; where
+/// the text alone is inside the bound, the weight of a row too.
 ///
 /// An argument of another form than the method reads is passed over here: the
 /// method's own reading refuses it.
 pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
-    let mut total = 0u64;
+    let mut text = 0u64;
+    let mut rows = 0u64;
     for row in TEXT.iter().filter(|row| row.method == method) {
         let mut over = false;
         let args = crate::dispatch::text_args(method, params);
         match row.held {
             Held::Not(_) => {}
+            Held::Row => visit(args, row.field, &mut |_| rows += 1),
             Held::Json => visit(args, row.field, &mut |value| {
-                total = total.saturating_add(super::bounds::json_len(value));
+                text = text.saturating_add(super::bounds::json_len(value));
             }),
             Held::Name(_) | Held::Counted => visit(args, row.field, &mut |value| {
                 let bytes = value.as_str().map_or(0, |s| s.len() as u64);
-                over |= matches!(row.held, Held::Name(_)) && bytes > MAX_NAME_BYTES;
-                total = total.saturating_add(bytes);
+                if matches!(row.held, Held::Name(_)) {
+                    over |= bytes > MAX_NAME_BYTES;
+                    rows += u64::from(value.is_string());
+                }
+                text = text.saturating_add(bytes);
             }),
         }
         if over {
@@ -227,9 +250,15 @@ pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
             ));
         }
     }
-    if total > MAX_CALL_TEXT_BYTES {
+    if text > MAX_CALL_TEXT_BYTES {
         return Err(format!(
             "the call's text must be at most {MAX_CALL_TEXT_BYTES} bytes"
+        ));
+    }
+    if text.saturating_add(rows.saturating_mul(ROW_BYTES)) > MAX_CALL_TEXT_BYTES {
+        return Err(format!(
+            "the call's text must be at most {MAX_CALL_TEXT_BYTES} bytes, \
+             each item stored as a row counting {ROW_BYTES}"
         ));
     }
     Ok(())
@@ -242,6 +271,20 @@ mod tests {
     use serde_json::json;
 
     const TOTAL_TEXT: &str = "the call's text must be at most 65536 bytes";
+    const TOTAL_WITH_ROWS: &str =
+        "the call's text must be at most 65536 bytes, each item stored as a row counting 512";
+
+    /// The rows a call with one value at `row` and nothing else makes: one for
+    /// each list item stored apart on the way to it.
+    fn rows_to(row: &Text) -> u64 {
+        TEXT.iter()
+            .filter(|item| item.method == row.method && item.held == Held::Row)
+            .filter(|item| {
+                row.field.starts_with(item.field)
+                    || item.field.strip_suffix("[]") == Some(row.field)
+            })
+            .count() as u64
+    }
 
     /// The arguments of `method` with `value` at `field` and nothing else,
     /// named (the spelling `name` of a member read under more than one).
@@ -336,7 +379,14 @@ mod tests {
                     MAX_NAME_BYTES,
                     format!("{} must be at most 300 bytes", public_name(row.field)),
                 ),
-                Held::Counted | Held::Json => (MAX_CALL_TEXT_BYTES, TOTAL_TEXT.to_string()),
+                Held::Counted | Held::Json => match rows_to(row) {
+                    0 => (MAX_CALL_TEXT_BYTES, TOTAL_TEXT.to_string()),
+                    rows => (
+                        MAX_CALL_TEXT_BYTES - rows * ROW_BYTES,
+                        TOTAL_WITH_ROWS.to_string(),
+                    ),
+                },
+                Held::Row => continue,
                 Held::Not(_) => {
                     for params in forms(row, &sized(row.held, MAX_CALL_TEXT_BYTES + 1)) {
                         assert_eq!(check_text(row.method, &params), Ok(()), "{row:?}");
@@ -363,12 +413,17 @@ mod tests {
     fn many_small_texts_are_held_together() {
         let labels =
             |n: usize| json!([{}, { "description": "", "labels": vec!["l".repeat(256); n] }]);
-        assert_eq!(check_text("createAction", &labels(256)), Ok(()));
+        assert_eq!(check_text("createAction", &labels(85)), Ok(()));
+        assert_eq!(
+            check_text("createAction", &labels(86)),
+            Err(TOTAL_WITH_ROWS.to_string())
+        );
         assert_eq!(
             check_text("createAction", &labels(257)),
             Err(TOTAL_TEXT.to_string())
         );
-        // Across arguments: 65,536 bytes, and one more in another argument.
+        // Across arguments: 65,536 bytes with the five rows (the label, the
+        // output, its basket and its two tags), and one more in another argument.
         let call = |description: &str| {
             json!([{}, {
                 "description": description,
@@ -378,7 +433,7 @@ mod tests {
                     "lockingScript": "00".repeat(100_000),
                     "outputDescription": "o".repeat(20_000),
                     "basket": "b".repeat(300),
-                    "customInstructions": "c".repeat(34_336),
+                    "customInstructions": "c".repeat(34_336 - 5 * 512),
                     "tags": ["t".repeat(300), "u".repeat(300)],
                 }],
             }])
@@ -386,8 +441,74 @@ mod tests {
         assert_eq!(check_text("createAction", &call("")), Ok(()));
         assert_eq!(
             check_text("createAction", &call("d")),
-            Err(TOTAL_TEXT.to_string())
+            Err(TOTAL_WITH_ROWS.to_string())
         );
+    }
+
+    /// Every list whose items are stored apart, in every form: as many items
+    /// with no text as the bound holds, and one more.
+    #[test]
+    fn each_item_stored_apart_counts_its_weight() {
+        let mut lists = 0;
+        for item in TEXT.iter().filter(|row| row.held == Held::Row) {
+            lists += 1;
+            // A note's own JSON is counted beside its weight.
+            let (held, most) = match item.method {
+                "updateTransactionStatusAfterBroadcast" => (Held::Json, 127),
+                _ => (Held::Row, 128),
+            };
+            let list = text(item.method, item.field.strip_suffix("[]").unwrap(), held);
+            for params in forms(&list, &json!(vec![json!({}); most])) {
+                assert_eq!(check_text(item.method, &params), Ok(()), "{item:?}");
+            }
+            for params in forms(&list, &json!(vec![json!({}); most + 1])) {
+                assert_eq!(
+                    check_text(item.method, &params),
+                    Err(TOTAL_WITH_ROWS.to_string()),
+                    "{item:?}"
+                );
+            }
+        }
+        assert_eq!(lists, 5);
+    }
+
+    #[test]
+    fn a_name_counts_the_row_it_makes_and_an_absent_one_none() {
+        let labels = |n: usize| json!([{}, { "labels": vec![""; n] }]);
+        assert_eq!(check_text("createAction", &labels(128)), Ok(()));
+        assert_eq!(
+            check_text("createAction", &labels(129)),
+            Err(TOTAL_WITH_ROWS.to_string())
+        );
+        let baskets = |n: usize, basket: Value| json!([{}, { "outputs": vec![json!({ "basket": basket }); n] }]);
+        assert_eq!(
+            check_text("createAction", &baskets(128, Value::Null)),
+            Ok(())
+        );
+        assert_eq!(check_text("createAction", &baskets(64, json!(""))), Ok(()));
+        assert_eq!(
+            check_text("createAction", &baskets(65, json!(""))),
+            Err(TOTAL_WITH_ROWS.to_string())
+        );
+    }
+
+    #[test]
+    fn very_many_tiny_certificate_fields_are_refused() {
+        let fields = |n: usize| {
+            let fields: Vec<Value> = (0..n)
+                .map(|i| json!({ "fieldName": format!("{i:x}"), "fieldValue": "" }))
+                .collect();
+            json!([{}, { "type": "t", "serialNumber": "s", "fields": fields }])
+        };
+        for method in ["insertCertificate", "insertCertificateAuth"] {
+            assert_eq!(check_text(method, &fields(127)), Ok(()));
+            for n in [128, 10_000] {
+                assert_eq!(
+                    check_text(method, &fields(n)),
+                    Err(TOTAL_WITH_ROWS.to_string())
+                );
+            }
+        }
     }
 
     #[test]
@@ -538,7 +659,7 @@ mod tests {
     /// one text there: its own name.
     fn reads_its_own_names(method: &str, args: &Value) {
         for row in TEXT.iter().filter(|row| row.method == method) {
-            if matches!(row.held, Held::Not(_)) {
+            if matches!(row.held, Held::Not(_) | Held::Row) {
                 continue;
             }
             let mut read = Vec::new();
