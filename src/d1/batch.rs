@@ -8,10 +8,12 @@
 //! 2. Compute phase — pure Rust logic
 //! 3. Write phase — collect all writes into BatchCollector, then execute
 
-use crate::d1::QVal;
+use crate::d1::{database_error, ExecMeta, QVal};
 use crate::error::{Error, Result};
-use wasm_bindgen::JsValue;
-use worker::{D1Database, D1PreparedStatement, D1Result};
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use worker::worker_sys::{D1Database as D1Binding, D1Result};
+use worker::{D1Database, D1PreparedStatement};
 
 /// Collects prepared statements for atomic batch execution.
 pub struct BatchCollector<'a> {
@@ -51,7 +53,8 @@ impl<'a> BatchCollector<'a> {
     }
 
     /// Execute all statements atomically.
-    /// Returns results in the same order as statements were added.
+    /// Returns results in the same order as statements were added, each as the
+    /// binding gives it ([`ExecMeta::of`] reads what a write says of itself).
     ///
     /// If the batch exceeds 100 statements, it is split into sequential
     /// batches of 100. Each sub-batch is atomic internally, but failures
@@ -61,17 +64,23 @@ impl<'a> BatchCollector<'a> {
             return Ok(Vec::new());
         }
 
+        let failed = |thrown: JsValue| match database_error(thrown) {
+            Error::DatabaseError(e) => {
+                Error::DatabaseError(format!("Batch execution failed: {}", e))
+            }
+            other => other,
+        };
+        let binding: &JsValue = self.db.as_ref();
+        let binding: &D1Binding = binding.unchecked_ref();
         let mut all_results = Vec::new();
 
         // D1 limit: 100 statements per batch
         for chunk in self.statements.chunks(100) {
-            let batch: Vec<D1PreparedStatement> = chunk.to_vec();
-            let results = self
-                .db
-                .batch(batch)
-                .await
-                .map_err(|e| Error::DatabaseError(format!("Batch execution failed: {}", e)))?;
-            all_results.extend(results);
+            let batch: js_sys::Array = chunk.iter().map(D1PreparedStatement::inner).collect();
+            let ran = binding.batch(batch).map_err(failed)?;
+            let results = JsFuture::from(ran).await.map_err(failed)?;
+            let results: js_sys::Array = results.dyn_into().map_err(failed)?;
+            all_results.extend(results.iter().map(|r| r.unchecked_into::<D1Result>()));
         }
 
         Ok(all_results)
@@ -84,9 +93,6 @@ impl<'a> BatchCollector<'a> {
         let last = results
             .last()
             .ok_or_else(|| Error::DatabaseError("Empty batch result".to_string()))?;
-        let meta = last
-            .meta()
-            .map_err(|e| Error::DatabaseError(e.to_string()))?;
-        Ok(meta.as_ref().and_then(|m| m.last_row_id).unwrap_or(0))
+        Ok(ExecMeta::of(last)?.last_row_id)
     }
 }

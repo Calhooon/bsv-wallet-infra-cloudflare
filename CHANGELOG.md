@@ -4,6 +4,10 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.12, 2026-12-27: a result's size is read whole
+
+- A database result's size is read as a 64-bit number.
+
 ## 0.8.11, 2026-12-27: amounts are held to the supply and their sums are checked
 
 - An amount is a whole number. An amount of satoshis in a call, and the total
