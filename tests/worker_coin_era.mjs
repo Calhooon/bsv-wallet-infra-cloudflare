@@ -43,6 +43,7 @@ import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { postedTxid } from './support/posted_txid.mjs'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
 const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE)
 
@@ -154,8 +155,9 @@ const rootAt = new Map()
 const outbound = async request => {
   const url = new URL(request.url)
   if (url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
-    try { await request.arrayBuffer() } catch { /* cancelled */ }
-    return new Response(JSON.stringify({ txid: '', txStatus: 'SEEN_ON_NETWORK' }), { headers: { 'content-type': 'application/json' } })
+    let body = null
+    try { body = Buffer.from(await request.arrayBuffer()) } catch { /* cancelled */ }
+    return new Response(JSON.stringify({ txid: postedTxid(body), txStatus: 'SEEN_ON_NETWORK' }), { headers: { 'content-type': 'application/json' } })
   }
   // The network holds every payment a door takes, at rest too.
   if (url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {

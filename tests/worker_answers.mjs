@@ -8,6 +8,7 @@ import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { postedTxid } from './support/posted_txid.mjs'
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE)
 const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE)
 const sha = b => createHash('sha256').update(b).digest()
@@ -91,9 +92,10 @@ const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test',
   if (url.host.startsWith('arc.')) arcHosts.push(url.host)
   if (arcPages && url.host.startsWith('arc.') && url.host !== 'arc.gorillapool.io') return new Response('a page: double spend txn-mempool-conflict txn-already-known mandatory-script-verify-flag-failed', { status: 410 })
   if (arcPages && url.host === 'arc.gorillapool.io' && url.pathname === '/v1/tx' && request.method === 'POST') {
-    try { await request.arrayBuffer() } catch { /* cancelled */ }
+    let body = null
+    try { body = Buffer.from(await request.arrayBuffer()) } catch { /* cancelled */ }
     await new Promise(go => setTimeout(go, 300))
-    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
+    return json({ txid: postedTxid(body), txStatus: 'SEEN_ON_NETWORK' })
   }
   if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
     posts++
@@ -102,8 +104,9 @@ const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test',
     return json({ txStatus: 'RECEIVED' }, 202)
   }
   if (arcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
-    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
-    return json({ txid: '', txStatus: 'SEEN_ON_NETWORK' })
+    let body = null
+    try { body = Buffer.from(await request.arrayBuffer()) } catch { /* the race's loser, cancelled */ }
+    return json({ txid: postedTxid(body), txStatus: 'SEEN_ON_NETWORK' })
   }
   if (url.host === 'arcade.test' && url.pathname === '/events') {
     const txStatus = { accept: 'SEEN_ON_NETWORK', double: 'DOUBLE_SPEND_ATTEMPTED' }[arcade] ?? 'RECEIVED'
@@ -669,10 +672,11 @@ try {
 // is set to. `said`: the broadcaster's answer (seen, accepted with no seen word, a policy refusal,
 // down); `holds`: the txids the second source knows, `mined`: those it says are mined, `asks`: those it
 // was asked of; `source`: whether it answers at all; `arcSays`:
-// ARC's status for a send (null: no answer); `rawSays`: the explorer's answer to a raw send, its
+// ARC's status for a send (null: no answer), `arcNames`: the txid in that answer (null: the posted
+// payment's own); `rawSays`: the explorer's answer to a raw send, its
 // HTTP status and its text (null: no answer).
 for (const setting of ['true', 'false']) {
-  let said = 'accepted', source = true, sends = 0, arcSays = null, rawSays = null, raws = 0
+  let said = 'accepted', source = true, sends = 0, arcSays = null, arcNames = null, rawSays = null, raws = 0
   const holds = new Set(), mined = new Set(), asks = []
   const q = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: setting, BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
     const url = new URL(request.url)
@@ -690,8 +694,9 @@ for (const setting of ['true', 'false']) {
       return json({ status: 'success', value: { merkleRoot: roots.get(height) ?? '00'.repeat(32), height } })
     }
     if (arcSays && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
-      try { await request.arrayBuffer() } catch { /* cancelled */ }
-      return json({ txid: '', txStatus: arcSays })
+      let body = null
+      try { body = Buffer.from(await request.arrayBuffer()) } catch { /* cancelled */ }
+      return json({ txid: arcNames ?? postedTxid(body), txStatus: arcSays })
     }
     if (rawSays && url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/tx/raw')) {
       raws++
@@ -712,17 +717,19 @@ for (const setting of ['true', 'false']) {
     const bucket = await q.mf.getR2Bucket('BEEF_AT_REST')
     const pay = (n, index = 0) => ({ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`q${n + index}`).toString('base64'), senderIdentityKey: from } })
     const shelf = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'shelf' } })
-    // A payment of `outputs` outputs over a funding proven at 800000 + n; `large` puts it past the
+    // A payment of `outputs` outputs over a funding proven at 800000 + n (`between`: over an
+    // ancestor with no proof, `ancestor` its txid, that spends the funding); `large` puts it past the
     // D1 line, so that at rest it is never posted from the call.
-    const make = (n, outputs = 1, large = false) => {
+    const make = (n, outputs = 1, large = false, between = false) => {
       const funding = raw(Buffer.alloc(32, n % 256), 0x51, n, 1, 1000 * outputs)
+      const ancestor = between ? raw(hash(funding), 0x51, n + 2, 1, 1000 * outputs) : null, spent = ancestor ?? funding
       const carrier = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d, 0x88, 0x13]), Buffer.alloc(5000, 0x5a)])
       const length = Buffer.alloc(3); length[0] = 0xfd; length.writeUInt16LE(carrier.length, 1)
       const subject = large
-        ? Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs + 1]), ...Array.from({ length: outputs }, () => Buffer.concat([sats(1000), Buffer.from([1, 0x51])])), sats(0), length, carrier, u32(n + 1)])
-        : raw(hash(funding), 0x51, n + 1, outputs)
+        ? Buffer.concat([u32(1), Buffer.from([1]), hash(spent), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs + 1]), ...Array.from({ length: outputs }, () => Buffer.concat([sats(1000), Buffer.from([1, 0x51])])), sats(0), length, carrier, u32(n + 1)])
+        : raw(hash(spent), 0x51, n + 1, outputs)
       roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
-      return { n, subject, t: txid(subject), atomic: Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject]) }
+      return { n, subject, t: txid(subject), ancestor: ancestor && txid(ancestor), atomic: Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([ancestor ? 3 : 2, 1, 0]), funding, ...(ancestor ? [Buffer.from([0]), ancestor] : []), Buffer.from([0]), subject]) }
     }
     const call = async (args, outputs) => {
       const before = sends
@@ -922,6 +929,40 @@ for (const setting of ['true', 'false']) {
       assert.deepEqual(await send(37, 'down', missing, 'unknown'), ['sending', 'doubleSpend', 'sending', null, 1])
       assert.deepEqual(await send(38, 'down', missing, 'mined'), ['unproven', 'success', 'unproven', 'processAction', 1])
       assert.deepEqual(await send(39, 'down', [400, '258: txn-mempool-conflict'], 'mined'), ['sending', 'doubleSpend', 'sending', null, 0])
+    })
+    // ARC's answer names one transaction of the bundle it is handed: `arcNames`.
+    const naming = async (says, names, f) => { said = 'down'; arcSays = says; arcNames = names; try { return await f() } finally { arcSays = null; arcNames = null } }
+    for (const [i, [says, names]] of [['SEEN_ON_NETWORK', 'its ancestor'], ['MINED', 'its ancestor'], ['SEEN_ON_NETWORK', 'no transaction'], ['DOUBLE_SPEND_ATTEMPTED', 'its ancestor'], ['REJECTED', 'its ancestor']].entries()) {
+      await check(`q19 ${on}: a node's word is taken for the payment's own transaction: ${says} naming ${names} is no word for the payment: the second source is asked, ERR_NOT_JUDGED, nothing credited; SEEN_ON_NETWORK naming the payment: credited once`, async () => {
+        const p = make(7190 + 10 * i, 1, false, true)
+        assert.ok(await askedOf(p.t, () => naming(says, names === 'its ancestor' ? p.ancestor : '', () => heldBack(p, inline))) >= 1, 'the second source was not asked')
+        await naming('SEEN_ON_NETWORK', null, () => credited(p, inline))
+      })
+    }
+    await check(`q20 ${on}: a node's word is taken for the payment's own transaction: ARC's answer names its ancestor and the second source knows the payment: credited in that call, once`, async () => {
+      const p = make(7250, 1, false, true); holds.add(p.t)
+      await naming('SEEN_ON_NETWORK', p.ancestor, () => credited(p, inline))
+    })
+    await check(`q21 ${on}: a node's word is taken for the payment's own transaction: the monitor's send of a payment at rest, answered SEEN_ON_NETWORK naming its ancestor: the second source is asked, no take, the output held; naming the payment: the take, credited once`, async () => {
+      const p = make(7260, 1, true, true), before = await balance(); said = 'accepted'; await heldBack(p, rest)
+      // The requests the checks above left waiting are set aside: the pass sends this one.
+      await q.exec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE status IN ('unsent', 'sending') AND txid != ?", p.t)
+      assert.equal(await askedOf(p.t, () => naming('SEEN_ON_NETWORK', p.ancestor, pass)), 1); await waiting(p.t); assert.equal(await balance(), before)
+      await naming('SEEN_ON_NETWORK', null, pass)
+      assert.deepEqual(await requestOf(p.t), { status: 'unmined', taken: 'monitor' }); assert.deepEqual(await spendable(p.t), [1]); assert.equal(await balance(), before + 1000)
+    })
+    await check(`q22 ${on}: a node's word is taken for the action's own transaction: processAction's send answered naming another: the second source is asked once, sending; naming its own: the take`, async () => {
+      const send = async (n, says, names) => {
+        const parent = raw(Buffer.alloc(32, n), 0x51, n); roots.set(800000 + n, txid(parent))
+        const s = await q.seed(n, false, 'unsigned', true)
+        let r
+        const asked = await askedOf(s.txid, () => naming(says, names && txid(parent), async () => { r = await q.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }]) }))
+        assert.ok(r.result, JSON.stringify(r))
+        return [r.result.sendWithResults[0].status, r.result.notDelayedResults[0].status, (await q.row(s)).tx_status, (await requestOf(s.txid)).taken, asked]
+      }
+      assert.deepEqual(await send(40, 'SEEN_ON_NETWORK', 'another'), ['sending', 'serviceError', 'sending', null, 1])
+      assert.deepEqual(await send(41, 'DOUBLE_SPEND_ATTEMPTED', 'another'), ['sending', 'serviceError', 'sending', null, 1])
+      assert.deepEqual(await send(42, 'SEEN_ON_NETWORK', null), ['unproven', 'success', 'unproven', 'processAction', 0])
     })
   } finally { await q.mf.dispose() }
 }

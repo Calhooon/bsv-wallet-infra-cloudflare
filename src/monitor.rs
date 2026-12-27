@@ -849,9 +849,9 @@ async fn send_waiting<
                 };
 
                 if let Some(ref beef_hex) = merged_beef_hex {
-                    broadcast.broadcast_beef(beef_hex).await
+                    broadcast.broadcast_beef(beef_hex, &txid).await
                 } else if let Some(raw_hex) = raw_tx_hex {
-                    broadcast.broadcast_raw_tx(raw_hex).await
+                    broadcast.broadcast_raw_tx(raw_hex, &txid).await
                 } else {
                     // Nothing broadcastable (no raw_tx). Count the attempt so the row
                     // sinks in the ordering instead of clogging the window forever

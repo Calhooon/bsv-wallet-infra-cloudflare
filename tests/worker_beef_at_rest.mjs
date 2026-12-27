@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { postedTxid } from './support/posted_txid.mjs'
 
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE ?? '@bsv/sdk')
@@ -147,9 +148,10 @@ const outbound = async request => {
   const url = new URL(request.url)
   out.push(url.host + url.pathname)
   if (arcOver && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
-    try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
+    let body = null
+    try { body = Buffer.from(await request.arrayBuffer()) } catch { /* the race's loser, cancelled */ }
     const txStatus = { seen: 'SEEN_ON_NETWORK', rejected: 'REJECTED' }[arcOver]
-    return new Response(JSON.stringify({ txid: '', txStatus }) + ' '.repeat(1_300_000),
+    return new Response(JSON.stringify({ txid: postedTxid(body), txStatus }) + ' '.repeat(1_300_000),
       { headers: { 'content-type': 'application/json' } })
   }
   if (arcAnswers && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
@@ -164,7 +166,7 @@ const outbound = async request => {
       sha: bytes && createHash('sha256').update(bytes).digest('hex'),
     })
     postBodies.push(bytes)
-    return new Response(JSON.stringify({ txid: '', txStatus: 'SEEN_ON_NETWORK' }),
+    return new Response(JSON.stringify({ txid: postedTxid(bytes), txStatus: 'SEEN_ON_NETWORK' }),
       { headers: { 'content-type': 'application/json' } })
   }
   if (networkKnows && url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {

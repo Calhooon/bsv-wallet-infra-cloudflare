@@ -57,13 +57,15 @@ pub trait StoredBeef {
 }
 
 /// A broadcaster that posts a BEEF as a body stream: `length` bytes of
-/// `stored` from `offset`, one fresh body per endpoint it asks.
+/// `stored` from `offset`, one fresh body per endpoint it asks; `txid` is the
+/// transaction the send is for, and the answer is read as a word on it alone.
 pub trait StreamBroadcast<Body> {
     fn broadcast_beef_body<S: StoredBeef<Body = Body>>(
         &self,
         stored: &S,
         offset: u64,
         length: u64,
+        txid: &str,
     ) -> impl Future<Output = Result<BroadcastResult, BroadcastError>>;
 }
 
@@ -88,7 +90,7 @@ pub async fn post_stored<S: StoredBeef, P: StreamBroadcast<S::Body>>(
     }
     Ok(Some(
         broadcaster
-            .broadcast_beef_body(stored, ATOMIC_PREFIX_LEN, size - ATOMIC_PREFIX_LEN)
+            .broadcast_beef_body(stored, ATOMIC_PREFIX_LEN, size - ATOMIC_PREFIX_LEN, txid)
             .await,
     ))
 }
