@@ -13,7 +13,9 @@ use rust_wallet_infra::door::payment;
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
-use rust_wallet_infra::storage::internalize_action::{inline_script_check, tx_refused_error};
+use rust_wallet_infra::storage::internalize_action::{
+    inline_script_check, network_not_known_error, tx_refused_error,
+};
 use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
 
 #[path = "support/beef_shapes.rs"]
@@ -404,6 +406,7 @@ fn the_messages_in_this_table_are_pinned() {
     for refusal in ["invalidTx", "doubleSpend", "aborted", "unrecorded"] {
         met.push(("both", tx_refused_error(&"77".repeat(32), refusal)));
     }
+    met.push(("both", network_not_known_error(&"77".repeat(32))));
     met.extend(refusals_of(&parent_by_id_alone(), tip));
     met.extend(refusals_of(
         &two_coins(1_000, &element(3_999_900, 300)),
@@ -485,6 +488,7 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_TX_REFUSED", "", "both", "Transaction {t} was refused at this time. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
         ("ERR_TX_REFUSED", "", "both", "The sending of transaction {t} was ended here before the network was known to take it. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
         ("ERR_TX_REFUSED", "", "both", "Transaction {t} is not taken at this time, and this answer carries no reason. The payment is on record and may still be credited: present the same payment again, and do not pay a second time."),
+        ("ERR_NOT_JUDGED", "other", "both", "Transaction {t} is not judged: the network is not known to hold it yet. The payment is on record and is not credited: present the same payment again, and do not pay a second time."),
         ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the input's parent was read by its id alone and the payment was not judged: present the same payment again with that parent's bytes, naming its proof, ahead of the transaction that spends it (for a parent of 64 bytes, its own ancestry too), and do not pay a second time)"),
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 122: input 0 of {t} is not judged (the input's parent was read by its id alone and the payment was not judged: present the same payment again with that parent's bytes, naming its proof, ahead of the transaction that spends it (for a parent of 64 bytes, its own ancestry too), and do not pay a second time); not judged invalid"),
         ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 1 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work)"),

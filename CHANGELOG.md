@@ -4,7 +4,7 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.7, 2026-12-27: each call acts on, and answers of, the caller's own rows
+## 0.8.9, 2026-12-27: each call acts on, and answers of, the caller's own rows
 
 One transaction may be held by several users of a server: its maker, a
 payee, a second maker. A call moves its caller's own rows. A checked proof
@@ -75,6 +75,50 @@ shape changes.
   row alone.
 - `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have
   their rows.
+## 0.8.8, 2026-12-27: the monitor's send ends inside its period
+
+- **The monitor's send starts no request once 90 seconds of its task have
+  gone**, and finishes the one it has begun; requests it did not reach wait
+  for the next pass as they are, and every pass runs its other tasks.
+- Its sends go to the least-tried requests first, then the oldest; a request
+  the monitor puts back among the waiting ones keeps its count of tries.
+  Where a send's record cannot be written, the try is counted if the store
+  takes that smaller write, the pass's result says what was not written, and
+  the pass goes on. The pass reads the time once, at its start, for every
+  task that runs on a minute of the hour or the day.
+- A caller meets what it met before: a send not yet taken is sent again by a
+  later pass.
+
+## 0.8.7, 2026-12-27: a payment is credited when the network holds it
+
+- **A payment the network does not hold yet is not credited**: the call is
+  answered `ERR_NOT_JUDGED`, `cause: "other"`, the payment on record and none
+  of its outputs spendable; present the same payment again, and do not pay a
+  second time. A node is known to hold a payment when a broadcaster's status
+  says so (`SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES`, `MINED`, `IMMUTABLE`,
+  the same list for every broadcaster) or a network source answers known or
+  mined; a payment that carries its checked proof needs no such word.
+- **Presented again once a node holds it, the payment is credited once.** In
+  the ordinary order, one call after another, the presentation that credits
+  it answers as a first credit (`isMerge: false` and its satoshis) and a
+  later one as a merge. Where the monitor's send credited it before the
+  presentation, the answer is a merge. A caller treats `accepted: true` for a
+  payment it holds open, a merge included, as that payment's credit.
+- **The monitor's send and `processAction`'s own** record a transaction as
+  taken on a node's word: the broadcaster's status, or, where its answer is
+  neither that nor a verdict (a double spend, an invalid transaction), the
+  network source's known or mined, asked once a send. With the take the
+  monitor offers the held outputs; a basket insertion without
+  `customInstructions` is offered by the next presentation. Until then the
+  request waits for the next pass, and `processAction` answers `sending`.
+- `INTERNALIZE_ZERO_CONF` governs nothing: the answers are the same under
+  either value.
+
+### Tests
+
+- `tests/worker_answers.mjs`, `q1` to `q18`, under each value of the setting;
+  unit tests in `src/services/mod.rs`, `src/services/arc.rs`,
+  `src/services/woc.rs` and `src/storage/internalize_action.rs`.
 
 ## 0.8.6, 2026-12-26: the lock holds serde_json 1.0.157 and ecdsa 0.17.1
 

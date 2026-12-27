@@ -131,6 +131,8 @@ let carry = true
 // NL-7c: while `arcAnswers`, ARC takes every post (SEEN_ON_NETWORK) and each
 // is recorded: the host, the content type and length, the bytes' SHA-256.
 let arcAnswers = false
+// While `networkKnows`, the second source knows every transaction it is asked of.
+let networkKnows = false
 const posts = []
 // The bodies of those posts, in the same order.
 const postBodies = []
@@ -163,6 +165,10 @@ const outbound = async request => {
     })
     postBodies.push(bytes)
     return new Response(JSON.stringify({ txid: '', txStatus: 'SEEN_ON_NETWORK' }),
+      { headers: { 'content-type': 'application/json' } })
+  }
+  if (networkKnows && url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {
+    return new Response(JSON.stringify(JSON.parse(await request.text()).txids.map(txid => ({ txid }))),
       { headers: { 'content-type': 'application/json' } })
   }
   if (tipServed && url.host === 'headers.test' && url.pathname === '/findChainTipHeaderHex') {
@@ -312,20 +318,20 @@ print(json.dumps(statements))
   // 1c. The broadcaster's answer to a post is read within the answer bound:
   // past it, no answer, the road of a broadcaster that cannot be reached. An
   // answer that read whole would accept and one that would refuse each leave
-  // the payment as an unanswered post leaves it: accepted, its row unproven,
+  // the payment as an unanswered post leaves it: not judged, its row unproven,
   // its output held, its request unmined; never refused, never taken as seen.
   {
     const state = async (r, txid) => {
-      assert.ok(r.result, JSON.stringify(r).slice(0, 600))
+      assert.ok(r.error, JSON.stringify(r).slice(0, 600))
+      assert.deepEqual(r.error.data, { code: 'ERR_NOT_JUDGED', cause: 'other', txid, input: null })
       const tx = await db.prepare('SELECT status FROM transactions WHERE txid = ?').bind(txid).first()
       const output = await db.prepare('SELECT spendable FROM outputs WHERE txid = ? AND vout = 0').bind(txid).first()
       const req = await db.prepare('SELECT status FROM proven_tx_reqs WHERE txid = ?').bind(txid).first()
-      return { accepted: r.result.accepted, sent: r.result.sendWithResults, tx: tx?.status, spendable: output?.spendable, req: req?.status }
+      return { tx: tx?.status, spendable: output?.spendable, req: req?.status }
     }
     const unanswered = chain(2, 10)
     const baseline = await state(await internalize({ tx: unanswered.beef.toString('hex') }, 'bb-1c an unanswered post'), unanswered.txid)
-    assert.equal(baseline.accepted, true)
-    assert.deepEqual(baseline.sent, [{ txid: unanswered.txid, status: 'unproven' }])
+    assert.deepEqual(baseline, { tx: 'unproven', spendable: 0, req: 'unmined' })
     for (const [answer, pad] of [['seen', 11], ['rejected', 12]]) {
       const paid = chain(2, pad)
       const logsBefore = logs.length
@@ -333,7 +339,7 @@ print(json.dumps(statements))
       const r = await internalize({ tx: paid.beef.toString('hex') }, `bb-1c an answer past the bound (${answer})`)
       arcOver = null
       const got = await state(r, paid.txid)
-      assert.deepEqual({ ...got, sent: got.sent.map(s => s.status) }, { ...baseline, sent: baseline.sent.map(s => s.status) }, `${answer}: ${JSON.stringify(got)}`)
+      assert.deepEqual(got, baseline, `${answer}: ${JSON.stringify(got)}`)
       const deadline = Date.now() + 5000
       const notRead = () => logs.slice(logsBefore).filter(l => l.startsWith('provider.answer_not_read provider=arc answer=broadcast '))
       while (notRead().length < 1 && Date.now() < deadline) await new Promise(r => setTimeout(r, 50))
@@ -419,7 +425,7 @@ print(json.dumps(statements))
   }
 
   // 2 and 3. A chain at rest of exactly the payment budget (9,908 links,
-  // 614,400 bytes): accepted, streamed, copied byte for byte.
+  // 614,400 bytes): streamed, copied byte for byte, and held for the monitor's send.
   const paid = {}
   for (const [n, key] of [[LINKS, '02aa/nl7-at-budget.beef']]) {
     const { beef, txid, raw } = atBudget()
@@ -428,12 +434,10 @@ print(json.dumps(statements))
     const t0 = Date.now()
     const r = await internalize({ beefAtRest: reference }, `NL-7 at rest, ${n} links`)
     const ms = Date.now() - t0
-    assert.ok(r.result, JSON.stringify(r).slice(0, 2000))
-    assert.equal(r.result.accepted, true)
-    assert.equal(r.result.txid, txid)
-    // The subject is unproven and unknown to the broadcast services: left to
+    // The subject is unproven and unknown to the broadcast services: not judged, left to
     // the monitor's send, its request unsent, the outputs not offered until it is seen.
-    assert.deepEqual(r.result.sendWithResults, [{ txid, status: 'unproven' }])
+    assert.ok(r.error, JSON.stringify(r).slice(0, 2000))
+    assert.deepEqual(r.error.data, { code: 'ERR_NOT_JUDGED', cause: 'other', txid, input: null })
     const tx = await db.prepare('SELECT transaction_id, status, input_beef IS NULL AS in_r2 FROM transactions WHERE txid = ?').bind(txid).first()
     assert.equal(tx.status, 'unproven')
     assert.equal(tx.in_r2, 1)
@@ -446,7 +450,7 @@ print(json.dumps(statements))
     assert.equal(sha256(await blobBytes(`proven_tx_reqs/${req.proven_tx_req_id}/input_beef`)), sha256(beef))
     const output = await db.prepare('SELECT o.satoshis, o.spendable, b.name FROM outputs o JOIN output_baskets b ON b.basket_id = o.basket_id WHERE o.txid = ? AND o.vout = 0').bind(txid).first()
     assert.deepEqual([output.satoshis, output.spendable, output.name], [1000, 0, 'nl7'])
-    say(`at rest, ${n} links (${beef.length} bytes): accepted ${txid} in ${ms} ms; the BEEF copied into BLOBS twice byte for byte; the output in nl7, held until the monitor sees it`)
+    say(`at rest, ${n} links (${beef.length} bytes): on record ${txid} in ${ms} ms; the BEEF copied into BLOBS twice byte for byte; the output in nl7, held until the monitor sees it`)
   }
 
   // 3b. The payment budget (door::payment): exactly the figure passes to the
@@ -612,8 +616,10 @@ print(json.dumps(statements))
     }
     assert.equal((await blobs.list()).objects.length, blobsBefore, 'a refused reference copied into BLOBS')
     assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE txid = ?').bind(txid).first('n'), 0)
-    // The same payment named for the caller is accepted.
+    // The same payment named for the caller is accepted, the network taking it.
+    arcAnswers = true
     const r = await internalize({ beefAtRest: await upload('02aa/nl7c-mine.beef', beef) }, 'NL-7c mine')
+    arcAnswers = false
     assert.ok(r.result && r.result.accepted, JSON.stringify(r).slice(0, 300))
     say(`accepted, the same payment named for the caller: ${txid}`)
   }
@@ -678,6 +684,8 @@ print(json.dumps(statements))
     const fixtures = JSON.parse(readFileSync('tests/fixtures/payment_doors.json', 'utf8'))
     const differ = []
     const wire = []
+    // The network takes what a door takes.
+    arcAnswers = true; networkKnows = true
     for (const [k, f] of fixtures.entries()) {
       rootAt.set(f.height, Buffer.from(f.root, 'hex').reverse())
       const beef = Buffer.from(f.beef, 'hex')
@@ -698,6 +706,7 @@ print(json.dumps(statements))
       say(`row ${f.row} (${f.rule}): inline ${verdicts.inline}, at rest ${verdicts['at rest']}, the node ${f.node}`)
       if (verdicts.inline !== f.node || verdicts['at rest'] !== f.node) differ.push(`row ${f.row}: ${JSON.stringify(verdicts)}`)
     }
+    arcAnswers = false; networkKnows = false
     say(`the refusals' members: ${[...new Set(wire)].join('; ')}`)
     assert.deepEqual(differ, [], 'a door does not say the node\'s word')
     for (const w of wire) assert.match(w, /^(inline|at rest) (ERR_SPEND_REFUSED|ERR_NOT_JUDGED( \w+)?) tx$/, w)
@@ -716,6 +725,7 @@ print(json.dumps(statements))
     const mining = JSON.parse(readFileSync('tests/fixtures/mining_tip.json', 'utf8'))
     const differ = []
     let k = 0
+    arcAnswers = true
     for (const served of [null, mining.tip]) {
       tipServed = served
       if (served) {
@@ -763,6 +773,7 @@ print(json.dumps(statements))
       }
     }
     tipServed = null
+    arcAnswers = false
     assert.deepEqual(differ, [], 'a door does not say the node\'s word at the mining tip')
   }
 

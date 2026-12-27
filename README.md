@@ -6,7 +6,7 @@ identity authentication.
 
 ## Version and architecture
 
-The crate is `bsv-wallet-infra-cloudflare` 0.8.7 in [Cargo.toml](Cargo.toml),
+The crate is `bsv-wallet-infra-cloudflare` 0.8.9 in [Cargo.toml](Cargo.toml),
 with **bsv-rs 0.9.15** (the caret) and **bsv-middleware-cloudflare =0.8.1**
 (core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. A version
 is released when its tag is pushed (see Releases below).
@@ -149,7 +149,7 @@ credited, the caller keeps it.
 | `ERR_SPEND_REFUSED` | nothing | `data.txid` names the transaction refused: it was judged under the network's relay rules, which refuse it as presented. Where it is the payment or one the payment rests on, a new payment may be asked for; keep the refused one's record. Where it is another transaction of the bundle (at rest), present the same payment again without it, never a new one. |
 | `ERR_NOT_FINAL` | nothing | Present the same payment again, never a new one. |
 | `ERR_IMMATURE_COINBASE` | nothing | Present the same payment again, never a new one. |
-| `ERR_NOT_JUDGED` | nothing | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a creator since mined, its proof now carried; the missing bytes now carried, ahead of the transaction that spends them; a transaction the payment does not rest on now left out; a mining tip now served. |
+| `ERR_NOT_JUDGED` | nothing; for a payment no node is known to hold yet, the payment, without credit | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a node now holding the payment (the network is asked at every presentation); a creator since mined, its proof now carried; the missing bytes now carried, ahead of the transaction that spends them; a transaction the payment does not rest on now left out; a mining tip now served. A payment presented again once a node holds it is credited once: in the ordinary order, one call after another, the answer is a first credit's (`isMerge: false`); where the monitor's send credited it before, a merge's. Treat `accepted: true` for a payment you hold open, a merge included, as that payment's credit. |
 | `ERR_TX_REFUSED` | the payment may be | The transaction was refused, ended or not taken at this time. Treat it as no answer: present the same payment again, and do not pay a second time. |
 | none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, or it carries one the payment does not rest on: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
