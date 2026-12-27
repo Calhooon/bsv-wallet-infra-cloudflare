@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { notJudged, storeOf } from './support/received_payment.mjs'
+import { notJudged, refusedAs, storeOf } from './support/received_payment.mjs'
 
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE ?? '@bsv/sdk')
@@ -35,10 +35,10 @@ const varint = n => {
 const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b }
 // `pad` bytes of OP_0 after the OP_1 of the first output's script (a payment of
 // an exact length; at most 251).
-const spend = (prev, outputs, pad = 0) => {
+const spend = (prev, outputs, pad = 0, value = 1000n) => {
   const parts = [u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), varint(outputs)]
   for (let i = 0; i < outputs; i++) {
-    const sats = Buffer.alloc(8); sats.writeBigUInt64LE(1000n)
+    const sats = Buffer.alloc(8); sats.writeBigUInt64LE(value)
     const extra = i === 0 ? pad : 0
     parts.push(sats, Buffer.from([1 + extra, 0x51]), Buffer.alloc(extra))
   }
@@ -49,13 +49,13 @@ const funding = spend(Buffer.alloc(32, 0xaa), 2)
 const fundingRoot = sha256d(funding)
 
 /** The AtomicBEEF of the chain of `n` transactions, and its subject (its
- * script padded by `pad` bytes). */
-const chain = (n, pad = 0) => {
+ * script padded by `pad` bytes, paying `value` satoshis). */
+const chain = (n, pad = 0, value = 1000n) => {
   const txs = [Buffer.concat([Buffer.from([1, 0]), funding])]
   let prev = fundingRoot
   let subject = funding
   for (let i = 1; i < n; i++) {
-    const raw = spend(prev, 1, i === n - 1 ? pad : 0)
+    const raw = i === n - 1 ? spend(prev, 1, pad, value) : spend(prev, 1)
     prev = sha256d(raw)
     subject = raw
     txs.push(Buffer.concat([Buffer.from([0]), raw]))
@@ -74,9 +74,9 @@ const chain = (n, pad = 0) => {
 const CAP = 614400
 const LINKS = 9908
 /** The chain of `links` transactions `over` bytes past the budget (0: exactly it). */
-const atBudget = (over = 0, links = LINKS) => {
+const atBudget = (over = 0, links = LINKS, value = 1000n) => {
   const pad = CAP - chain(links).beef.length + over
-  const paid = chain(links, pad)
+  const paid = chain(links, pad, value)
   assert.equal(paid.beef.length, CAP + over)
   return paid
 }
@@ -134,6 +134,14 @@ let carry = true
 let arcAnswers = false
 // While `networkKnows`, the second source knows every transaction it is asked of.
 let networkKnows = false
+// While `networkDenies` (and `networkKnows` is not set), it answers that it knows none of them.
+let networkDenies = false
+// While `arcSays` is set, ARC answers each post, recorded as above, with its HTTP status `http` (200)
+// and its `body`; with `known`, the second source knows every transaction from then on.
+let arcSays = null
+// While `arcHold` is set, ARC reads each post whole, notes its length in `posted`, and answers with no
+// node's word when `until` settles.
+let arcHold = null
 const posts = []
 // The bodies of those posts, in the same order.
 const postBodies = []
@@ -165,7 +173,13 @@ const outbound = async request => {
     return new Response(JSON.stringify({ txid: '', txStatus }) + ' '.repeat(1_300_000),
       { headers: { 'content-type': 'application/json' } })
   }
-  if (arcAnswers && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+  if (arcHold && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+    const { posted, until } = arcHold
+    posted.push((await request.arrayBuffer()).byteLength)
+    await until
+    return new Response(JSON.stringify({ txid: '', txStatus: 'ANNOUNCED_TO_NETWORK' }), { headers: { 'content-type': 'application/json' } })
+  }
+  if ((arcAnswers || arcSays) && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
     let bytes = null
     try { bytes = Buffer.from(await request.arrayBuffer()) } catch { /* the race's loser, cancelled */ }
     posts.push({
@@ -177,11 +191,19 @@ const outbound = async request => {
       sha: bytes && createHash('sha256').update(bytes).digest('hex'),
     })
     postBodies.push(bytes)
+    if (arcSays) {
+      if (arcSays.known) networkKnows = true
+      return new Response(JSON.stringify(arcSays.body), { status: arcSays.http ?? 200, headers: { 'content-type': 'application/json' } })
+    }
     return new Response(JSON.stringify({ txid: '', txStatus: 'SEEN_ON_NETWORK' }),
       { headers: { 'content-type': 'application/json' } })
   }
   if (networkKnows && url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {
     return new Response(JSON.stringify(JSON.parse(await request.text()).txids.map(txid => ({ txid }))),
+      { headers: { 'content-type': 'application/json' } })
+  }
+  if (networkDenies && url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {
+    return new Response(JSON.stringify(JSON.parse(await request.text()).txids.map(txid => ({ txid, error: 'unknown' }))),
       { headers: { 'content-type': 'application/json' } })
   }
   if (tipServed && url.host === 'headers.test' && url.pathname === '/findChainTipHeaderHex') {
@@ -434,8 +456,8 @@ print(json.dumps(statements))
   }
 
   // 2 and 3. A chain at rest of exactly the payment budget (9,908 links,
-  // 614,400 bytes), the largest the door admits: streamed, then sent whole in
-  // the call. While no node holds it, not judged, every table's rows and the
+  // 614,400 bytes), the largest the door admits: streamed, then posted as a
+  // stream in the call. While no node holds it, not judged, every table's rows and the
   // bucket's objects as they were; presented again when the broadcaster takes
   // it, credited as a first presentation, its BEEF copied byte for byte.
   const paid = {}
@@ -843,43 +865,161 @@ print(json.dumps(statements))
     }
   }
 
-  // 7b. Under BROADCASTER arcade, a payment at rest of exactly the budget: sent
-  // in the call as the Extended Format of each of its unproven transactions,
-  // and answered. While no node holds it, not judged and nothing stored; seen,
-  // credited as a first presentation.
+  // 7b. Under BROADCASTER arcade, a payment at rest of exactly the budget: posted in the call as a
+  // stream, the road the monitor's send of one takes, and never to Arcade, which here would name
+  // every payment seen. While no node holds it, not judged and nothing stored; seen, credited as a
+  // first presentation.
+  const url = await mf.ready
+  const d1 = await mf.getD1Database('DB'), store = await mf.getR2Bucket('BLOBS'), rest = await mf.getR2Bucket('BEEF_AT_REST')
+  const door = new AuthFetch(new ProtoWallet(callerKey))
+  const bodyOf = (reference, description) => JSON.stringify({ jsonrpc: '2.0', method: 'internalizeAction', id: ++id, params: [{ identityKey: '' }, { beefAtRest: reference, outputs, description, labels: [], seekPermission: false }] })
+  const presentAtRest = async (reference, description) => {
+    const response = await door.fetch(new URL('/', url).toString(), {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyOf(reference, description),
+    })
+    const text = await response.text()
+    assert.equal(response.status, 200, text)
+    return JSON.parse(text)
+  }
+  const spool = async (r2Key, beef) => {
+    const object = await rest.put(r2Key, new Uint8Array(beef), { customMetadata: { 'recipient-identity-key': caller } })
+    return { r2Key, size: beef.length, etag: object.etag, bucket: BUCKET }
+  }
+  const spendableOf = async txid => (await d1.prepare('SELECT spendable FROM outputs WHERE txid = ?').bind(txid).all()).results.map(o => o.spendable)
+  const first = (r, txid) => {
+    assert.ok(r.result, JSON.stringify(r).slice(0, 2000))
+    assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.txid], [true, false, txid])
+  }
+  const merged = (r, txid) => {
+    assert.ok(r.result, JSON.stringify(r).slice(0, 2000))
+    assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.txid, r.result.satoshis], [true, true, txid, 0])
+  }
+  const toArcade = from => out.slice(from).filter(u => u.startsWith('arcade.test/'))
+  networkDenies = true
   {
-    const url = await mf.ready
-    const d1 = await mf.getD1Database('DB'), store = await mf.getR2Bucket('BLOBS'), rest = await mf.getR2Bucket('BEEF_AT_REST')
     const { beef, txid } = atBudget(0, LINKS - 1)
-    const object = await rest.put('02aa/nl7-at-budget-arcade.beef', new Uint8Array(beef), { customMetadata: { 'recipient-identity-key': caller } })
-    const door = new AuthFetch(new ProtoWallet(callerKey))
-    const present = async says => {
-      arcadeSays = says
-      try {
-        const response = await door.fetch(new URL('/', url).toString(), {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', method: 'internalizeAction', id: ++id, params: [{ identityKey: '' }, { beefAtRest: { r2Key: '02aa/nl7-at-budget-arcade.beef', size: beef.length, etag: object.etag, bucket: BUCKET }, outputs, description: 'at rest, exactly the budget', labels: [], seekPermission: false }] }),
-        })
-        const text = await response.text()
-        assert.equal(response.status, 200, text)
-        return JSON.parse(text)
-      } finally { arcadeSays = null }
+    const reference = await spool('02aa/nl7-at-budget-arcade.beef', beef)
+    const present = async txStatus => {
+      arcadeSays = 'SEEN_ON_NETWORK'; arcSays = { body: { txid: '', txStatus } }
+      try { return await presentAtRest(reference, 'at rest, exactly the budget') } finally { arcadeSays = null; arcSays = null }
     }
-    const before = await storeOf(d1, store)
+    const before = await storeOf(d1, store), asked = out.length
+    posts.length = 0; arcadeBodies.length = 0
     let t0 = Date.now()
-    notJudged(await present('ACCEPTED_BY_NETWORK'), txid)
+    notJudged(await present('ANNOUNCED_TO_NETWORK'), txid)
     const unheld = Date.now() - t0
     assert.deepEqual(await storeOf(d1, store), before, 'a payment no node holds is in the store')
+    assert.equal(posts.length, 1)
     t0 = Date.now()
     const r = await present('SEEN_ON_NETWORK')
     const ms = Date.now() - t0
-    assert.ok(r.result, JSON.stringify(r).slice(0, 2000))
-    assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.txid], [true, false, txid])
-    assert.equal(arcadeBodies.length, 2)
-    assert.ok(arcadeBodies[0].length > beef.length && arcadeBodies[0].equals(arcadeBodies[1]), `${arcadeBodies.map(b => b.length)}`)
-    assert.equal(await d1.prepare('SELECT spendable FROM outputs WHERE txid = ? AND vout = 0').bind(txid).first('spendable'), 1)
-    say(`at rest, arcade, ${LINKS - 1} links (${beef.length} bytes): not judged in ${unheld} ms, nothing stored; seen, accepted in ${ms} ms; ${arcadeBodies[0].length} bytes of Extended Format sent`)
+    first(r, txid)
+    assert.equal(posts.length, 2)
+    for (const post of posts) assert.deepEqual([post.type, post.length, post.bytes, post.sha], ['application/octet-stream', String(beef.length - 36), beef.length - 36, sha256(beef.subarray(36))])
+    assert.deepEqual([arcadeBodies.length, toArcade(asked)], [0, []], 'a payment at rest went to Arcade')
+    assert.deepEqual(await spendableOf(txid), [1])
+    say(`at rest, arcade, ${LINKS - 1} links (${beef.length} bytes): not judged in ${unheld} ms, nothing stored; seen, accepted in ${ms} ms; posted each time as a stream of ${posts[0].bytes} bytes, nothing to Arcade`)
   }
+
+  // 7c. The words that credit a payment at rest in the call that posts it: ARC's answer that a node
+  // holds it, or the second source's word where ARC's answer is no verdict. Any other answer leaves
+  // the store as it was: not judged, or refused where the second source does not know it. Where ARC
+  // answers a verdict and the second source knows the payment, its next presentation is credited on
+  // the second source's word, nothing posted.
+  {
+    const seen = txStatus => ({ body: { txid: '', txStatus } })
+    const refusal = (status, detail) => ({ http: status, body: { status, title: 'fixture', detail } })
+    let k = 0
+    for (const [label, answer, expected] of [
+      ...['SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'MINED', 'IMMUTABLE'].map(w => [w, seen(w), 'credited']),
+      ['a transaction already known', { body: { txid: '', txStatus: 'RECEIVED', extraInfo: 'txn-already-known' } }, 'credited'],
+      ['no node\'s word, the second source then knowing it', { ...seen('STORED'), known: true }, 'credited'],
+      ['its inputs missing, the second source then knowing it', { ...refusal(461, 'Missing inputs'), known: true }, 'credited'],
+      ...['RECEIVED', 'STORED', 'ANNOUNCED_TO_NETWORK', 'ACCEPTED_BY_NETWORK'].map(w => [w, seen(w), 'not judged']),
+      ['a policy refusal', refusal(465, 'local fixture policy refusal'), 'not judged'],
+      ['a page', { http: 503, body: 'SEEN_ON_NETWORK' }, 'not judged'],
+      ['a double spend', seen('DOUBLE_SPEND_ATTEMPTED'), 'doubleSpend'],
+      ['a rejection', seen('REJECTED'), 'invalidTx'],
+      ['a double spend, the second source then knowing it', { ...seen('DOUBLE_SPEND_ATTEMPTED'), known: true }, 'credited next'],
+      ['a rejection, the second source then knowing it', { ...seen('REJECTED'), known: true }, 'credited next'],
+    ]) {
+      const { beef, txid } = chain(80, ++k)
+      assert.ok(beef.length > 4096, `${beef.length}`)
+      const reference = await spool(`02aa/words-${k}.beef`, beef)
+      const before = await storeOf(d1, store), asked = out.length
+      posts.length = 0
+      arcadeSays = 'SEEN_ON_NETWORK'; arcSays = answer
+      try {
+        const r = await presentAtRest(reference, `at rest, ${label}`)
+        assert.equal(posts.length, 1, label)
+        if (expected === 'credited') first(r, txid)
+        else {
+          if (expected.startsWith('credited') || expected === 'not judged') notJudged(r, txid)
+          else refusedAs(r, txid, expected)
+          assert.deepEqual(await storeOf(d1, store), before, `${label}: the store is not as it was`)
+        }
+        if (expected === 'credited next') {
+          first(await presentAtRest(reference, `at rest, ${label}, again`), txid)
+          assert.equal(posts.length, 1, label)
+        }
+        if (expected.startsWith('credited')) assert.deepEqual(await spendableOf(txid), [1], label)
+      } finally { arcadeSays = null; arcSays = null; networkKnows = false }
+      assert.deepEqual(toArcade(asked), [], label)
+      say(`at rest, ARC answers ${label}: ${expected}`)
+    }
+  }
+
+  // 7d. Twenty-four payments at rest of exactly the budget at once, as many as the server serves in
+  // one isolate, ARC holding each post for its full wait and no node holding any: each is answered
+  // not judged and handed to the broadcaster, and one call more at that instant the busy answer.
+  // Every table and the bucket are as they were. One of them presented again once a node holds it is
+  // credited once.
+  {
+    const AT_ONCE = 24, WAIT_MS = 15000
+    const each = []
+    for (let i = 0; i < AT_ONCE; i++) {
+      const paid = atBudget(0, LINKS, 999n - BigInt(i))
+      each.push({ ...paid, reference: await spool(`02aa/at-once-${i}.beef`, paid.beef) })
+    }
+    assert.equal(new Set(each.map(p => p.txid)).size, AT_ONCE)
+    const before = await storeOf(d1, store), asked = out.length
+    let release
+    arcHold = { posted: [], until: new Promise(r => { release = r }) }
+    let answers, busy, held, sizes
+    const t0 = Date.now()
+    try {
+      const pending = Promise.all(each.map((p, i) => presentAtRest(p.reference, `at once, ${i}`)))
+      // Awaited below; a call that fails early is reported there.
+      pending.catch(() => {})
+      const deadline = Date.now() + 90000
+      while (arcHold.posted.length < AT_ONCE && Date.now() < deadline) await new Promise(r => setTimeout(r, 50))
+      held = arcHold.posted.length; sizes = [...new Set(arcHold.posted)]
+      const response = await fetch(new URL('/', url), { method: 'POST', headers: { 'content-type': 'application/json' }, body: bodyOf(each[0].reference, 'at once, one more') })
+      busy = { status: response.status, retryAfter: response.headers.get('retry-after'), code: (await response.json()).code }
+      await new Promise(r => setTimeout(r, WAIT_MS))
+      release()
+      answers = await pending
+    } finally { release(); arcHold = null }
+    const ms = Date.now() - t0
+    assert.equal(held, AT_ONCE, `posts held at once: ${held}`)
+    assert.deepEqual(sizes, [CAP - 36])
+    assert.deepEqual(busy, { status: 503, retryAfter: '1', code: 'ERR_SERVER_BUSY' })
+    for (const [i, r] of answers.entries()) notJudged(r, each[i].txid)
+    assert.deepEqual(await storeOf(d1, store), before, 'a payment no node holds is in the store')
+    assert.deepEqual(toArcade(asked), [])
+    const one = each[7]
+    arcSays = { body: { txid: '', txStatus: 'SEEN_ON_NETWORK' } }
+    posts.length = 0
+    try {
+      first(await presentAtRest(one.reference, 'at once, held by a node'), one.txid)
+      assert.deepEqual([posts.length, posts[0].sha], [1, sha256(one.beef.subarray(36))])
+      assert.deepEqual(await spendableOf(one.txid), [1])
+      merged(await presentAtRest(one.reference, 'at once, held by a node, again'), one.txid)
+      assert.deepEqual([posts.length, await spendableOf(one.txid)], [1, [1]])
+    } finally { arcSays = null }
+    say(`at rest, ${AT_ONCE} payments of ${CAP} bytes at once, ARC holding each ${WAIT_MS} ms: ${answers.length} answered not judged in ${ms} ms, one call more 503 ${busy.code}, nothing stored; one of them held by a node, credited once`)
+  }
+  networkDenies = false
 
   // 6. The requests the Worker made: the header service and the status lookups.
   const hosts = [...new Set(out.map(u => u.split('/')[0]))].sort()

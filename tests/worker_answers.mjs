@@ -82,7 +82,9 @@ const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${n
 // knows the txids in `known`; ARC takes the monitor's send while `arcTakes`. While
 // `arcPages`, any other ARC host answers every route 410 with a page of words, and
 // arc.gorillapool.io takes a send after a short wait. `arcHosts` lists the ARC hosts asked.
-let arcade = 'accept', posts = 0, arcTakes = false, arcPages = false
+// `atRestSends` counts ARC's posts while `atRestCall`, a call for a payment at rest: ARC then answers
+// by `arcade` too, a node's word at accept and none at any other.
+let arcade = 'accept', posts = 0, arcTakes = false, arcPages = false, atRestCall = false, atRestSends = 0
 const arcHosts = []
 const known = new Set()
 const roots = new Map()
@@ -101,6 +103,11 @@ const w = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test',
     if (arcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
     if (arcade === 'echo') return json({ error: 'local fixture structural refusal', request: { url: `${request.url}?callbackToken=fixture-callback`, headers: { ...Object.fromEntries(request.headers), authorization: 'Bearer fixture-bearer' } } }, 400)
     return json({ txStatus: 'RECEIVED' }, 202)
+  }
+  if (atRestCall && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+    atRestSends++
+    await request.arrayBuffer()
+    return json({ txid: '', txStatus: arcade === 'accept' ? 'SEEN_ON_NETWORK' : 'ANNOUNCED_TO_NETWORK' })
   }
   if (arcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
     try { await request.arrayBuffer() } catch { /* the race's loser, cancelled */ }
@@ -522,12 +529,17 @@ try {
   }
   const kept = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'kept', customInstructions: 'fixture instructions' } })
   const plain = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'plain' } })
+  // `posts`: the posts of its body to ARC, the road of a payment at rest under either setting; none
+  // goes to Arcade.
   const presentAtRest = async (n, atomic, outputs, label = 'first') => {
     const key = `fixture/at-rest-${n}-${label}.beef`
     const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
-    const before = posts
-    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs, description: 'outputs at rest', labels: [], seekPermission: false }])
-    return { r, posts: posts - before }
+    const before = atRestSends, toArcade = posts
+    atRestCall = true
+    let r
+    try { r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs, description: 'outputs at rest', labels: [], seekPermission: false }]) } finally { atRestCall = false }
+    assert.equal(posts, toArcade, 'a payment at rest went to Arcade')
+    return { r, posts: atRestSends - before }
   }
   const rowsOf = async t => (await w.db.prepare('SELECT vout, spendable, change, custom_instructions IS NOT NULL AS kept FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()).results.map(o => [o.vout, o.spendable, o.change, o.kept])
   // `f` while the broadcaster takes the payment and gives no word that a node holds it.
@@ -802,10 +814,14 @@ for (const setting of ['true', 'false']) {
       })
     }
     await check(`q6 ${on}: a payment at rest, sent in the call: with no seen word ERR_NOT_JUDGED, nothing stored, the same presented again; credited once when a network source knows it; one seen at its first call is credited in it`, async () => {
-      const p = make(7040, 1, true); said = 'accepted'
-      await heldBack(p, rest); await heldBack(p, rest); holds.add(p.t); await credited(p, rest)
-      const now = make(7045, 1, true); said = 'seen'
-      await credited(now, rest)
+      const p = make(7040, 1, true), toArcade = sends; said = 'seen'
+      try {
+        arcSays = 'ANNOUNCED_TO_NETWORK'
+        await heldBack(p, rest); await heldBack(p, rest); holds.add(p.t); await credited(p, rest)
+        const now = make(7045, 1, true); arcSays = 'SEEN_ON_NETWORK'
+        await credited(now, rest)
+      } finally { arcSays = null }
+      assert.equal(sends, toArcade, 'a payment at rest went to Arcade')
     })
     await check(`q7 ${on}: a payment no network source answers for: ERR_NOT_JUDGED, nothing credited; credited once when seen`, async () => {
       const p = make(7050); said = 'accepted'; source = false

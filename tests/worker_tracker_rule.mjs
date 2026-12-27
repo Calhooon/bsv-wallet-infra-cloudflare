@@ -1046,6 +1046,9 @@ try {
 let heldArcade = 'accept', heldPosts = 0
 const heldKnown = new Set(), heldWocError = new Set()
 let heldArcTakes = false
+// `atRestSends` counts ARC's posts while `atRestCall`, a call for a payment at rest: ARC then answers
+// by `heldArcade` too, a node's word at accept and none at any other.
+let atRestCall = false, atRestSends = 0
 const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'true', BEEF_AT_REST_BUCKET: 'fixture-beefs', ARCADE_CALLBACK_TOKEN: 'fixture-callback' }, async request => {
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -1054,6 +1057,11 @@ const held = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.tes
     if (heldArcade === 'invalid') return json({ error: 'local fixture structural refusal' }, 400)
     if (heldArcade === 'policy') return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
     return json({ txStatus: 'RECEIVED' }, 202)
+  }
+  if (atRestCall && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+    atRestSends++
+    await request.arrayBuffer()
+    return json({ txid: '', txStatus: heldArcade === 'accept' ? 'SEEN_ON_NETWORK' : 'ANNOUNCED_TO_NETWORK' })
   }
   // While `heldArcTakes`, ARC takes the monitor's send of a BEEF at rest.
   if (heldArcTakes && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
@@ -1255,7 +1263,8 @@ try {
     assert.deepEqual(await rowOf(fresh.t, userB), { tx: 'unproven', spendable: 1 })
   })
   // A payment at rest: its AtomicBEEF in the bucket, past the D1 line (4,096 bytes). The call
-  // reads it where it rests and sends it, unless the second source knows it.
+  // sends it on as it rests, unless the second source knows it: to ARC under either setting, never
+  // to Arcade.
   const atRestBucket = await held.mf.getR2Bucket('BEEF_AT_REST')
   const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b }
   // `extra` more outputs follow the first; the funding's 1,000 satoshis are shared among them.
@@ -1269,12 +1278,18 @@ try {
     assert.ok(atomic.length > 4096)
     return { atomic, subject, t: txid(subject) }
   }
+  const callAtRestB = async args => {
+    const before = atRestSends, toArcade = heldPosts
+    atRestCall = true
+    let r
+    try { r = await rpcB('internalizeAction', [{ identityKey: '' }, args]) } finally { atRestCall = false }
+    assert.equal(heldPosts, toArcade, 'a payment at rest went to Arcade')
+    return { r, posts: atRestSends - before }
+  }
   const presentAtRestB = async (n, atomic, index = 0) => {
     const key = `fixture/at-rest-${n}.beef`
     const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
-    const before = heldPosts
-    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'payment at rest', labels: [], seekPermission: false }])
-    return { r, posts: heldPosts - before }
+    return callAtRestB({ beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs: [{ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`s${n + index}`).toString('base64'), senderIdentityKey: sender } }], description: 'payment at rest', labels: [], seekPermission: false })
   }
   // B's call for a payment no node holds yet: sent once, not judged, and every row of every table
   // (but those named) and every object of the bucket as they were.
@@ -1454,9 +1469,7 @@ try {
   const presentAtRestNamed = async (n, atomic, outputs, label = 'first') => {
     const key = `fixture/at-rest-${n}-${label}.beef`
     const object = await atRestBucket.put(key, new Uint8Array(atomic), { customMetadata: { 'recipient-identity-key': keyB.toPublicKey().toString() } })
-    const before = heldPosts
-    const r = await rpcB('internalizeAction', [{ identityKey: '' }, { beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs, description: 'outputs at rest', labels: [], seekPermission: false }])
-    return { r, posts: heldPosts - before }
+    return callAtRestB({ beefAtRest: { r2Key: key, size: atomic.length, etag: object.etag, bucket: 'fixture-beefs' }, outputs, description: 'outputs at rest', labels: [], seekPermission: false })
   }
   const spendableOf = async t => (await held.db.prepare('SELECT vout, spendable FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()).results.map(o => [o.vout, o.spendable])
   // The outpoints of t that B's listOutputs lists in a basket.

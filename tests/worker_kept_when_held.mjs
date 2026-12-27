@@ -34,7 +34,8 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 // `said`: the broadcaster's answer (seen; accepted, with no node's word; silent, its stream open
 // and empty; invalid; double; policy; down; fault, its connection broken); `turns`: the answers of
 // the next calls, before `said`. `holds`: the txids the second source knows. `asked`: at each
-// submission, the rows of the payments' tables.
+// submission, the rows of the payments' tables. A payment at rest is submitted to ARC, which answers
+// by `said` as well: a node's word, no node's word, or, at any other, no answer.
 let said = 'seen', turns = [], db = null
 const holds = new Set(), asked = [], logs = []
 let arcSends = 0
@@ -58,7 +59,13 @@ const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim
       if (said === 'fault') throw new Error('fixture: the connection is broken')
       return json({ txStatus: 'RECEIVED' }, 202)
     }
-    if (url.host.startsWith('arc.') && request.method === 'POST') arcSends++
+    if (url.host.startsWith('arc.') && request.method === 'POST') {
+      arcSends++
+      await request.arrayBuffer()
+      asked.push(await counts())
+      const txStatus = { seen: 'SEEN_ON_NETWORK', accepted: 'ANNOUNCED_TO_NETWORK' }[said]
+      if (txStatus) return json({ txid: '', txStatus })
+    }
     if (url.host === 'arcade.test' && url.pathname === '/events') {
       const word = turns.shift() ?? said
       const headers = { 'content-type': 'text/event-stream' }
