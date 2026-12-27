@@ -2229,9 +2229,10 @@ pub async fn copy_to(
     Ok(())
 }
 
-/// The referenced object's bytes, read whole: for an object no larger than
-/// the blob store keeps in D1 (`r2.rs`, 4,096 bytes), which goes the inline
-/// way once it has been verified.
+/// The referenced object's bytes, read whole once it has been verified: to
+/// be sent to the broadcaster, at most the payment figure of them, and, for
+/// an object no larger than the blob store keeps in D1 (`r2.rs`, 4,096
+/// bytes), to go the inline way.
 pub async fn read_small(
     store: &AtRestBucket<'_>,
     r: &BeefAtRest,

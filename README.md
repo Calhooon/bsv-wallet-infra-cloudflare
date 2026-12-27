@@ -6,7 +6,7 @@ identity authentication.
 
 ## Version and architecture
 
-The crate is `bsv-wallet-infra-cloudflare` 0.8.12 in [Cargo.toml](Cargo.toml),
+The crate is `bsv-wallet-infra-cloudflare` 0.8.13 in [Cargo.toml](Cargo.toml),
 with **bsv-rs 0.9.15** (the caret) and **bsv-middleware-cloudflare =0.8.1**
 (core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. A version
 is released when its tag is pushed (see Releases below).
@@ -181,6 +181,33 @@ relinquishes, reservations and every read. The monitor runs at any size. A
 payment refused to a caller with no wallet here is judged by no one: keep it,
 and present the same payment again.
 
+## When a received payment is stored
+
+A received payment (`internalizeAction`) is written to the store when a node
+holds it, on a mined word, or on a checked proof, and not before. The payment's
+own checks come first; then the server hands it to the broadcaster and asks for
+a node's word; only then is anything of it written, and it is credited. A
+payment that carries its own checked proof is credited on the proof.
+
+**The server hands a payment on to the broadcaster and keeps nothing until a
+node holds it, so a payment can become real on the network with no record in
+the receiving wallet until it is presented again.** The answer says so:
+`data.handedToBroadcaster` of `ERR_NOT_JUDGED` (`cause: "other"`) and of
+`ERR_TX_REFUSED` is `true` where this call handed the payment to the
+broadcaster, whether or not the broadcaster answered, and `false` where this
+call did not, which says nothing of an earlier one. Keep the payment and
+present the same one again: when a node holds it, it is credited as a first
+presentation (`isMerge: false` and its satoshis). Any other refusal comes
+before the broadcaster is asked and carries no such member. Nothing of a
+payment answered so waits here for the monitor to send.
+
+A payment the store already holds without credit stays as it is until a node
+holds it: its presentation is answered the same, its message says that the
+payment is on record, and the monitor goes on asking for it.
+
+Each such answer is one line of the Worker's log:
+`internalize.uncredited txid=<the transaction> word=<one of a fixed list> handed_on=<true|false> at=<the time>`.
+
 ## What a refusal of a payment means
 
 `internalizeAction` refuses a payment, inline or at rest, with `-32602`; a
@@ -193,8 +220,8 @@ credited, the caller keeps it.
 | `ERR_SPEND_REFUSED` | nothing | `data.txid` names the transaction refused: it was judged under the network's relay rules, which refuse it as presented. Where it is the payment or one the payment rests on, a new payment may be asked for; keep the refused one's record. Where it is another transaction of the bundle (at rest), present the same payment again without it, never a new one. |
 | `ERR_NOT_FINAL` | nothing | Present the same payment again, never a new one. |
 | `ERR_IMMATURE_COINBASE` | nothing | Present the same payment again, never a new one. |
-| `ERR_NOT_JUDGED` | nothing; for a payment no node is known to hold yet, the payment, without credit | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a node now holding the payment (the network is asked at every presentation); a creator since mined, its proof now carried; the missing bytes now carried, ahead of the transaction that spends them; a transaction the payment does not rest on now left out; a mining tip now served. A payment presented again once a node holds it is credited once: in the ordinary order, one call after another, the answer is a first credit's (`isMerge: false`); where the monitor's send credited it before, a merge's. Treat `accepted: true` for a payment you hold open, a merge included, as that payment's credit. |
-| `ERR_TX_REFUSED` | the payment may be | The transaction was refused, ended or not taken at this time. Treat it as no answer: present the same payment again, and do not pay a second time. |
+| `ERR_NOT_JUDGED` | nothing | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a node now holding the payment (the network is asked at every presentation); a creator since mined, its proof now carried; the missing bytes now carried, ahead of the transaction that spends them; a transaction the payment does not rest on now left out; a mining tip now served. A payment presented again once a node holds it is credited once: in the ordinary order, one call after another, the answer is a first credit's (`isMerge: false`); where it was credited before, a merge's. Treat `accepted: true` for a payment you hold open, a merge included, as that payment's credit. |
+| `ERR_TX_REFUSED` | nothing | The transaction was refused, ended or not taken at this time. Treat it as no answer: present the same payment again, and do not pay a second time. |
 | none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, or it carries one the payment does not rest on: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
 
@@ -203,10 +230,11 @@ ceiling answers a caller with no wallet yet `ERR_STORE_FULL` (`-32004`), both
 told above. The messages
 in the table of [tests/refusal_messages.rs](tests/refusal_messages.rs) are
 pinned: each is part of the wire, and changes only with that table and a
-changelog line. The middle column is held by
+changelog line; those of a payment nothing of which is kept are pinned in
+[src/storage/internalize_action.rs](src/storage/internalize_action.rs). The middle column is held by
 [tests/worker_coin_era.mjs](tests/worker_coin_era.mjs) (section 14, and section
 13 for a transaction the bundle does not carry) and
-[tests/worker_answers.mjs](tests/worker_answers.mjs) (`v1`).
+[tests/worker_kept_when_held.mjs](tests/worker_kept_when_held.mjs).
 
 ## Bindings and settings
 

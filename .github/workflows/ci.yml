@@ -97,31 +97,37 @@ jobs:
 
         export BSV_SDK_MODULE="$RUNNER_TEMP/worker-gate-node/node_modules/@bsv/sdk/dist/esm/mod.js"
 
-        node tests/worker_beef_at_rest.mjs
+        failed=0
 
-        node tests/worker_door_policies.mjs
+        node tests/worker_kept_when_held.mjs || failed=1
 
-        node tests/worker_route_fixtures.mjs
+        node tests/worker_beef_at_rest.mjs || failed=1
 
-        node tests/worker_proof_hold.mjs
+        node tests/worker_door_policies.mjs || failed=1
 
-        node tests/worker_list_pages.mjs
+        node tests/worker_route_fixtures.mjs || failed=1
 
-        node tests/worker_tracker_rule.mjs
+        node tests/worker_proof_hold.mjs || failed=1
 
-        node tests/worker_reorg_gate.mjs
+        node tests/worker_list_pages.mjs || failed=1
 
-        node tests/worker_answers.mjs
+        node tests/worker_tracker_rule.mjs || failed=1
 
-        node tests/worker_coin_era.mjs
+        node tests/worker_reorg_gate.mjs || failed=1
 
-        node tests/worker_pass_reads.mjs
+        node tests/worker_answers.mjs || failed=1
 
-        node tests/worker_unread_request.mjs
+        node tests/worker_coin_era.mjs || failed=1
 
-        node tests/worker_call_text.mjs
+        node tests/worker_pass_reads.mjs || failed=1
 
-        node tests/worker_store_size.mjs'
+        node tests/worker_unread_request.mjs || failed=1
+
+        node tests/worker_call_text.mjs || failed=1
+
+        node tests/worker_store_size.mjs || failed=1
+
+        exit $failed'
   reference-client:
     name: reference-client
     runs-on: ubuntu-latest

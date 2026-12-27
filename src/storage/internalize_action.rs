@@ -399,36 +399,57 @@ const INTERNALIZE_INSERT_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
      ) VALUES (?, ?, 0, '{}', '{}', 0, ?, NULL, ?, ?) \
      ON CONFLICT(txid) DO NOTHING";
 
-/// What an internalize broadcast left for the caller.
+/// The network's word on a payment that carries no proof of its own.
 #[derive(Clone, PartialEq, Eq)]
 enum PostOutcome {
     /// A node is known to hold it (a broadcaster's status in
     /// `services::NODE_HELD_STATUSES`, a network source's known or mined, or
     /// either recorded on its request) or it is proven: the one outcome that
-    /// credits.
+    /// writes the payment, and credits it.
     Sent,
-    /// No word that the network holds it: the outputs stay held, the payer's
-    /// inputs are restored, and the call is answered not judged.
+    /// No word that the network holds it: answered not judged.
     Transient,
     /// A policy refusal (B5, #50) of a transaction no network source knows:
-    /// held and answered as `Transient`, the req queued `unsent` for the
-    /// monitor's re-announce.
+    /// answered as `Transient`.
     PolicyHeld,
-    /// A BEEF at rest the second source does not know, or gives no answer
-    /// for: never posted from the request, held and answered as `Transient`;
-    /// a request this call writes, or a standing `nosend` one, is queued
-    /// `unsent` for the monitor's send.
-    Queued,
     /// The broadcaster refused it (double-spend or invalid) and the second
-    /// source could not be asked (an error): the rows are held, as a
-    /// transient fault's are, and the call is refused. The refusal's words,
-    /// kept on the request.
+    /// source could not be asked (an error): the call is refused, with the
+    /// refusal's words.
     RefusalHeld(String),
     /// The broadcaster refused it (double-spend or invalid) and the second
-    /// source answered that it does not know it: the call is refused; the
-    /// refusal of this call's own send, when it was one, is recorded on the
-    /// request the compensation writes.
+    /// source answered that it does not know it, or its request stands
+    /// refused and the second source does not know it: the call is refused,
+    /// with the refusal of this call's own send when it was one.
     Rejected(Option<OwnRefusal>),
+}
+
+impl PostOutcome {
+    /// The word the answer stands on, as the log's line names it.
+    fn word(&self) -> &'static str {
+        match self {
+            PostOutcome::Sent => "held",
+            PostOutcome::Transient => "none",
+            PostOutcome::PolicyHeld => "policy",
+            PostOutcome::RefusalHeld(_) => "refusalUnconfirmed",
+            PostOutcome::Rejected(Some(own)) => own.outcome,
+            PostOutcome::Rejected(None) => "requestRefused",
+        }
+    }
+}
+
+/// A broadcast request that stands for the subject (`STANDING_REQ_SQL`).
+#[derive(Deserialize)]
+struct StandingRow {
+    standing: String,
+    status: String,
+}
+
+/// What `ask_network` had for a payment, before anything of it is written.
+struct Word {
+    post: PostOutcome,
+    standing: Option<StandingRow>,
+    /// This call handed the payment to the broadcaster.
+    handed_on: bool,
 }
 
 /// The broadcaster's refusal of a call's own send: `invalidTx` or
@@ -765,8 +786,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
         .await?;
 
-        self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(&args.tx), false)
-            .await
+        self.internalize_subject(
+            user_id,
+            &args,
+            subject,
+            BeefBlob::Inline(&args.tx),
+            None,
+            false,
+        )
+        .await
     }
 
     /// Internalize an AtomicBEEF at rest in R2 (NL-7): the object the
@@ -824,7 +852,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // inline way.
             let bytes = crate::beef_at_rest::read_small(store, &reference, caller).await?;
             return self
-                .internalize_subject(user_id, &args, subject, BeefBlob::Inline(&bytes), false)
+                .internalize_subject(
+                    user_id,
+                    &args,
+                    subject,
+                    BeefBlob::Inline(&bytes),
+                    None,
+                    false,
+                )
                 .await;
         }
         self.internalize_subject(
@@ -836,6 +871,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 reference: &reference,
                 caller,
             },
+            None,
             false,
         )
         .await
@@ -843,15 +879,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
     /// Steps 2 to 10 of internalizeAction: the subject, verified, into the
     /// user's storage; `beef` is where the whole BEEF is (inline or at rest).
+    /// Nothing is written before a node is known to hold the payment or its
+    /// proof is checked: every check and read, then the network's word (step
+    /// 5b), then the first write (step 2's basket).
     /// `again` is set on the one pass a call makes after its insert of the
     /// transactions row wrote nothing (step 7): that pass reads the row that
-    /// stands and is the merge.
+    /// stands and is the merge; `word` is the network's word that call had.
     async fn internalize_subject(
         &self,
         user_id: i64,
         args: &InternalizeActionArgs,
         subject: Subject,
         beef: BeefBlob<'_>,
+        word: Option<Word>,
         again: bool,
     ) -> Result<StorageInternalizeActionResult> {
         let Subject {
@@ -874,7 +914,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // The transaction as the wallet holds it, read first (step 3 judges
         // it): a store at its ceiling takes no claim that only adds, one with
         // no wallet payment among its outputs, of a transaction the wallet
-        // does not hold. Asked before step 2, which may write the basket.
+        // does not hold. Asked before the network is, and before any write.
         let existing_tx = self.find_existing_transaction(user_id, &txid).await?;
         let pays = args
             .outputs
@@ -884,10 +924,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             self.refuse_if_full()?;
         }
 
-        // Step 2: Get the user's default (change) basket
-        let change_basket = self.find_or_create_default_basket(user_id).await?;
-        let change_basket_id = change_basket.basket_id;
-
         // Step 3: Check for existing transaction (READ phase)
         let is_merge = existing_tx.is_some();
 
@@ -895,7 +931,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             match validate_merge_status(&etx.status) {
                 // The caller's own row failed: its transaction was refused.
                 Err(_) if matches!(etx.status, TransactionStatus::Failed) => {
-                    return Err(self.tx_refused(&txid).await);
+                    let handed_on = word.as_ref().is_some_and(|w| w.handed_on);
+                    note_uncredited(&txid, "rowFailed", handed_on);
+                    let member = self.refusal_of_request(&txid).await;
+                    return Err(says_handed_on(tx_refused_error(&txid, member), handed_on));
                 }
                 other => other?,
             }
@@ -906,7 +945,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .refusal_held_answer(REFUSAL_HELD_ON_MERGE_SQL, &txid, etx.transaction_id)
                 .await?
             {
-                return Err(held_refused(&txid, &answer));
+                let handed_on = word.as_ref().is_some_and(|w| w.handed_on);
+                note_uncredited(&txid, "refusalUnconfirmed", handed_on);
+                return Err(says_handed_on(held_refused(&txid, &answer), handed_on));
             }
         }
         // Step 4: Extract and validate output specifications
@@ -988,13 +1029,34 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // A payment is credited only when the network is known to hold it.
         // With no proof of its own, on no row or on one that is not
         // `completed`, and with no proof or take on its request, a call asks
-        // the network at step 10, on every presentation (`ask`, a merge's),
-        // and writes what it writes held (`offer` 0): only that step's `Sent`
-        // offers it.
+        // the network at step 5b, on every presentation (`ask`, a merge's).
+        // Only `Sent` goes on to the writes; the outputs are inserted held
+        // (`offer` 0) and offered by one statement at step 10, so that of two
+        // calls at once one credits.
         let awaits = !has_proof
             && !matches!(&existing_tx, Some(etx) if matches!(etx.status, TransactionStatus::Completed));
         let known_held = !awaits || (is_merge && self.standing_req_offers(&txid).await?);
         let offer = i64::from(known_held);
+
+        // Step 5b: the network's word, had before the first write.
+        let word = match word {
+            None if !known_held => {
+                let own_row = existing_tx.as_ref().map(|etx| etx.transaction_id);
+                let asked = self.ask_network(&txid, &beef, own_row).await?;
+                if asked.post != PostOutcome::Sent {
+                    return Err(self
+                        .uncredited(&txid, &raw_tx, user_id, existing_tx.as_ref(), &asked)
+                        .await);
+                }
+                Some(asked)
+            }
+            had => had,
+        };
+
+        // Step 2: Get the user's default (change) basket
+        let change_basket = self.find_or_create_default_basket(user_id).await?;
+        let change_basket_id = change_basket.basket_id;
+
         let req_stands = is_merge
             && !known_held
             && Query::new(REQ_STANDS_SQL)
@@ -1143,8 +1205,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     outputs: extracted_outputs,
                     has_proof,
                 };
-                return Box::pin(self.internalize_subject(user_id, args, subject, beef, true))
-                    .await;
+                return Box::pin(
+                    self.internalize_subject(user_id, args, subject, beef, word, true),
+                )
+                .await;
             }
             let new_tx_id = meta.last_row_id;
 
@@ -1172,11 +1236,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // consumed INPUTS spent (another user's coin is marked where the
         // subject's checked proof is stored) — AFTER the subject
         // transactions row exists (spent_by
-        // needs its transaction_id) and BEFORE the broadcast attempt in
-        // step 10 (internalizeAction.ts:593-595). The merge path also lands
+        // needs its transaction_id) and after the network's word or the
+        // checked proof. The merge path also lands
         // here and marks idempotently — a nosend can be merged from a sender
-        // that doesn't share storage (internalizeAction.ts:496-504) — but
-        // never restores (only step 10's outcomes other than a take do).
+        // that doesn't share storage (internalizeAction.ts:496-504).
         // Without this, the consumed coins stay spendable=1 and the next
         // listOutputs re-serves an already-spent coin (the 2026-07-22
         // double-spend outage class).
@@ -1478,49 +1541,32 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
 
             // If not linked yet, ensure a proven_tx_req exists so the monitor can
-            // find/confirm the proof. For has_proof txs, the monitor will quickly
-            // find the already-mined proof. For !has_proof, it will broadcast and
-            // watch for confirmation.
+            // find/confirm the proof: a checked proof's is found already mined.
             if !linked {
-                let post = match self
-                    .create_proven_tx_req(&txid, &raw_tx, &beef, has_proof, transaction_id)
+                if let Err(e) = self
+                    .create_proven_tx_req(&txid, &raw_tx, &beef, has_proof, word.as_ref())
                     .await
                 {
-                    Ok(post) => post,
-                    Err(e) => {
-                        // No take: the call answers the first error with its
-                        // outputs held, as they were written, and the inputs
-                        // given back; a restore that also fails is logged.
-                        if let Err(restore_err) = self
-                            .restore_internalized_inputs(&input_transitions, now)
-                            .await
-                        {
-                            worker::console_error!(
-                                "internalize: restore of inputs for txid={} failed: {}",
-                                txid,
-                                restore_err
-                            );
-                        }
-                        return Err(e);
-                    }
-                };
-                // Every outcome but a take gives back what step 7b
-                // transitioned: the refusals, the policy hold, a payment at
-                // rest queued for the monitor's send, and the transient fault.
-                // The restore and the steps after it are independent: when the
-                // restore errs, they run, and the call then answers the
-                // restore's error.
-                let restore = if post != PostOutcome::Sent {
-                    self.restore_internalized_inputs(&input_transitions, now)
+                    // No request could be read: the call answers the error,
+                    // with the inputs given back; a restore that also fails
+                    // is logged.
+                    if let Err(restore_err) = self
+                        .restore_internalized_inputs(&input_transitions, now)
                         .await
-                } else {
-                    Ok(())
-                };
+                    {
+                        worker::console_error!(
+                            "internalize: restore of inputs for txid={} failed: {}",
+                            txid,
+                            restore_err
+                        );
+                    }
+                    return Err(e);
+                }
                 // The network holds it: every call offers the outputs it
                 // names, and a merge then the outputs the monitor frees, as
                 // the monitor's take offers them (best-effort, as every write
                 // after a take is).
-                if offer == 0 && post == PostOutcome::Sent {
+                if offer == 0 {
                     let written = Query::new(OFFER_HELD_OUTPUTS_SQL)
                         .bind(now)
                         .bind(transaction_id)
@@ -1531,64 +1577,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     offered = written_after_take(&txid, "the named outputs' offer", written)
                         .map(|meta| meta.changes as u64);
                 }
-                if ask && post == PostOutcome::Sent {
+                if ask {
                     let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
                         .bind(now)
                         .bind(txid.as_str())
                         .execute(self.db)
                         .await;
                     written_after_take(&txid, "the outputs' offer", freed);
-                }
-                if let PostOutcome::Rejected(own) = &post {
-                    // The call already wrote its transaction row and its
-                    // outputs, and D1 has no rollback: the compensation fails
-                    // them explicitly (the reference internalizes in one
-                    // transaction, internalizeAction.ts:417-437). An action
-                    // of the caller's own is the monitor's to end, with the
-                    // inputs it holds.
-                    if !existing_tx.as_ref().is_some_and(|etx| etx.is_outgoing) {
-                        self.compensate_rejected_internalize(
-                            &txid,
-                            &raw_tx,
-                            transaction_id,
-                            user_id,
-                            own.as_ref(),
-                        )
-                        .await;
-                    }
-                    restore?;
-                    return Err(self.tx_refused(&txid).await);
-                }
-                // A policy refusal is re-announced by the monitor: the row
-                // reads `sending` (`unsent` is the req's word, no transaction
-                // status) until send_waiting's accepted arm moves it to
-                // `unproven` and marks the caller's inputs again.
-                if post == PostOutcome::PolicyHeld {
-                    if let Err(e) = Query::new(
-                        "UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND status = 'unproven'",
-                    )
-                    .bind(now)
-                    .bind(transaction_id)
-                    .execute(self.db)
-                    .await
-                    {
-                        restore?;
-                        return Err(e);
-                    }
-                }
-                restore?;
-                match post {
-                    PostOutcome::Sent | PostOutcome::Rejected(_) => {}
-                    // The rows stay held without credit; the caller is
-                    // answered the refusal.
-                    PostOutcome::RefusalHeld(reason) => return Err(held_refused(&txid, &reason)),
-                    PostOutcome::Transient | PostOutcome::PolicyHeld | PostOutcome::Queued => {
-                        worker::console_log!(
-                            "internalize: the network is not known to hold {}; held without credit",
-                            txid
-                        );
-                        return Err(network_not_known_error(&txid));
-                    }
                 }
             }
         }
@@ -1716,7 +1711,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// markUserInputsSpent, :73-93, for the caller's rows; another user's
     /// row waits for the subject's checked proof). Returns the exact
     /// per-row transitions so `restore_internalized_inputs` can roll them
-    /// back on every outcome but a take. Idempotent: already-unspendable rows and
+    /// back. Idempotent: already-unspendable rows and
     /// rows spent by a different tx are skipped. D1 has no transactions —
     /// best-effort sequential writes, matching this file's existing idiom;
     /// each write is individually guarded so a partial pass never produces
@@ -1783,8 +1778,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
     /// Revert the spendable→0 transitions performed by
     /// `mark_internalized_inputs_spent` (internalizeAction.ts
-    /// restoreInputsToSpendable, :120-128). Called on every outcome of the
-    /// post but a take. Undoes exactly what was changed: spendable=1 always;
+    /// restoreInputsToSpendable, :120-128). Called where the request of a
+    /// payment with its proof could not be read. Undoes exactly what was changed: spendable=1 always;
     /// spent_by cleared only when the original transition stamped it. The
     /// SQL guards make a double restore a no-op and refuse to clobber a
     /// competing spend or resurrect a since-relinquished row.
@@ -1815,7 +1810,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(())
     }
 
-    /// Create a proven_tx_req for broadcast tracking.
     /// Look up an existing proven_tx by txid and return its ID.
     async fn find_proven_tx_id(&self, txid: &str) -> Result<Option<i64>> {
         #[derive(Deserialize)]
@@ -1843,76 +1837,64 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(row.is_some_and(|r| r.standing == "proven" || r.standing == "taken"))
     }
 
-    /// Returns what the broadcast left: only `Sent` credits the payment.
-    async fn create_proven_tx_req(
-        &self,
-        txid: &str,
-        raw_tx: &[u8],
-        input_beef: &BeefBlob<'_>,
-        has_verified_proof: bool,
-        transaction_id: i64,
-    ) -> Result<PostOutcome> {
-        #[derive(Deserialize)]
-        struct StandingRow {
-            standing: String,
-            status: String,
-        }
-
-        let standing: Option<StandingRow> = Query::new(STANDING_REQ_SQL)
+    /// The broadcast request that stands for the txid, if one does.
+    async fn standing_req(&self, txid: &str) -> Result<Option<StandingRow>> {
+        Query::new(STANDING_REQ_SQL)
             .bind(txid)
             .fetch_optional(self.db)
-            .await?;
+            .await
+    }
 
-        // A request standing for the txid answers a payment with no proof
-        // when it records a proof, a broadcaster's take, or the network's
-        // refusal; otherwise this call sends the transaction itself, below.
-        if let Some(standing) = &standing {
-            if has_verified_proof {
-                return Ok(PostOutcome::Sent);
-            }
-            match standing.standing.as_str() {
-                "proven" => return Ok(PostOutcome::Sent),
+    /// The network's word on a payment that carries no proof: what its
+    /// standing request records, else this call's own send and the second
+    /// source's answer. Asked before anything of the payment is written.
+    /// `own_row` is the caller's row for the transaction, when one stands.
+    /// Where no node is known to hold the payment nothing of it is written:
+    /// a request that stands already (the maker's own send) is queued and
+    /// noted as it was before, best-effort.
+    async fn ask_network(
+        &self,
+        txid: &str,
+        input_beef: &BeefBlob<'_>,
+        own_row: Option<i64>,
+    ) -> Result<Word> {
+        let standing = self.standing_req(txid).await?;
+
+        // A request standing for the txid answers the payment when it records
+        // a proof, a broadcaster's take, or the network's refusal; otherwise
+        // this call sends the transaction itself, below.
+        if let Some(row) = &standing {
+            let answered = match row.standing.as_str() {
+                "proven" => Some(PostOutcome::Sent),
+                // The second source is asked once: a transaction the network
+                // holds is answered as one a broadcaster took.
+                "refused" if self.network_knows_txid(txid).await == NetworkWord::Knows => {
+                    Some(PostOutcome::Sent)
+                }
                 "refused" => {
-                    // The second source is asked once: a transaction the
-                    // network holds is answered as one a broadcaster took,
-                    // and its request is set in flight with the take.
-                    if self.network_knows_txid(txid).await == NetworkWord::Knows {
-                        let now = Utc::now();
-                        let taken = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
-                            .bind(now.to_rfc3339())
-                            .bind("internalizeAction")
-                            .bind(txid)
-                            .execute(self.db)
-                            .await;
-                        written_after_take(txid, "the take", taken);
-                        let moved = Query::new(STANDING_KNOWN_REQ_SQL)
-                            .bind(now)
-                            .bind(txid)
-                            .execute(self.db)
-                            .await;
-                        written_after_take(txid, "the request's status", moved);
-                        return Ok(PostOutcome::Sent);
-                    }
                     worker::console_log!(
                         "internalize: {} refused; its broadcast request reads {}",
                         txid,
-                        standing.status
+                        row.status
                     );
-                    return Ok(PostOutcome::Rejected(None));
+                    Some(PostOutcome::Rejected(None))
                 }
-                _ => {}
-            }
-            // A refusal held on the standing request, with nothing credited:
-            // this call's rows are held as that call's were, and it is
-            // answered the same.
-            if let Some(answer) = self
-                .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, transaction_id)
-                .await?
-            {
-                return Ok(PostOutcome::RefusalHeld(answer));
-            }
-            if standing.standing == "taken" {
-                return Ok(PostOutcome::Sent);
+                // A refusal held on the standing request, with nothing
+                // credited: this call is answered the same.
+                standing => match self
+                    .refusal_held_answer(REFUSAL_HELD_ON_NEW_ROW_SQL, txid, own_row.unwrap_or(0))
+                    .await?
+                {
+                    Some(answer) => Some(PostOutcome::RefusalHeld(answer)),
+                    None => (standing == "taken").then_some(PostOutcome::Sent),
+                },
+            };
+            if let Some(post) = answered {
+                return Ok(Word {
+                    post,
+                    standing,
+                    handed_on: false,
+                });
             }
         }
 
@@ -1930,63 +1912,31 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         //
         // A Rejected error means double-spend → reject the payment.
         // Permanent errors (DoubleSpend/InvalidTx) reject the payment.
-        // ServiceError means transient failure -- monitor will retry.
-        //
-        // PROVEN TXS ARE NOT RE-BROADCAST (adversarial review H2): a payment
-        // whose BUMP root was strict-verified against a real header is a
-        // chain fact. Re-posting an old mined tx to ARC can come back
-        // "missing inputs" (spent by ITSELF, past the cache window), which
-        // maps to DoubleSpend/InvalidTx and used to de-credit a genuinely
-        // mined payment with no proven_tx_req row for the canary to rescue.
-        let mut queued = false;
-        let broadcast_result = if has_verified_proof {
-            Ok(crate::services::BroadcastResult {
-                txid: txid.to_string(),
-                tx_status: "proof-verified, broadcast skipped".to_string(),
-                seen_on_network: true,
-            })
-        } else {
-            match input_beef {
-                // ARC is handed the BEEF behind the AtomicBEEF's prefix, as
-                // bytes (`arc_beef_request`, bsv-stack-lean #63); Arcade, EF.
-                BeefBlob::Inline(bytes) => self.broadcast.broadcast_beef(&hex::encode(bytes)).await,
-                // A BEEF at rest is never made whole to be posted (NL-7). The
-                // subject the network already holds needs no broadcast; one it
-                // does not know, or gives no answer for, is queued for the
-                // monitor's send, its outputs held.
-                BeefBlob::AtRest { .. } => {
-                    if self.network_knows_txid(txid).await == NetworkWord::Knows {
-                        Ok(crate::services::BroadcastResult {
-                            txid: txid.to_string(),
-                            tx_status: "known to the network, broadcast skipped".to_string(),
-                            seen_on_network: true,
-                        })
-                    } else {
-                        worker::console_log!(
-                            "internalize: {} rests in R2 and the network does not know it; the broadcast is the monitor's",
-                            txid
-                        );
-                        queued = true;
-                        Err(crate::services::BroadcastError::ServiceError(
-                            "a BEEF at rest is not posted from the request".to_string(),
-                        ))
-                    }
-                }
+        // ServiceError means transient failure -- the payment is presented again.
+        // A payment at rest is read whole to be sent, as an inline one is in
+        // hand: both are at most the payment figure (`crate::door::payment`).
+        let sent = match input_beef {
+            // ARC is handed the BEEF behind the AtomicBEEF's prefix, as
+            // bytes (`arc_beef_request`, bsv-stack-lean #63); Arcade, EF.
+            BeefBlob::Inline(bytes) => self.broadcast.broadcast_beef(&hex::encode(bytes)).await,
+            BeefBlob::AtRest {
+                store,
+                reference,
+                caller,
+            } => {
+                let bytes = crate::beef_at_rest::read_small(store, reference, caller).await?;
+                self.broadcast.broadcast_beef(&hex::encode(bytes)).await
             }
         };
         // Where the broadcaster gave no word that the network holds the
         // transaction, the second source is asked: known or mined is a take.
-        let judged = match &broadcast_result {
+        let judged = match &sent {
             Ok(result) => result.seen_on_network,
             // Each asks the second source in its own arm below.
-            Err(
-                crate::services::BroadcastError::DoubleSpend(_)
-                | crate::services::BroadcastError::InvalidTx(_),
-            ) => true,
-            Err(_) => queued,
+            Err(e) => e.is_permanent(),
         };
-        let broadcast_result = if judged {
-            broadcast_result
+        let sent = if judged {
+            sent
         } else if self.network_knows_txid(txid).await == NetworkWord::Knows {
             Ok(crate::services::BroadcastResult {
                 txid: txid.to_string(),
@@ -1994,25 +1944,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 seen_on_network: true,
             })
         } else {
-            broadcast_result.and_then(|_| {
+            sent.and_then(|_| {
                 Err(crate::services::BroadcastError::ServiceError(
                     "sent, and not known to the network yet".to_string(),
                 ))
             })
         };
         let mut policy_hint = None;
-        let post = match broadcast_result {
-            Err(_) if queued => PostOutcome::Queued,
-            Ok(_result) => {
-                // The network holds it (new or already known) -- proceed
-                PostOutcome::Sent
-            }
+        let post = match sent {
+            // The network holds it (new or already known) -- proceed
+            Ok(_result) => PostOutcome::Sent,
             Err(crate::services::BroadcastError::DoubleSpend(msg)) => {
                 let msg = super::tracker_rule::kept_words(&msg);
                 // Double-spend verdict from ARC. CHAIN-TRUTH GATE first
                 // (review H2): an old-but-mined tx re-validated fresh can
                 // come back "inputs missing/spent" — spent by ITSELF. Only
-                // compensate when the network genuinely doesn't know the
+                // refuse when the network genuinely doesn't know the
                 // txid; a known/mined tx proceeds as an accepted payment.
                 match self.network_knows_txid(txid).await {
                     NetworkWord::Knows => {
@@ -2022,25 +1969,22 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         );
                         PostOutcome::Sent
                     }
-                    // The second source gave no answer: the rows are held, as
-                    // a transient fault's are, and the caller is answered the
-                    // refusal; the monitor re-asks.
+                    // The second source gave no answer: the caller is answered
+                    // the refusal.
                     NetworkWord::Unavailable => PostOutcome::RefusalHeld(format!(
                         "Transaction {} rejected by network (double-spend): {}",
                         txid, msg
                     )),
-                    NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(Some(OwnRefusal {
-                            outcome: "doubleSpend",
-                            detail: msg,
-                        })))
-                    }
+                    NetworkWord::DoesNotKnow => PostOutcome::Rejected(Some(OwnRefusal {
+                        outcome: "doubleSpend",
+                        detail: msg,
+                    })),
                 }
             }
             Err(crate::services::BroadcastError::InvalidTx(msg)) => {
                 let msg = super::tracker_rule::kept_words(&msg);
-                // Same chain-truth gate + compensation as the double-spend
-                // arm (audit C1 + review H2).
+                // Same chain-truth gate as the double-spend arm (audit C1 +
+                // review H2).
                 match self.network_knows_txid(txid).await {
                     NetworkWord::Knows => {
                         worker::console_log!(
@@ -2053,23 +1997,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         "Transaction {} rejected by network (invalid tx): {}",
                         txid, msg
                     )),
-                    NetworkWord::DoesNotKnow => {
-                        return Ok(PostOutcome::Rejected(Some(OwnRefusal {
-                            outcome: "invalidTx",
-                            detail: msg,
-                        })))
-                    }
+                    NetworkWord::DoesNotKnow => PostOutcome::Rejected(Some(OwnRefusal {
+                        outcome: "invalidTx",
+                        detail: msg,
+                    })),
                 }
             }
-            Err(crate::services::BroadcastError::ServiceError(_)) => {
-                // No word that the network holds it: the outputs stay held.
-                PostOutcome::Transient
-            }
+            // No word that the network holds it.
+            Err(crate::services::BroadcastError::ServiceError(_)) => PostOutcome::Transient,
             Err(crate::services::BroadcastError::PolicyRefusal(refusal)) => {
                 // B5 (#50): the instance's policy answer or conflict hint is a hint,
                 // never invalidity ("an Arcade REJECTED is not necessarily terminal",
-                // ts-stack@edf6e03 e2e/storage/README.md:113). No compensation; the
-                // req is queued `unsent` with the hint so send_waiting re-announces it.
+                // ts-stack@edf6e03 e2e/storage/README.md:113).
                 policy_hint = Some(serde_json::json!({
                     "when": Utc::now().to_rfc3339(), "what": "internalizeBroadcastHint",
                     "outcome": refusal.outcome(), "words": refusal.hint_words(), "nextReaskMinutes": 5,
@@ -2078,41 +2017,156 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         };
 
+        if standing.is_some() {
+            // The request that stands is its own maker's: a refusal's hint is
+            // noted on it, and a `nosend` one is queued for the monitor's
+            // send, since this call has sent its transaction.
+            if let Some(note) = policy_hint {
+                if let Err(e) = super::tracker_rule::append_note(self.db, txid, note).await {
+                    worker::console_error!("internalize: no note kept for {}: {}", txid, e);
+                }
+            }
+            if matches!(post, PostOutcome::Transient | PostOutcome::PolicyHeld) {
+                if let Err(e) = Query::new(STANDING_QUEUED_REQ_SQL)
+                    .bind(Utc::now())
+                    .bind(txid)
+                    .execute(self.db)
+                    .await
+                {
+                    worker::console_error!("internalize: {} was not queued: {}", txid, e);
+                }
+            }
+        }
+        if let (PostOutcome::RefusalHeld(answer), Some(_)) = (&post, own_row) {
+            // The caller's own row stands: its request keeps the refusal's
+            // words, and its next presentation is answered the same.
+            if let Err(e) = Query::new(RECORD_REFUSAL_HELD_SQL)
+                .bind(Utc::now().to_rfc3339())
+                .bind(answer.as_str())
+                .bind(txid)
+                .execute(self.db)
+                .await
+            {
+                worker::console_error!(
+                    "internalize: the held refusal of {} was not recorded on its request: {}",
+                    txid,
+                    e
+                );
+            }
+        }
+
+        Ok(Word {
+            post,
+            standing,
+            handed_on: true,
+        })
+    }
+
+    /// The answer of a payment no node is known to hold (`asked`): not
+    /// judged, or refused, with whether this call handed it to the
+    /// broadcaster. Nothing of it was written. A row of the caller's that
+    /// stood before the call (`own_row`) and was refused is failed, unless it
+    /// is an action of the caller's own, which is the monitor's to end with
+    /// the inputs it holds.
+    async fn uncredited(
+        &self,
+        txid: &str,
+        raw_tx: &[u8],
+        user_id: i64,
+        own_row: Option<&TableTransaction>,
+        asked: &Word,
+    ) -> Error {
+        note_uncredited(txid, asked.post.word(), asked.handed_on);
+        let member = match &asked.post {
+            PostOutcome::Rejected(own) => {
+                if let Some(row) = own_row.filter(|row| !row.is_outgoing) {
+                    self.compensate_rejected_internalize(
+                        txid,
+                        raw_tx,
+                        row.transaction_id,
+                        user_id,
+                        own.as_ref(),
+                    )
+                    .await;
+                }
+                Some(match own {
+                    Some(own) => own.outcome,
+                    None => self.refusal_of_request(txid).await,
+                })
+            }
+            PostOutcome::RefusalHeld(words) => Some(held_refusal_member(words)),
+            _ => None,
+        };
+        let answer = match (member, own_row.is_some()) {
+            (Some(member), true) => tx_refused_error(txid, member),
+            (Some(member), false) => tx_refused_unkept_error(txid, member),
+            (None, true) => network_not_known_error(txid),
+            (None, false) => network_not_known_unkept_error(txid),
+        };
+        says_handed_on(answer, asked.handed_on)
+    }
+
+    /// The proof request of a payment a node is known to hold (`word`) or
+    /// that carries its checked proof. Every write here is best-effort: an
+    /// error is logged and the call answers the credit.
+    ///
+    /// PROVEN TXS ARE NOT RE-BROADCAST (adversarial review H2): a payment
+    /// whose BUMP root was strict-verified against a real header is a chain
+    /// fact. Re-posting an old mined tx to ARC can come back "missing
+    /// inputs" (spent by ITSELF, past the cache window), which maps to
+    /// DoubleSpend/InvalidTx.
+    async fn create_proven_tx_req(
+        &self,
+        txid: &str,
+        raw_tx: &[u8],
+        input_beef: &BeefBlob<'_>,
+        has_verified_proof: bool,
+        word: Option<&Word>,
+    ) -> Result<()> {
         let now = Utc::now();
+        if has_verified_proof {
+            if self.standing_req(txid).await?.is_some() {
+                return Ok(());
+            }
+        } else if let Some(row) = word.and_then(|w| w.standing.as_ref()) {
+            match row.standing.as_str() {
+                "proven" | "taken" => return Ok(()),
+                // Refused, and the second source knows it: set in flight with
+                // the take.
+                "refused" => {
+                    self.record_take(txid, now).await;
+                    let moved = Query::new(STANDING_KNOWN_REQ_SQL)
+                        .bind(now)
+                        .bind(txid)
+                        .execute(self.db)
+                        .await;
+                    written_after_take(txid, "the request's status", moved);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
 
         // raw_tx is NOT NULL in the schema AND always available here (we just
         // parsed it from the AtomicBEEF). Single-phase INSERT binds it
         // directly, matching reference semantics. input_beef is potentially
         // huge (AtomicBEEF of refund flows can be 100+ KB) — use two-phase
         // so R2 overflow works.
-        // After a take, or with a checked proof, every write below is
-        // best-effort: an error is logged and the call answers the take; the
-        // caller's inputs stay spent.
-        let taken = post == PostOutcome::Sent;
         let req_meta = Query::new(INTERNALIZE_INSERT_REQ_SQL)
             .bind(txid)
-            .bind(if policy_hint.is_some() || post == PostOutcome::Queued {
-                "unsent"
-            } else {
-                "unmined"
-            })
+            .bind("unmined")
             .bind(raw_tx)
             .bind(now)
             .bind(now)
             .execute(self.db)
             .await;
-        let req_meta = if taken {
-            written_after_take(txid, "the request", req_meta)
-        } else {
-            Some(req_meta?)
-        };
         // `changes == 0`: a request for this txid stands, made by another
-        // writer since the read above. It serves this call as it is, and its
-        // BEEF is its writer's to store; what this call's broadcast left is
-        // still what the caller is told.
-        if let Some(req_meta) = req_meta.filter(|m| m.changes > 0) {
+        // writer. It serves this call as it is, and its BEEF is its writer's
+        // to store.
+        if let Some(req_meta) =
+            written_after_take(txid, "the request", req_meta).filter(|m| m.changes > 0)
+        {
             let req_id = req_meta.last_row_id;
-
             let stored = match self
                 .put_input_beef("proven_tx_reqs", req_id, input_beef)
                 .await
@@ -2128,27 +2182,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .map(|_| ()),
                 Err(e) => Err(e),
             };
-            if taken {
-                written_after_take(txid, "the request's BEEF", stored);
-            } else {
-                stored?;
-            }
+            written_after_take(txid, "the request's BEEF", stored);
         }
-        if let Some(note) = policy_hint {
-            super::tracker_rule::append_note(self.db, txid, note).await?;
-        }
-        if taken && !has_verified_proof {
+        if let Some(word) = word.filter(|_| !has_verified_proof) {
             // This call's own send was taken: recorded on the request, and a
             // request that stood waiting on a send, with the rows waiting on
             // it, is now in flight, as the monitor's take leaves them.
-            let recorded = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
-                .bind(now.to_rfc3339())
-                .bind("internalizeAction")
-                .bind(txid)
-                .execute(self.db)
-                .await;
-            written_after_take(txid, "the take", recorded);
-            if standing.is_some() {
+            self.record_take(txid, now).await;
+            if word.standing.is_some() {
                 let moved = Query::new(STANDING_TAKEN_REQ_SQL)
                     .bind(now)
                     .bind(txid)
@@ -2162,39 +2203,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .await;
                 written_after_take(txid, "the waiting rows' status", moved);
             }
-        } else if standing.is_some()
-            && matches!(
-                post,
-                PostOutcome::Transient | PostOutcome::PolicyHeld | PostOutcome::Queued
-            )
-        {
-            // No take: a standing `nosend` request is queued for the
-            // monitor's send, as a request this call would have written is.
-            Query::new(STANDING_QUEUED_REQ_SQL)
-                .bind(now)
-                .bind(txid)
-                .execute(self.db)
-                .await?;
         }
-        if let PostOutcome::RefusalHeld(answer) = &post {
-            // Best-effort: the caller's rows are held below whatever this
-            // write returns.
-            if let Err(e) = Query::new(RECORD_REFUSAL_HELD_SQL)
-                .bind(now.to_rfc3339())
-                .bind(answer.as_str())
-                .bind(txid)
-                .execute(self.db)
-                .await
-            {
-                worker::console_error!(
-                    "internalize: the held refusal of {} was not recorded on its request: {}",
-                    txid,
-                    e
-                );
-            }
-        }
+        Ok(())
+    }
 
-        Ok(post)
+    /// The take, recorded on the request for `txid`.
+    async fn record_take(&self, txid: &str, now: chrono::DateTime<Utc>) {
+        let taken = Query::new(super::tracker_rule::RECORD_TAKEN_SQL)
+            .bind(now.to_rfc3339())
+            .bind("internalizeAction")
+            .bind(txid)
+            .execute(self.db)
+            .await;
+        written_after_take(txid, "the take", taken);
     }
 
     /// The answer of a refusal held on the request for `txid`, for the
@@ -2228,21 +2249,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
     }
 
-    /// Compensation for an internalize whose broadcast came back with a
-    /// positive ARC reject (DoubleSpend/InvalidTx), the second source
-    /// answering that it does not know the txid, AFTER the transaction and
-    /// output rows were written (audit C1). D1 exposes no real transactions
-    /// to roll back, so undo this call's credit explicitly:
-    ///   * this call's transactions row → 'failed', unless it is
-    ///     `completed` or carries a proof;
-    ///   * that row's outputs → spendable=0, only while it reads `failed`.
-    ///
-    /// No row of another user is touched. Best-effort (errors logged, not
-    /// propagated — the caller is already returning the reject).
-    /// The refusal of an internalizeAction whose transaction was refused
-    /// (`tx_refused_error`), its member read from the request for `txid`
-    /// (`refusal_member`).
-    async fn tx_refused(&self, txid: &str) -> Error {
+    /// `data.refusal` of a refused transaction, read from the request for
+    /// `txid` (`refusal_member`).
+    async fn refusal_of_request(&self, txid: &str) -> &'static str {
         #[derive(Deserialize)]
         struct Row {
             status: Option<String>,
@@ -2259,13 +2268,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 None
             }
         };
-        let member = refusal_member(
+        refusal_member(
             row.as_ref().and_then(|r| r.status.as_deref()),
             row.as_ref().and_then(|r| r.outcome.as_deref()),
-        );
-        tx_refused_error(txid, member)
+        )
     }
 
+    /// A row of the caller's that stood before the call, held without credit,
+    /// whose transaction the broadcaster refused (DoubleSpend/InvalidTx), the
+    /// second source answering that it does not know the txid (audit C1):
+    ///   * that transactions row → 'failed', unless it is `completed` or
+    ///     carries a proof;
+    ///   * its outputs → spendable=0, only while it reads `failed`.
+    ///
+    /// No row of another user is touched. Best-effort (errors logged, not
+    /// propagated — the caller is already returning the reject).
     async fn compensate_rejected_internalize(
         &self,
         txid: &str,
@@ -2404,13 +2421,29 @@ fn held_refusal_member(answer: &str) -> &'static str {
     }
 }
 
-/// The answer of an internalizeAction whose transaction was refused, after
-/// the payment is stored: the first sentence says what holds for its
-/// `data.refusal` (`member`) and names no refuser, because the outcome is
-/// written from a broadcaster's word and from this server's own findings
-/// alike; the second is the same for each, since a caller does the same in
-/// each case. The words a broadcaster gave stay on the request.
+/// The answer of an internalizeAction whose transaction was refused, where
+/// the caller's row for the payment stands: the first sentence says what
+/// holds for its `data.refusal` (`member`) and names no refuser, because the
+/// outcome is written from a broadcaster's word and from this server's own
+/// findings alike; the second is the same for each, since a caller does the
+/// same in each case. The words a broadcaster gave stay on the request.
 pub fn tx_refused_error(txid: &str, member: &str) -> Error {
+    refused_error(
+        txid,
+        member,
+        "The payment is on record and may still be credited",
+    )
+}
+
+/// The same answer where nothing of the payment is kept.
+pub fn tx_refused_unkept_error(txid: &str, member: &str) -> Error {
+    refused_error(txid, member, NOTHING_KEPT)
+}
+
+/// What is told of a payment nothing of which is kept.
+const NOTHING_KEPT: &str = "Nothing of the payment is kept here until a node holds it";
+
+fn refused_error(txid: &str, member: &str, record: &str) -> Error {
     let what = match member {
         "invalidTx" | "doubleSpend" => {
             format!("Transaction {txid} was refused at this time.")
@@ -2425,8 +2458,7 @@ pub fn tx_refused_error(txid: &str, member: &str) -> Error {
     };
     Error::Refused {
         message: format!(
-            "{what} The payment is on record and may still be credited: present the same \
-             payment again, and do not pay a second time."
+            "{what} {record}: present the same payment again, and do not pay a second time."
         ),
         data: serde_json::json!({ "code": TX_REFUSED_CODE, "txid": txid, "refusal": member }),
     }
@@ -2435,19 +2467,51 @@ pub fn tx_refused_error(txid: &str, member: &str) -> Error {
 /// The answer of an internalizeAction whose transaction the network is not
 /// known to hold yet: not judged, in the shape every payment this server does
 /// not judge is answered in ([`crate::beef_at_rest::NOT_JUDGED_CODE`], `cause`
-/// `other`). The payment is on record, held without credit.
+/// `other`), where the caller's row for the payment stands, without credit.
 pub fn network_not_known_error(txid: &str) -> Error {
+    not_known_error(txid, "The payment is on record and is not credited")
+}
+
+/// The same answer where nothing of the payment is kept.
+pub fn network_not_known_unkept_error(txid: &str) -> Error {
+    not_known_error(txid, NOTHING_KEPT)
+}
+
+fn not_known_error(txid: &str, record: &str) -> Error {
     Error::Refused {
         message: format!(
-            "Transaction {txid} is not judged: the network is not known to hold it yet. The \
-             payment is on record and is not credited: present the same payment again, and do \
-             not pay a second time."
+            "Transaction {txid} is not judged: the network is not known to hold it yet. {record}: \
+             present the same payment again, and do not pay a second time."
         ),
         data: serde_json::json!({
             "code": crate::beef_at_rest::NOT_JUDGED_CODE, "cause": crate::node_word::OTHER,
             "txid": txid, "input": null,
         }),
     }
+}
+
+/// `data`'s member that says whether this call handed the payment to the
+/// broadcaster. True, the payment may become real on the network though
+/// nothing of it is credited here.
+pub const HANDED_ON: &str = "handedToBroadcaster";
+
+/// The refusal `error` with [`HANDED_ON`] in its data.
+pub fn says_handed_on(mut error: Error, handed_on: bool) -> Error {
+    if let Error::Refused { data, .. } = &mut error {
+        data[HANDED_ON] = serde_json::json!(handed_on);
+    }
+    error
+}
+
+/// The Worker's log line for a payment answered not judged or refused: of a
+/// fixed shape, with nothing whose size or content a caller chooses.
+fn uncredited_line(txid: &str, word: &'static str, handed_on: bool, at: &str) -> String {
+    format!("internalize.uncredited txid={txid} word={word} handed_on={handed_on} at={at}")
+}
+
+fn note_uncredited(txid: &str, word: &'static str, handed_on: bool) {
+    let at = Utc::now().to_rfc3339();
+    worker::console_log!("{}", uncredited_line(txid, word, handed_on, &at));
 }
 
 /// A refusal held on the request (`words`), answered with its member.
@@ -5009,5 +5073,84 @@ mod tests {
                 "code": "ERR_NOT_JUDGED", "cause": "other", "txid": "77".repeat(32), "input": null
             })
         );
+    }
+
+    /// The answers of a payment nothing of which is kept, word for word, with
+    /// the member that says whether it was handed to the broadcaster.
+    #[test]
+    fn a_payment_not_kept_is_answered_with_whether_it_was_handed_on() {
+        let t = "77".repeat(32);
+        let told = |error: Error| {
+            let answer = crate::door::errors::rpc_error(serde_json::json!(1), &error);
+            assert_eq!(answer["error"]["code"], -32602);
+            (
+                answer["error"]["message"].as_str().unwrap().to_string(),
+                answer["error"]["data"].clone(),
+            )
+        };
+        let close = "Nothing of the payment is kept here until a node holds it: present the \
+                     same payment again, and do not pay a second time.";
+        for handed_on in [true, false] {
+            let (message, data) = told(says_handed_on(
+                network_not_known_unkept_error(&t),
+                handed_on,
+            ));
+            assert_eq!(
+                message,
+                format!(
+                    "Transaction {t} is not judged: the network is not known to hold it yet. {close}"
+                )
+            );
+            assert_eq!(
+                data,
+                serde_json::json!({
+                    "code": "ERR_NOT_JUDGED", "cause": "other", "txid": t, "input": null,
+                    "handedToBroadcaster": handed_on
+                })
+            );
+            let (message, data) = told(says_handed_on(
+                tx_refused_unkept_error(&t, "doubleSpend"),
+                handed_on,
+            ));
+            assert_eq!(
+                message,
+                format!("Transaction {t} was refused at this time. {close}")
+            );
+            assert_eq!(
+                data,
+                serde_json::json!({
+                    "code": "ERR_TX_REFUSED", "txid": t, "refusal": "doubleSpend",
+                    "handedToBroadcaster": handed_on
+                })
+            );
+        }
+    }
+
+    /// The log's line for a payment not credited has four members: the
+    /// transaction's id, the word, whether it was handed on, the time.
+    #[test]
+    fn the_line_of_a_payment_not_credited_has_a_fixed_shape() {
+        let own = OwnRefusal {
+            outcome: "invalidTx",
+            detail: "a broadcaster's words".to_string(),
+        };
+        for (post, word) in [
+            (PostOutcome::Transient, "none"),
+            (PostOutcome::PolicyHeld, "policy"),
+            (
+                PostOutcome::RefusalHeld("a broadcaster's words".to_string()),
+                "refusalUnconfirmed",
+            ),
+            (PostOutcome::Rejected(Some(own)), "invalidTx"),
+            (PostOutcome::Rejected(None), "requestRefused"),
+        ] {
+            assert_eq!(
+                uncredited_line(&"77".repeat(32), post.word(), true, "2026-12-27T00:00:00Z"),
+                format!(
+                    "internalize.uncredited txid={} word={word} handed_on=true at=2026-12-27T00:00:00Z",
+                    "77".repeat(32)
+                )
+            );
+        }
     }
 }
