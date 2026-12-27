@@ -1,6 +1,7 @@
 //! The text a call stores, bounded before anything is written: a label, an
 //! output tag and a basket name each, and all the text of one call together,
-//! with a fixed weight for each name and each certificate field.
+//! with a fixed weight for each name and each certificate field, within a bound
+//! that grows with the outputs the call names.
 //! [`TEXT`] is the one list of what is counted and what is not; the check
 //! ([`check_text`]) and its tests read it, and every method the server answers
 //! stands in it or in [`STORES_NO_TEXT`].
@@ -18,7 +19,8 @@ use serde_json::Value;
 pub const MAX_NAME_BYTES: u64 = 300;
 
 /// The most bytes of all the text one call stores, together, the weights
-/// ([`NAME_BYTES`], [`ROW_BYTES`]) among them: 64 KiB. This server's own bound.
+/// ([`NAME_BYTES`], [`ROW_BYTES`]) among them: 64 KiB, and [`OUTPUT_BYTES`]
+/// more for each output the call names. This server's own bound.
 pub const MAX_CALL_TEXT_BYTES: u64 = 65_536;
 
 /// What a label or an output tag counts beside its bytes at each mention, for
@@ -30,6 +32,14 @@ pub const NAME_BYTES: u64 = 128;
 /// name it, and what each field of a certificate counts beside its own. An
 /// output counts its text and no weight.
 pub const ROW_BYTES: u64 = 256;
+
+/// What each output a call names adds to the call's bound: an output whose own
+/// text is within it takes nothing from [`MAX_CALL_TEXT_BYTES`], however many
+/// outputs there are. The outputs are the call's own list. A created action
+/// makes each of them; a payment's call that names an output its transaction
+/// does not have, or one twice, is refused where the transaction is read
+/// (`storage::internalize_action`), before anything of the call is stored.
+pub const OUTPUT_BYTES: u64 = 256;
 
 /// How one argument of a method is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +59,9 @@ pub enum Held {
     /// A certificate's field: its weight, [`ROW_BYTES`]. Its texts are counted
     /// in their own lines.
     Row,
+    /// An output the call names: it adds [`OUTPUT_BYTES`] to the call's bound.
+    /// Its texts are counted in their own lines.
+    Output,
     /// Not counted, and why.
     Not(&'static str),
 }
@@ -102,6 +115,7 @@ pub const TEXT: &[Text] = &[
     text("createAction", "inputs@2[].outpoint@0", LOOKED_UP),
     text("createAction", "inputs@2[].inputDescription@1", Held::Counted),
     text("createAction", "inputs@2[].unlockingScript@2", SCRIPT),
+    text("createAction", "outputs@3[]", Held::Output),
     text("createAction", "outputs@3[].lockingScript@0", SCRIPT),
     text("createAction", "outputs@3[].outputDescription@2", Held::Counted),
     text("createAction", "outputs@3[].basket@3", BASKET),
@@ -117,6 +131,7 @@ pub const TEXT: &[Text] = &[
 
     text("internalizeAction", "tx@0", PAYMENT),
     text("internalizeAction", "beefAtRest", PAYMENT),
+    text("internalizeAction", "outputs@1[]", Held::Output),
     text("internalizeAction", "outputs@1[].protocol@1", Held::Not("one of two words, or refused")),
     text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationPrefix@0", Held::Counted),
     text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationSuffix@1", Held::Counted),
@@ -234,14 +249,16 @@ fn visit<'a>(args: &'a Value, path: &str, found: &mut dyn FnMut(&'a Value)) {
     }
 }
 
-/// The bytes of the text `method` would store of `params`, and the weights
-/// beside them; or the refusal of a name over its own bound.
+/// The bytes of the text `method` would store of `params`, the weights beside
+/// them, and the bound the two are held to; or the refusal of a name over its
+/// own bound.
 ///
 /// An argument of another form than the method reads is passed over here: the
 /// method's own reading refuses it.
-fn weigh(method: &str, params: &Value) -> Result<(u64, u64), String> {
+fn weigh(method: &str, params: &Value) -> Result<(u64, u64, u64), String> {
     let mut text = 0u64;
     let mut weights = 0u64;
+    let mut bound = MAX_CALL_TEXT_BYTES;
     let mut names = HashSet::new();
     for row in TEXT.iter().filter(|row| row.method == method) {
         let mut over = false;
@@ -250,6 +267,9 @@ fn weigh(method: &str, params: &Value) -> Result<(u64, u64), String> {
             Held::Not(_) => {}
             Held::Row => visit(args, row.field, &mut |_| {
                 weights = weights.saturating_add(ROW_BYTES);
+            }),
+            Held::Output => visit(args, row.field, &mut |_| {
+                bound = bound.saturating_add(OUTPUT_BYTES);
             }),
             Held::Json => visit(args, row.field, &mut |value| {
                 text = text.saturating_add(super::bounds::json_len(value));
@@ -274,22 +294,21 @@ fn weigh(method: &str, params: &Value) -> Result<(u64, u64), String> {
             ));
         }
     }
-    Ok((text, weights))
+    Ok((text, weights, bound))
 }
 
 /// Holds the text `method` would store of `params` to the two bounds. The
-/// refusal's text names the argument, or the call's text, and the bound; where
-/// the text alone is inside the bound, what counts a weight too.
+/// refusal's text names the argument, or the call's text, and the bound as it is
+/// for this call; where the text alone is inside the bound, what counts a weight
+/// too.
 pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
-    let (text, weights) = weigh(method, params)?;
-    if text > MAX_CALL_TEXT_BYTES {
-        return Err(format!(
-            "the call's text must be at most {MAX_CALL_TEXT_BYTES} bytes"
-        ));
+    let (text, weights, bound) = weigh(method, params)?;
+    if text > bound {
+        return Err(format!("the call's text must be at most {bound} bytes"));
     }
-    if text.saturating_add(weights) > MAX_CALL_TEXT_BYTES {
+    if text.saturating_add(weights) > bound {
         return Err(format!(
-            "the call's text must be at most {MAX_CALL_TEXT_BYTES} bytes, \
+            "the call's text must be at most {bound} bytes, \
              each label and output tag counting {NAME_BYTES} beside its own \
              and {NAME_BYTES} more once for each different name, each different \
              basket name and each certificate field {ROW_BYTES}"
@@ -308,6 +327,23 @@ mod tests {
     const TOTAL_WITH_ROWS: &str = "the call's text must be at most 65536 bytes, each label \
         and output tag counting 128 beside its own and 128 more once for each different name, \
         each different basket name and each certificate field 256";
+
+    /// The two refusals of a call that names `outputs` outputs.
+    fn total_text(outputs: u64) -> String {
+        TOTAL_TEXT.replace("65536", &(65_536 + 256 * outputs).to_string())
+    }
+    fn total_with_rows(outputs: u64) -> String {
+        TOTAL_WITH_ROWS.replace("65536", &(65_536 + 256 * outputs).to_string())
+    }
+
+    /// The outputs a call with one value at `row` and nothing else names: one
+    /// where the value is an output's.
+    fn outputs_to(row: &Text) -> u64 {
+        TEXT.iter()
+            .filter(|item| item.method == row.method && item.held == Held::Output)
+            .filter(|item| row.field.starts_with(item.field))
+            .count() as u64
+    }
 
     /// The weights a call with one value at `row` and nothing else counts: one
     /// where the value is in a certificate's field.
@@ -412,13 +448,16 @@ mod tests {
                     format!("{} must be at most 300 bytes", public_name(row.field)),
                 ),
                 Held::Counted | Held::Json => match rows_to(row) {
-                    0 => (MAX_CALL_TEXT_BYTES, TOTAL_TEXT.to_string()),
+                    0 => (
+                        MAX_CALL_TEXT_BYTES + outputs_to(row) * OUTPUT_BYTES,
+                        total_text(outputs_to(row)),
+                    ),
                     rows => (
                         MAX_CALL_TEXT_BYTES - rows * ROW_BYTES,
                         TOTAL_WITH_ROWS.to_string(),
                     ),
                 },
-                Held::Row => continue,
+                Held::Row | Held::Output => continue,
                 Held::Not(_) => {
                     for params in forms(row, &sized(row.held, MAX_CALL_TEXT_BYTES + 1)) {
                         assert_eq!(check_text(row.method, &params), Ok(()), "{row:?}");
@@ -454,9 +493,9 @@ mod tests {
             check_text("createAction", &labels(257)),
             Err(TOTAL_TEXT.to_string())
         );
-        // Across arguments: 65,536 bytes with 256 for each of four different
-        // names (the label, the basket and the two tags), and one more in
-        // another argument.
+        // Across arguments: 65,536 bytes and the one output's 256, with 256 for
+        // each of four different names (the label, the basket and the two
+        // tags), and one more in another argument.
         let call = |description: &str| {
             json!([{}, {
                 "description": description,
@@ -466,7 +505,7 @@ mod tests {
                     "lockingScript": "00".repeat(100_000),
                     "outputDescription": "o".repeat(20_000),
                     "basket": "b".repeat(300),
-                    "customInstructions": "c".repeat(34_336 - 4 * 256),
+                    "customInstructions": "c".repeat(34_336 + 256 - 4 * 256),
                     "tags": ["t".repeat(300), "u".repeat(300)],
                 }],
             }])
@@ -474,7 +513,7 @@ mod tests {
         assert_eq!(check_text("createAction", &call("")), Ok(()));
         assert_eq!(
             check_text("createAction", &call("d")),
-            Err(TOTAL_WITH_ROWS.to_string())
+            Err(total_with_rows(1))
         );
     }
 
@@ -507,13 +546,17 @@ mod tests {
     #[test]
     fn an_empty_name_counts_as_a_name_and_an_absent_one_none() {
         let labels = |n: usize| json!([{}, { "labels": vec![""; n] }]);
-        let tagged = |n: usize| json!([{}, { "outputs": vec![json!({ "tags": [""] }); n] }]);
-        for call in [&labels as &dyn Fn(usize) -> Value, &tagged] {
-            assert_eq!(check_text("createAction", &call(511)), Ok(()));
-            assert_eq!(
-                check_text("createAction", &call(512)),
-                Err(TOTAL_WITH_ROWS.to_string())
-            );
+        let tags = |n: usize| json!([{}, { "outputs": [{ "tags": vec![""; n] }] }]);
+        for (call, most, refusal) in [
+            (
+                &labels as &dyn Fn(usize) -> Value,
+                511,
+                TOTAL_WITH_ROWS.to_string(),
+            ),
+            (&tags as &dyn Fn(usize) -> Value, 513, total_with_rows(1)),
+        ] {
+            assert_eq!(check_text("createAction", &call(most)), Ok(()));
+            assert_eq!(check_text("createAction", &call(most + 1)), Err(refusal));
         }
         let absent = json!([{}, { "outputs": vec![json!({ "basket": null }); 1_000] }]);
         assert_eq!(check_text("createAction", &absent), Ok(()));
@@ -541,12 +584,16 @@ mod tests {
 
     #[test]
     fn outputs_with_one_to_four_tags_each_are_held_together() {
-        for (tags, most) in [(1, 441), (2, 228), (3, 153), (4, 115)] {
+        // One tag of 10 bytes and a description of 10 are within the output's
+        // 256.
+        let one = tagged_outputs("createAction", 50_000, &TAGS[..1]);
+        assert_eq!(check_text("createAction", &one), Ok(()));
+        for (tags, most) in [(2, 2_176), (3, 387), (4, 212)] {
             let call = |n: usize| tagged_outputs("createAction", n, &TAGS[..tags]);
             assert_eq!(check_text("createAction", &call(most)), Ok(()), "{tags}");
             assert_eq!(
                 check_text("createAction", &call(most + 1)),
-                Err(TOTAL_WITH_ROWS.to_string()),
+                Err(total_with_rows(most as u64 + 1)),
                 "{tags}"
             );
         }
@@ -559,15 +606,15 @@ mod tests {
                 "createAction",
                 &tagged_outputs("createAction", 1_000, &TAGS[..1])
             ),
-            Ok((20_000, 1_000 * 128 + 128))
+            Ok((20_000, 1_000 * 128 + 128, 65_536 + 1_000 * 256))
         );
         let labels = json!([{}, { "labels": ["a", "a", "b"] }]);
         for method in ["createAction", "internalizeAction"] {
-            assert_eq!(weigh(method, &labels), Ok((3, 3 * 128 + 2 * 128)));
+            assert_eq!(weigh(method, &labels), Ok((3, 3 * 128 + 2 * 128, 65_536)));
         }
         // A label and a tag of one name are two names.
         let both = json!([{}, { "labels": ["a"], "outputs": [{ "tags": ["a"] }] }]);
-        assert_eq!(weigh("createAction", &both), Ok((2, 4 * 128)));
+        assert_eq!(weigh("createAction", &both), Ok((2, 4 * 128, 65_536 + 256)));
     }
 
     #[test]
@@ -582,13 +629,17 @@ mod tests {
                 };
                 json!([{}, { "outputs": [output] }])
             };
-            for call in [&labels as &dyn Fn(usize) -> Value, &tags] {
-                assert_eq!(check_text(method, &call(253)), Ok(()));
-                for n in [254, 10_000] {
-                    assert_eq!(
-                        check_text(method, &call(n)),
-                        Err(TOTAL_WITH_ROWS.to_string())
-                    );
+            for (call, most, refusal) in [
+                (
+                    &labels as &dyn Fn(usize) -> Value,
+                    253,
+                    TOTAL_WITH_ROWS.to_string(),
+                ),
+                (&tags as &dyn Fn(usize) -> Value, 254, total_with_rows(1)),
+            ] {
+                assert_eq!(check_text(method, &call(most)), Ok(()));
+                for n in [most + 1, 10_000] {
+                    assert_eq!(check_text(method, &call(n)), Err(refusal.clone()));
                 }
             }
         }
@@ -606,49 +657,89 @@ mod tests {
                 .collect();
             check_text(method, &json!([{}, { "outputs": outputs }]))
         };
-        let apart = |n: usize| (0..n).map(|i| format!("{i:03}")).collect::<Vec<_>>();
+        // A name of 300 bytes for each output, all different: 556 bytes, 300
+        // of them over the output's own 256.
+        let apart = |n: usize| (0..n).map(|i| format!("{i:0300}")).collect::<Vec<_>>();
         for method in ["createAction", "internalizeAction"] {
             assert_eq!(call(method, vec!["default".to_string(); 1_000]), Ok(()));
-            assert_eq!(call(method, apart(253)), Ok(()));
-            assert_eq!(call(method, apart(254)), Err(TOTAL_WITH_ROWS.to_string()));
+            assert_eq!(call(method, vec!["b".repeat(300); 1_000]), Ok(()));
+            assert_eq!(call(method, apart(218)), Ok(()));
+            assert_eq!(call(method, apart(219)), Err(total_with_rows(219)));
+        }
+    }
+
+    /// A created action of `n` outputs, each described in `bytes` bytes.
+    fn described(n: usize, bytes: usize) -> Value {
+        let output = json!({
+            "lockingScript": "51", "satoshis": 1, "outputDescription": "o".repeat(bytes),
+        });
+        json!([{}, { "description": "", "outputs": vec![output; n] }])
+    }
+
+    /// A payment's call of `n` outputs for one wallet, each with a remittance
+    /// of `bytes` bytes: an identity key's 66, and the prefix and the suffix.
+    fn remitted(n: usize, bytes: usize) -> Value {
+        let outputs: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({ "outputIndex": i, "protocol": "wallet payment", "paymentRemittance": {
+                    "derivationPrefix": "p".repeat((bytes - 66) / 2),
+                    "derivationSuffix": "s".repeat(bytes - 66 - (bytes - 66) / 2),
+                    "senderIdentityKey": "0".repeat(66),
+                }})
+            })
+            .collect();
+        json!([{}, { "description": "", "outputs": outputs }])
+    }
+
+    #[test]
+    fn a_payment_of_5_000_and_of_50_000_outputs_for_one_wallet_is_served() {
+        for n in [5_000, 50_000] {
+            for bytes in [82, 194, 256] {
+                assert_eq!(
+                    check_text("internalizeAction", &remitted(n, bytes)),
+                    Ok(()),
+                    "{n} {bytes}"
+                );
+            }
         }
     }
 
     #[test]
-    fn an_output_counts_its_text_and_no_weight() {
-        let create = |n: usize, description: &str| {
-            let output = json!({
-                "lockingScript": "51", "satoshis": 1, "outputDescription": description,
-            });
-            json!([{}, { "description": "", "outputs": vec![output; n] }])
-        };
-        assert_eq!(
-            check_text("createAction", &create(1_000, "an output")),
-            Ok(())
-        );
-        assert_eq!(
-            check_text("createAction", &create(1_024, &"o".repeat(64))),
-            Ok(())
-        );
-        assert_eq!(
-            check_text("createAction", &create(1_025, &"o".repeat(64))),
-            Err(TOTAL_TEXT.to_string())
-        );
-        // A remittance of 82 bytes: two of 8 and an identity key's 66.
-        let pay = |n: usize| {
-            let output = json!({ "outputIndex": 0, "protocol": "wallet payment", "paymentRemittance": {
-                "derivationPrefix": "cHJlZml4", "derivationSuffix": "c3VmZml4",
-                "senderIdentityKey": "0".repeat(66),
-            }});
-            json!([{}, { "description": "", "outputs": vec![output; n] }])
-        };
-        for n in [500, 799] {
-            assert_eq!(check_text("internalizeAction", &pay(n)), Ok(()));
+    fn a_created_action_of_2_000_outputs_with_descriptions_is_served() {
+        for bytes in [50, 256] {
+            assert_eq!(
+                check_text("createAction", &described(2_000, bytes)),
+                Ok(()),
+                "{bytes}"
+            );
         }
-        assert_eq!(
-            check_text("internalizeAction", &pay(800)),
-            Err(TOTAL_TEXT.to_string())
-        );
+    }
+
+    #[test]
+    fn an_output_within_its_256_bytes_leaves_the_calls_64_kib_whole() {
+        let mut call = described(2_000, 256);
+        call[1]["description"] = json!("d".repeat(65_536));
+        assert_eq!(check_text("createAction", &call), Ok(()));
+        call[1]["description"] = json!("d".repeat(65_537));
+        assert_eq!(check_text("createAction", &call), Err(total_text(2_000)));
+    }
+
+    #[test]
+    fn an_output_over_its_256_bytes_takes_the_excess_from_the_calls_64_kib() {
+        // 64 bytes over: 1,024 of them are the call's 65,536.
+        for (method, call) in [
+            ("createAction", &described as &dyn Fn(usize, usize) -> Value),
+            (
+                "internalizeAction",
+                &remitted as &dyn Fn(usize, usize) -> Value,
+            ),
+        ] {
+            assert_eq!(check_text(method, &call(1_024, 320)), Ok(()));
+            assert_eq!(
+                check_text(method, &call(1_025, 320)),
+                Err(total_text(1_025))
+            );
+        }
     }
 
     #[test]
@@ -818,7 +909,7 @@ mod tests {
     /// one text there: its own name.
     fn reads_its_own_names(method: &str, args: &Value) {
         for row in TEXT.iter().filter(|row| row.method == method) {
-            if matches!(row.held, Held::Not(_) | Held::Row) {
+            if matches!(row.held, Held::Not(_) | Held::Row | Held::Output) {
                 continue;
             }
             let mut read = Vec::new();

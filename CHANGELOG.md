@@ -6,12 +6,16 @@ are named by their program and their date, and the manifest then read 0.1.0.
 
 ## 0.8.10, 2026-12-27: what a call stores for its text is bounded
 
-- What one call stores for its text is bounded: a label and an output tag each
-  count 128 bytes a mention beside their own and 128 more once for each
-  different name of the call; a basket name and a certificate's field each
-  count 256; all inside the call's 64 KiB.
-- A payment with more outputs for one wallet than one call's text allows is
-  presented in several calls; each output is credited once.
+- What one call stores for its text is bounded: all the text of one call at
+  64 KiB and 256 bytes more for each output the call names; a label and an
+  output tag each count 128 bytes a mention beside their own and 128 more once
+  for each different name of the call; a basket name and a certificate's field
+  each count 256.
+- An output's own fields within 256 bytes take nothing from the call's 64 KiB:
+  an action and a payment are served whatever their count of outputs.
+- A payment whose outputs' own fields are longer than that, and together over
+  the call's bound, is presented in several calls; each output is credited
+  once.
 - A call inside the bounds meets what it met before.
 
 ## 0.8.9, 2026-12-27: a pass's reads and a call's text are bounded

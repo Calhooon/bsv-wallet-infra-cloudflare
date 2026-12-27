@@ -42,7 +42,9 @@ list limits of 1,000, a caller's BEEF measured before it is parsed (one over
 the parse's budget, 24 MiB of heap, answered `-32602` as too large to process;
 `door::beef_measure`), the text a call stores (a label, an output tag and a
 basket name at 300 bytes each, the wallet interface's own bound; all the text
-of one call at 64 KiB, where a label and an output tag each count 128 bytes a
+of one call at 64 KiB and 256 bytes more for each output the call names, so an
+output's own fields within 256 bytes take nothing from the 64 KiB, however many
+outputs there are; a label and an output tag each count 128 bytes a
 mention beside their own and 128 more once for each different name of the call,
 and a basket name, once however many outputs name it, and a certificate's field
 each count 256; a call over either refused whole, `-32602`,
