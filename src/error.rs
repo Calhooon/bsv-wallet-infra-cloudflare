@@ -22,6 +22,9 @@ pub enum Error {
         message: String,
         data: serde_json::Value,
     },
+    /// The store is at its ceiling and the call would add to it
+    /// (`crate::door::ceiling`).
+    StoreFull,
 }
 
 impl fmt::Display for Error {
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
                 write!(f, "{}", crate::door::payment::description(*size, *budget))
             }
             Error::Refused { message, .. } => write!(f, "Validation error: {}", message),
+            Error::StoreFull => f.write_str(crate::door::ceiling::DESCRIPTION),
         }
     }
 }
@@ -166,6 +170,7 @@ mod tests {
                     (-32602, crate::door::payment::description(*size, *budget))
                 }
                 Error::Refused { message, .. } => (-32602, message.clone()),
+                Error::StoreFull => (-32004, crate::door::ceiling::DESCRIPTION.to_string()),
             };
             assert_eq!(code, expected_code, "wrong code for {:?}", error);
         }
@@ -207,6 +212,7 @@ mod tests {
                     crate::door::payment::description(*size, *budget)
                 }
                 Error::Refused { message, .. } => message.clone(),
+                Error::StoreFull => crate::door::ceiling::DESCRIPTION.to_string(),
             })
             .collect();
 

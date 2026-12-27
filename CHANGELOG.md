@@ -4,6 +4,16 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.12, 2026-12-27: the store has a ceiling; a result's size is read whole
+
+- **The store has a ceiling**, a setting of the deployment: when the database
+  is at or over it, a caller with no wallet yet, a claim of outputs on a
+  transaction the wallet does not hold, and a certificate are refused with
+  `ERR_STORE_FULL` and nothing of them is stored. Payments to a wallet,
+  spending, and an existing wallet's reads are served at any size.
+- A database result's size is read as a 64-bit number.
+- Below the ceiling, and where none is set, a caller meets what it met before.
+
 ## 0.8.11, 2026-12-27: amounts are held to the supply and their sums are checked
 
 - An amount is a whole number. An amount of satoshis in a call, and the total

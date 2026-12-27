@@ -9,11 +9,13 @@
 //! bytes are read no further than the payment figure, the setting
 //! `MAX_PAYMENT_BYTES` (614,400 bytes, 600 KiB, by default; `payment`). The text
 //! a call stores is bounded before anything is written (`text`), and so are its
-//! amounts (`amounts`).
+//! amounts (`amounts`). A store at its ceiling, where the deployment sets one,
+//! takes on no more (`ceiling`).
 
 pub mod amounts;
 pub mod beef_measure;
 pub mod bounds;
+pub mod ceiling;
 pub mod errors;
 pub mod inflight;
 pub mod payment;

@@ -9,7 +9,9 @@ pub mod chunks;
 use crate::error::{Error, Result};
 use serde::de::DeserializeOwned;
 use serde_wasm_bindgen;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use worker::worker_sys::D1Result;
 use worker::{D1Database, D1PreparedStatement};
 
 // =============================================================================
@@ -165,6 +167,26 @@ impl Query {
             .map_err(|e| Error::DatabaseError(e.to_string()))
     }
 
+    /// [`Self::fetch_optional`], and beside the row the database's size in
+    /// bytes as the same result carries it ([`size_of`]).
+    pub async fn fetch_optional_sized<T: DeserializeOwned>(
+        self,
+        db: &D1Database,
+    ) -> Result<(Option<T>, Option<u64>)> {
+        let stmt = self.prepare(db)?;
+        let ran = stmt.inner().all().map_err(database_error)?;
+        let result = JsFuture::from(ran).await.map_err(database_error)?;
+        let result: &D1Result = result.unchecked_ref();
+        let row = match result.results().map_err(database_error)? {
+            Some(rows) if rows.length() > 0 => Some(
+                serde_wasm_bindgen::from_value(rows.get(0))
+                    .map_err(|e| Error::DatabaseError(worker::Error::from(e).to_string()))?,
+            ),
+            _ => None,
+        };
+        Ok((row, size_of(result)))
+    }
+
     /// Execute and return the first row (error if none).
     pub async fn fetch_one<T: DeserializeOwned>(self, db: &D1Database) -> Result<T> {
         self.fetch_optional(db)
@@ -175,17 +197,9 @@ impl Query {
     /// Execute (INSERT/UPDATE/DELETE) and return metadata.
     pub async fn execute(self, db: &D1Database) -> Result<ExecMeta> {
         let stmt = self.prepare(db)?;
-        let result = stmt
-            .run()
-            .await
-            .map_err(|e| Error::DatabaseError(e.to_string()))?;
-        let meta = result
-            .meta()
-            .map_err(|e| Error::DatabaseError(e.to_string()))?;
-        Ok(ExecMeta {
-            last_row_id: meta.as_ref().and_then(|m| m.last_row_id).unwrap_or(0),
-            changes: meta.as_ref().and_then(|m| m.changes).unwrap_or(0),
-        })
+        let ran = stmt.inner().run().map_err(database_error)?;
+        let result = JsFuture::from(ran).await.map_err(database_error)?;
+        ExecMeta::of(result.unchecked_ref())
     }
 
     /// Execute and return a scalar value from the first column of the first row.
@@ -218,9 +232,66 @@ impl Query {
 // Execution Metadata
 // =============================================================================
 
+/// What a write's result says of itself: these two figures of the result's
+/// `meta`, and no other. The database's size, which stands beside them, is no
+/// part of a write's answer: whatever it is, the write is answered.
 pub struct ExecMeta {
     pub last_row_id: i64,
     pub changes: usize,
+}
+
+impl ExecMeta {
+    /// Read from the result as the binding gives it. (`worker`'s own reading,
+    /// `D1Result::meta`, takes every figure of the `meta`, the size among
+    /// them, each in a type of its own.)
+    pub fn of(result: &D1Result) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Meta {
+            changes: Option<usize>,
+            last_row_id: Option<i64>,
+        }
+        let Ok(meta) = result.meta() else {
+            return Ok(Self {
+                last_row_id: 0,
+                changes: 0,
+            });
+        };
+        let meta: Meta = serde_wasm_bindgen::from_value(meta.into())
+            .map_err(|e| Error::DatabaseError(worker::Error::from(e).to_string()))?;
+        Ok(Self {
+            last_row_id: meta.last_row_id.unwrap_or(0),
+            changes: meta.changes.unwrap_or(0),
+        })
+    }
+}
+
+/// The database's size in bytes after the statement, as its result carries it
+/// (`meta.size_after`): read as a 64-bit number, whole to 2^53. `None` where
+/// the result carries none, or something that is not a number.
+pub fn size_of(result: &D1Result) -> Option<u64> {
+    let meta = result.meta().ok()?;
+    let size = js_sys::Reflect::get(&meta, &JsValue::from_str("size_after"))
+        .ok()?
+        .as_f64()?;
+    (size.is_finite() && size >= 0.0).then_some(size as u64)
+}
+
+/// A database error in the words `worker` gives it: one the binding names
+/// (`D1...`) by its cause, any other as it stands.
+pub(crate) fn database_error(thrown: JsValue) -> Error {
+    #[derive(Debug)]
+    struct D1Error {
+        #[allow(dead_code)] // read by its `Debug`
+        cause: JsValue,
+    }
+    let named = thrown
+        .dyn_ref::<js_sys::Error>()
+        .filter(|e| String::from(e.message()).starts_with("D1"))
+        .map(|e| D1Error { cause: e.cause() });
+    Error::DatabaseError(match named {
+        Some(e) => format!("D1: {e:#?}"),
+        None => worker::Error::from(thrown).to_string(),
+    })
 }
 
 // =============================================================================

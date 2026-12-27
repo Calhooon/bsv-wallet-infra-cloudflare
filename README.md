@@ -6,7 +6,7 @@ identity authentication.
 
 ## Version and architecture
 
-The crate is `bsv-wallet-infra-cloudflare` 0.8.11 in [Cargo.toml](Cargo.toml),
+The crate is `bsv-wallet-infra-cloudflare` 0.8.12 in [Cargo.toml](Cargo.toml),
 with **bsv-rs 0.9.15** (the caret) and **bsv-middleware-cloudflare =0.8.1**
 (core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. A version
 is released when its tag is pushed (see Releases below).
@@ -151,6 +151,36 @@ or, for an answer not read past the bound,
 The BRC-31 handshake is answered by the middleware; an authenticated request to any other path is a 404. The
 cron trigger in [wrangler.toml](wrangler.toml) (`*/5 * * * *`) runs the monitor.
 
+### The store's ceiling
+
+`STORE_CEILING_BYTES`, a var in bytes, names the size of the database at which
+the store takes on no more. **Unset, there is no ceiling**; a value that is not
+a positive whole number names none either, and the log says so once for each
+isolate. The size is read in each call, from the result of the lookup of the
+call's user; where it cannot be read the store is not taken to be full
+(`door::ceiling`).
+
+At or over the ceiling these are refused, and nothing of them is stored:
+
+- every call that looks up its user, a read among them, of a caller with no
+  wallet here yet;
+- a claim that only adds: an `internalizeAction` whose outputs are basket
+  insertions, none a wallet payment, of a transaction the wallet does not hold;
+- a certificate (`insertCertificate`, `insertCertificateAuth`).
+
+```json
+{"code": -32004,
+ "message": "This store is full: it takes no new wallet, basket insertion or certificate now. Wallets it holds receive and spend as before.",
+ "data": {"code": "ERR_STORE_FULL"}}
+```
+
+A wallet the store holds is served at any size: a payment to it, a call that
+carries a payment beside a claim (served whole), a claim on a transaction it
+already holds, `createAction`, `processAction`, status notes, aborts,
+relinquishes, reservations and every read. The monitor runs at any size. A
+payment refused to a caller with no wallet here is judged by no one: keep it,
+and present the same payment again.
+
 ## What a refusal of a payment means
 
 `internalizeAction` refuses a payment, inline or at rest, with `-32602`; a
@@ -168,7 +198,9 @@ credited, the caller keeps it.
 | none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, or it carries one the payment does not rest on: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
 
-A payment past the byte figure is `ERR_PAYMENT_SIZE`, told above. The messages
+A payment past the byte figure is `ERR_PAYMENT_SIZE`, and a store at its
+ceiling answers a caller with no wallet yet `ERR_STORE_FULL` (`-32004`), both
+told above. The messages
 in the table of [tests/refusal_messages.rs](tests/refusal_messages.rs) are
 pinned: each is part of the wire, and changes only with that table and a
 changelog line. The middle column is held by
@@ -192,7 +224,9 @@ where nothing else refuses it or stops its judgment, it is answered
 in read it differently and `beforeGenesis` where they do not. The code also
 reads
 `ARCADE_URL`, `WOC_API_KEY`, `ARCADE_CALLBACK_TOKEN`, `MONITOR_TRIGGER_KEY` and
-`SERVER_PRIVATE_KEY` when they are set as secrets.
+`SERVER_PRIVATE_KEY` when they are set as secrets, and the vars
+`MAX_PAYMENT_BYTES` and `STORE_CEILING_BYTES` (the store's ceiling, in bytes;
+unset, there is none) when they are set.
 
 The JSON-RPC `migrate` writes nothing: it answers the stored chain, as the
 reference ignores it. The operator initializes the `settings` row once, after

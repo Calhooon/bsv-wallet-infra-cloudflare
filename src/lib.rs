@@ -73,6 +73,28 @@ pub(crate) fn payment_budget(env: &Env) -> u64 {
     setting.figure
 }
 
+/// Set once a malformed `STORE_CEILING_BYTES` has been named in the log.
+static CEILING_SETTING_SAID: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The database's size at which the store takes on no more (`door::ceiling`):
+/// the var `STORE_CEILING_BYTES`, written as a text or as a number. Unset,
+/// there is no ceiling; a value that names none is said in the log once.
+fn store_ceiling(env: &Env) -> Option<u64> {
+    let value = js_sys::Reflect::get(env, &door::ceiling::SETTING.into())
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_null())
+        .map(|v| {
+            v.as_string()
+                .or_else(|| v.as_f64().map(|n| n.to_string()))
+                .unwrap_or_else(|| "not a number".to_string())
+        });
+    door::ceiling::ceiling_from(value.as_deref()).unwrap_or_else(|said| {
+        door::ceiling::log_once(&CEILING_SETTING_SAID, || said);
+        None
+    })
+}
+
 /// ChainTracker for the monitor: ChainTracks (CHAINTRACKS_URL) with WoC fallback.
 fn build_monitor_headers(env: &Env) -> crate::services::chaintracker::HeaderProvider {
     let chaintracks_url = env
@@ -685,7 +707,8 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
     let mut storage = StorageD1::new(&db, &blobs, &provider)
         .with_beef_verification(beef_mode, &header_provider)
         .with_internalize_zero_conf(internalize_zero_conf)
-        .with_payment_budget(budget);
+        .with_payment_budget(budget)
+        .with_ceiling(store_ceiling(&env));
     if let Some(at_rest) = at_rest.as_ref() {
         storage = storage.with_beef_at_rest(at_rest);
     }

@@ -23,7 +23,7 @@ use worker::*;
 
 use crate::broadcast_at_rest::{post_stored, R2Stored, StreamBroadcast};
 use crate::d1::batch::BatchCollector;
-use crate::d1::{QVal, Query};
+use crate::d1::{ExecMeta, QVal, Query};
 use crate::services::chaintracker::HeaderService;
 use crate::services::{BroadcastService, ProofService, SpentStatus};
 
@@ -1988,7 +1988,12 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
             .await
             .map_err(|e| Error::from(e.to_string()))?;
         let failed = match written.last() {
-            Some(r) => r.meta()?.and_then(|m| m.changes).unwrap_or(0) > 0,
+            Some(r) => {
+                ExecMeta::of(r)
+                    .map_err(|e| Error::from(e.to_string()))?
+                    .changes
+                    > 0
+            }
             None => false,
         };
         if !failed {

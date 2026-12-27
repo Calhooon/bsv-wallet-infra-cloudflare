@@ -26,13 +26,18 @@ pub fn public_parts(e: &Error) -> (i32, String) {
             (INVALID_PARAMS, super::payment::description(*size, *budget))
         }
         Error::Refused { message, .. } => (INVALID_PARAMS, message.clone()),
+        Error::StoreFull => (
+            super::ceiling::STORE_FULL,
+            super::ceiling::DESCRIPTION.to_string(),
+        ),
     }
 }
 
 /// The JSON-RPC error answer of the call `id` failing with `e`; a collapsed
 /// fault is logged with its own text. A payment over the budget carries
 /// `data`: the code `ERR_PAYMENT_SIZE`, the `budget` and the `size` where known;
-/// a `Refused` refusal carries its own `data`.
+/// a `Refused` refusal carries its own `data`; a full store's carries the code
+/// `ERR_STORE_FULL`.
 pub fn rpc_error(id: Value, e: &Error) -> Value {
     #[cfg(target_arch = "wasm32")]
     if matches!(e, Error::DatabaseError(_) | Error::InternalError(_)) {
@@ -45,6 +50,9 @@ pub fn rpc_error(id: Value, e: &Error) -> Value {
     }
     if let Error::Refused { data, .. } = e {
         answer.error.data = Some(data.clone());
+    }
+    if let Error::StoreFull = e {
+        answer.error.data = Some(serde_json::json!({ "code": super::ceiling::CODE }));
     }
     answer.error.parameter = parameter_of(e);
     serde_json::to_value(answer).unwrap_or(Value::Null)
@@ -120,6 +128,22 @@ mod tests {
                     "name": "WERR_INVALID_PARAMETER",
                 },
                 "id": 4,
+            })
+        );
+    }
+
+    #[test]
+    fn a_full_store_is_minus_32004_with_its_code() {
+        assert_eq!(
+            rpc_error(json!(5), &Error::StoreFull),
+            json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32004,
+                    "message": crate::door::ceiling::DESCRIPTION,
+                    "data": { "code": "ERR_STORE_FULL" },
+                },
+                "id": 5,
             })
         );
     }
