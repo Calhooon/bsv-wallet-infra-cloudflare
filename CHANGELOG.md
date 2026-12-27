@@ -33,14 +33,15 @@ shape changes.
 - **`processAction`** with `sendWith` queues a transaction for a caller whose
   own action of it stands. One the caller has aborted stays aborted while
   another user holds it, and is not queued by that caller.
-- **A send the broadcaster takes**, by `processAction`, by `internalizeAction`
-  over a waiting request or by the monitor, marks the transaction's inputs
-  spent in the rows of each user who holds it. The monitor's take puts each
+- **A send a node is known to hold**, by `processAction`, by
+  `internalizeAction` over a waiting request or by the monitor, marks the
+  transaction's inputs spent in the rows of each user who holds it. The monitor's take puts each
   row that waited on the send in flight.
 - **`internalizeAction`**, with no proof, of a transaction the caller holds
-  unsent and another user holds too, queues it for the monitor's send.
-- **`internalizeAction`** of a payment presented again, with no broadcast
-  request standing, offers the caller's own outputs when the send is taken.
+  unsent and another user holds too, sends it, and queues it for the monitor's
+  send where it gets no verdict and the network is not known to hold it.
+- **`internalizeAction`** of a payment presented again offers the caller's own
+  outputs, and no other user's, when the network is known to hold it.
 - **`createAction`** and **`listOutputs`**: the BEEF answered for a coin is the
   one the caller's own transaction or request keeps; from any other it carries
   what the coin's transaction rests on and nothing else.
@@ -71,6 +72,7 @@ shape changes.
   row alone.
 - `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have
   their rows.
+
 ## 0.8.8, 2026-12-27: the monitor's send ends inside its period
 
 - **The monitor's send starts no request once 90 seconds of its task have
