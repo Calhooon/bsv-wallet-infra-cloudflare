@@ -849,6 +849,8 @@ try {
   await check('mk8 a refused payment that spends the caller\'s own coin, any write that would free the coin erring: the refusal is answered, the coin was never marked, nothing of the payment stored; taken when presented again, the coin is spent by it', async () => {
     markArcade = 'invalid'; markWoc = 'unknown'
     const me = (await marks.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(callerKey.toPublicKey().toString()).first()).user_id
+    // The caller's own coin, in its default basket: no call has made that basket yet.
+    await marks.exec("INSERT INTO output_baskets (user_id, name) VALUES (?, 'default')", me)
     const myBasket = (await marks.db.prepare("SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = 'default'").bind(me).first()).basket_id
     const parent = raw(Buffer.alloc(32, 281), 0x51, 281)
     roots.set(810281, display(hash(parent)))
