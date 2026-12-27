@@ -637,12 +637,51 @@ fn send_may_start(started_ms: i64, now_ms: i64) -> bool {
     now_ms - started_ms < SEND_WAITING_BUDGET_MS
 }
 
+/// The waiting requests of a pass, in the order they are sent: two lines,
+/// one send from each in turn. The new line holds the requests with at most
+/// one attempt, the oldest made first; the other holds the rest, the one
+/// touched longest ago first. Of the two requests of a turn the one touched
+/// longer ago goes first, so a pass of a single send serves both lines too.
+/// Where one line ends the other takes every turn. The `LIMIT` is over both
+/// lines together, and the blobs are read for its rows alone.
+///
+/// Every send that does not end in a take adds an attempt and stamps
+/// `updated_at`, and half a pass's sends at least are the second line's: with
+/// N requests in it and s sends a pass, two or more, each is sent within
+/// N / (s / 2) passes, s / 2 rounded down and the whole rounded up.
+const WAITING_SQL: &str = "SELECT r.proven_tx_req_id, r.txid, r.status, r.attempts, \
+     hex(r.raw_tx) AS raw_tx, r.batch, hex(r.input_beef) AS input_beef \
+     FROM (SELECT proven_tx_req_id, attempts, updated_at, ROW_NUMBER() OVER (\
+             PARTITION BY attempts > 1 \
+             ORDER BY CASE WHEN attempts > 1 THEN updated_at ELSE created_at END, \
+                      proven_tx_req_id) AS turn \
+           FROM proven_tx_reqs WHERE status IN ('unsent', 'sending') \
+           ORDER BY turn, updated_at, attempts LIMIT 100) w \
+     JOIN proven_tx_reqs r ON r.proven_tx_req_id = w.proven_tx_req_id \
+     ORDER BY w.turn, w.updated_at, w.attempts";
+
+/// The attempt and the time of a request whose turn came and which had
+/// nothing to post. Binds: updated_at, proven_tx_req_id.
+const TURN_TAKEN_SQL: &str =
+    "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?";
+
+async fn turn_taken(db: &D1Database, req_id: i64) {
+    if let Err(e) = Query::new(TURN_TAKEN_SQL)
+        .bind(Utc::now().to_rfc3339())
+        .bind(req_id)
+        .execute(db)
+        .await
+    {
+        console_error!("send_waiting: req {}: its turn not written: {}", req_id, e);
+    }
+}
+
 /// A request is taken, and what its transaction's rows held is freed, only
 /// when a node is known to hold it (`services::held_by_a_node`); after any
 /// other answer the request waits for the next pass. The second source is
 /// asked at most once a request sent, so at most 100 times a pass (the
-/// `LIMIT` below). No send starts once `SEND_WAITING_BUDGET_MS` has gone: a
-/// request not reached is left as it is for the next pass.
+/// `LIMIT` of `WAITING_SQL`). No send starts once `SEND_WAITING_BUDGET_MS`
+/// has gone: a request not reached is left as it is for the next pass.
 async fn send_waiting<
     B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
     P: ProofService,
@@ -654,21 +693,10 @@ async fn send_waiting<
 ) -> Result<(u32, u32, Vec<String>)> {
     let started_ms = crate::node_word::now_ms();
 
-    // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
-    // accrue attempts and sink, so a wall of stuck rows can no longer
-    // permanently occupy the LIMIT-100 window and starve fresh sends
-    // (including the escalation's Rebroadcast → 'unsent' handoff).
-    let rows: Vec<UnsentTxRow> = Query::new(
-        "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx, \
-         batch, hex(input_beef) as input_beef \
-         FROM proven_tx_reqs \
-         WHERE status IN ('unsent', 'sending') \
-         ORDER BY attempts ASC, created_at ASC \
-         LIMIT 100",
-    )
-    .fetch_all(db)
-    .await
-    .map_err(|e| Error::from(e.to_string()))?;
+    let rows: Vec<UnsentTxRow> = Query::new(WAITING_SQL)
+        .fetch_all(db)
+        .await
+        .map_err(|e| Error::from(e.to_string()))?;
 
     let mut sent = 0u32;
     let mut errors = 0u32;
@@ -679,11 +707,14 @@ async fn send_waiting<
             break;
         }
 
+        let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
         let txid = match &row.txid {
             Some(t) if !t.is_empty() => t.clone(),
-            _ => continue,
+            _ => {
+                turn_taken(db, req_id).await;
+                continue;
+            }
         };
-        let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
         let attempts = row.attempts.unwrap_or(0.0) as i64;
 
         // Broadcast the SUBJECT TX with its ancestry: stored input_beef is
@@ -711,8 +742,9 @@ async fn send_waiting<
                 match post_stored(&stored, broadcast, &txid).await {
                     Ok(posted) => posted,
                     Err(e) => {
-                        // The store did not answer: the row waits for the
-                        // next cycle as it is (no attempt counted).
+                        // The store did not answer: the row waits for its
+                        // next turn.
+                        turn_taken(db, req_id).await;
                         error_msgs.push(format!("{}: the stored BEEF: {}", txid, e));
                         continue;
                     }
@@ -766,22 +798,14 @@ async fn send_waiting<
                 } else if let Some(raw_hex) = raw_tx_hex {
                     broadcast.broadcast_raw_tx(raw_hex).await
                 } else {
-                    // Nothing broadcastable (no raw_tx). Bump attempts so the row
-                    // sinks in the ordering instead of clogging the window forever
-                    // (review M-C), and surface it — this state should not exist.
+                    // Nothing broadcastable (no raw_tx). The row waits for its next
+                    // turn like any other; surface it — this state should not exist.
                     console_error!(
                         "send_waiting: req {} for {} has no raw_tx — cannot broadcast (attempts+1)",
                         req_id,
                         txid
                     );
-                    let now = Utc::now().to_rfc3339();
-                    let _ = Query::new(
-                "UPDATE proven_tx_reqs SET attempts = attempts + 1, updated_at = ? WHERE proven_tx_req_id = ?",
-            )
-            .bind(now.as_str())
-            .bind(req_id)
-            .execute(db)
-            .await;
+                    turn_taken(db, req_id).await;
                     continue;
                 }
             }
@@ -4460,12 +4484,7 @@ mod tests {
 
     #[test]
     fn test_send_waiting_query_targets_correct_statuses() {
-        let sql = "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx, \
-                   batch, hex(input_beef) as input_beef \
-                   FROM proven_tx_reqs \
-                   WHERE status IN ('unsent', 'sending') \
-                   ORDER BY created_at ASC \
-                   LIMIT 100";
+        let sql = WAITING_SQL;
         assert!(sql.contains("'unsent'"));
         assert!(sql.contains("'sending'"));
         assert!(!sql.contains("'unmined'"));
@@ -4473,7 +4492,105 @@ mod tests {
         assert!(!sql.contains("'unconfirmed'"));
         assert!(!sql.contains("'callback'"));
         assert!(!sql.contains("'unprocessed'"));
-        assert!(sql.contains("ORDER BY created_at ASC"));
+        assert!(sql.contains("LIMIT 100"));
+    }
+
+    /// Waiting requests in the store's own tables, their times on a count.
+    struct Waiting(rusqlite::Connection, i64);
+
+    impl Waiting {
+        fn new() -> Self {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .unwrap();
+            Self(conn, 0)
+        }
+
+        fn now(&mut self) -> String {
+            self.1 += 1;
+            format!("2026-01-01T00:00:00.{:09}+00:00", self.1)
+        }
+
+        fn make(&mut self, attempts: i64) -> i64 {
+            let now = self.now();
+            self.0
+                .execute(
+                    "INSERT INTO proven_tx_reqs (txid, raw_tx, status, attempts, created_at, updated_at) \
+                     VALUES (?1, x'00', 'unsent', ?2, ?1, ?1)",
+                    rusqlite::params![now, attempts],
+                )
+                .unwrap();
+            self.0.last_insert_rowid()
+        }
+
+        fn order(&self) -> Vec<i64> {
+            let mut read = self.0.prepare(WAITING_SQL).unwrap();
+            let ids = read.query_map([], |r| r.get(0)).unwrap();
+            ids.map(|id| id.unwrap()).collect()
+        }
+
+        /// A pass of `sends` sends, none ending in a take.
+        fn pass(&mut self, sends: usize) -> Vec<i64> {
+            let sent: Vec<i64> = self.order().into_iter().take(sends).collect();
+            for id in &sent {
+                let now = self.now();
+                self.0
+                    .execute(TURN_TAKEN_SQL, rusqlite::params![now, id])
+                    .unwrap();
+            }
+            sent
+        }
+    }
+
+    #[test]
+    fn the_sends_of_a_pass_alternate_between_the_new_requests_and_the_one_tried_longest_ago() {
+        let mut w = Waiting::new();
+        let rest: Vec<i64> = [9, 2, 5].map(|attempts| w.make(attempts)).to_vec();
+        let new: Vec<i64> = [1, 0].map(|attempts| w.make(attempts)).to_vec();
+        assert_eq!(w.order(), [rest[0], new[0], rest[1], new[1], rest[2]]);
+        // One line alone takes every turn, and a pass reads at most 100.
+        let mut one = Waiting::new();
+        let new: Vec<i64> = (0..120).map(|_| one.make(0)).collect();
+        assert_eq!(one.order(), new[..100]);
+    }
+
+    #[test]
+    fn every_waiting_request_is_sent_within_its_bound_while_more_arrive_than_a_pass_sends() {
+        for sends in 1..=6usize {
+            let mut w = Waiting::new();
+            let mut unsent: Vec<i64> = (0..12).map(|i| w.make(2 + i % 3)).collect();
+            // Half a pass's sends, rounded down, are the second line's; a
+            // pass of one send serves the request touched longest ago.
+            let bound = 12usize.div_ceil((sends / 2).max(1));
+            for _ in 0..bound {
+                for _ in 0..=sends {
+                    w.make(0);
+                }
+                let sent = w.pass(sends);
+                unsent.retain(|id| !sent.contains(id));
+            }
+            assert!(unsent.is_empty(), "{sends} sends a pass: {unsent:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_request_is_sent_within_its_bound_behind_the_new_ones_before_it() {
+        for sends in 2..=6usize {
+            for ahead in 0..=5usize {
+                let mut w = Waiting::new();
+                for _ in 0..40 {
+                    w.make(3);
+                }
+                for _ in 0..ahead {
+                    w.make(0);
+                }
+                let mine = w.make(0);
+                // Each one ahead is sent at most twice from the new line.
+                let bound = 2 * ahead / (sends / 2) + 1;
+                let sent = (0..bound).any(|_| w.pass(sends).contains(&mine));
+                assert!(sent, "{sends} sends a pass, {ahead} ahead");
+            }
+        }
     }
 
     #[test]

@@ -9,6 +9,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - **The monitor's send starts no request once 90 seconds of its task have
   gone**, and finishes the one it has begun; requests it did not reach wait
   for the next pass as they are, and every pass runs its other tasks.
+- Its sends alternate between the requests it has not yet sent again and the
+  request it tried longest ago, so every waiting request is reached in turn.
 - A caller meets what it met before: a send not yet taken is sent again by a
   later pass.
 
