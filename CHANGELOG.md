@@ -4,28 +4,25 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.7, 2026-12-27: what a caller's word moves of a transaction two users hold
+## 0.8.7, 2026-12-27: each call acts on, and answers of, the caller's own rows
 
 One transaction may be held by several users of a server: its maker, a
-payee, a co-signer. A call moves its caller's own rows. Evidence of the
-transaction moves every holder's row alike. The broadcast request the
-holders share follows the rules below. No migration; no wire shape changes.
+payee, a second maker. A call moves its caller's own rows. A checked proof
+of the transaction moves every holder's row alike. No migration; no wire
+shape changes.
 
 ### What each method answers
 
-- **`abortAction`** ends the caller's own action and frees its inputs. Once
-  the transaction's bytes have left the caller's hands the call is refused,
-  `-32602`, with nothing written, in the words of every abort of a
-  transaction that was sent: "Cannot abort: transaction {txid} is already
-  known on the network". A broadcaster's refusal of a send changes nothing of
-  this.
-- **What a maker meets after that refusal**: the action stays listed as it is
-  and its inputs stay held until evidence ends it. The transaction's proof
-  completes it; the monitor's finding that another transaction the network
-  knows spent one of its inputs fails it and offers its inputs again.
-- **`abortAction`** leaves the other holders' rows as they are. The broadcast
-  request ends with the last holder; a send the caller had queued is taken
-  back with the caller's action.
+- **`abortAction`** ends the caller's own action and frees its inputs. It
+  moves no other user's row.
+- **`abortAction`** of a transaction that another user of the server holds,
+  in a row that has not ended, is refused `-32602` with nothing written, in
+  the words of an abort of a transaction the network knows: "Cannot abort:
+  transaction {txid} is already known on the network". The action then ends
+  by the transaction's proof, which completes it. This holds for each of two
+  makers of one transaction.
+- **`abortAction`** while no other user holds the transaction is granted and
+  frees its inputs as before.
 - **`processAction`** takes a signed transaction that spends the inputs of its
   own action, each once, and no other. Any other is refused, `-32602`, "rawTx
   inputs not equal to the inputs of the action.", with nothing written, and
@@ -36,9 +33,10 @@ holders share follows the rules below. No migration; no wire shape changes.
 - **`processAction`** with `sendWith` queues a transaction for a caller whose
   own action of it stands. One the caller has aborted stays aborted while
   another user holds it, and is not queued by that caller.
-- **A send the broadcaster takes**, by `processAction`, `internalizeAction` or
-  the monitor, marks the transaction's inputs spent in the rows of each user
-  who holds it, and puts each row that waited on the send in flight.
+- **A send the broadcaster takes**, by `processAction`, by `internalizeAction`
+  over a waiting request or by the monitor, marks the transaction's inputs
+  spent in the rows of each user who holds it. The monitor's take puts each
+  row that waited on the send in flight.
 - **`internalizeAction`**, with no proof, of a transaction the caller holds
   unsent and another user holds too, queues it for the monitor's send.
 - **`internalizeAction`** of a payment presented again, with no broadcast
@@ -55,17 +53,24 @@ holders share follows the rules below. No migration; no wire shape changes.
   attempt only on a request no other user holds.
 - **The monitor's send** takes waiting requests by their attempts, then by the
   place each took when it was queued: the time, and 3 seconds more for each
-  other request of the same user's that waited. One user's many leave room in
-  each pass of 100 for each other user, and a request that waits comes up in
-  its turn. What is answered does not change.
+  other request of the same user's that waited. What is answered does not
+  change.
+- **The monitor's proof pass** also reads a request that waits (`nosend`,
+  `unsent`, `unprocessed`) while its transaction's maker cannot abort it: it
+  asks for that transaction's own proof, by its id, once the second source
+  says it is mined, and for nothing else. Its load: one read of the waiting
+  requests and one status request more a pass, and one proof request for each
+  such transaction that is mined, in the room the pass's 50 rows leave after
+  the requests in flight.
 
 ### Tests
 
 - `tests/worker_two_users.mjs`: two users of one store, through the compiled
-  Worker; each property above. Its table holds every state of a transaction
-  two users hold, or one alone, with every call that touches it, and after
-  each call: a word moved its own user's rows, a broadcaster's refusal ended
-  nothing and freed nothing, and no coin reads free by another's call.
+  Worker; each property above. Its table holds the states of a transaction
+  two users hold, or one alone, with each call that touches it, and a maker's
+  abort beside another user's call in each order the two can take.
+- `src/monitor.rs`: the proof pass's read; the mark at a take reads the
+  holders' own coins by the per-user index.
 - `src/storage/relinquish_rows.rs`: a certificate id finds the caller's own
   row alone.
 - `tests/worker_tracker_rule.mjs`, `s17`: both inputs of its action have

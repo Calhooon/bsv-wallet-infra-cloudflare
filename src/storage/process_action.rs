@@ -684,10 +684,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .await?;
             } else {
                 // While another user holds it too, the request moves only
-                // forward, from one that waits on nobody's send, and counts
-                // no attempt of the caller's.
+                // forward, from one that waits on nobody's send or, for a
+                // queued send, from one whose send is not yet answered, and
+                // counts no attempt of the caller's.
                 Query::new(format!(
-                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + ({CALLER_ALONE}), updated_at = ? WHERE proven_tx_req_id = ? AND (status IN ('nosend', 'invalid', 'doubleSpend') OR {CALLER_ALONE})"
+                    "UPDATE proven_tx_reqs SET status = ?, raw_tx = ?, input_beef = CASE WHEN ? THEN input_beef ELSE ? END, notify = CASE WHEN ? THEN notify ELSE ? END, attempts = attempts + ({CALLER_ALONE}), updated_at = ? WHERE proven_tx_req_id = ? AND (status IN ('nosend', 'invalid', 'doubleSpend') OR (status = 'unprocessed' AND ? = 'unsent') OR {CALLER_ALONE})"
                 ))
                 .bind(req_status)
                 .bind(raw_tx)
@@ -698,6 +699,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(user_id)
                 .bind(now)
                 .bind(req_id)
+                .bind(req_status)
                 .bind(user_id)
                 .execute(self.db)
                 .await?;

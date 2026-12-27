@@ -91,8 +91,7 @@ pub(crate) const TAKEN_MARK_OWN_INPUT_SQL: &str = "UPDATE outputs SET spendable 
              WHERE t.txid = ? AND t.user_id = outputs.user_id), \
         updated_at = ? \
      WHERE txid = ? AND vout = ? AND spendable = 1 AND spent_by IS NULL \
-       AND EXISTS (SELECT 1 FROM transactions t \
-             WHERE t.txid = ? AND t.user_id = outputs.user_id)";
+       AND user_id IN (SELECT t.user_id FROM transactions t WHERE t.txid = ?)";
 
 /// Adds to a take's `batch` the mark of each input of the taken transaction
 /// (`TAKEN_MARK_OWN_INPUT_SQL`).
@@ -216,6 +215,30 @@ pub(crate) fn attempt_counts_now(current_tip: Option<u32>, last_counted_tip: Opt
         // of absence.
         (Some(cur), Some(last)) => cur > last,
     }
+}
+
+/// The statuses of a broadcast request that waits on a send no pass has yet
+/// seen taken. The proof pass reads one of these only for a transaction whose
+/// maker cannot abort it (`ABORT_HELD_FOR_ANOTHER`), and only for the
+/// transaction's own proof.
+const WAITING_REQ_STATUSES: [&str; 3] = ["nosend", "unsent", "unprocessed"];
+
+/// The proof pass's page: the requests in flight first, as many as the page
+/// holds, by attempts and then the newest; then, in what room is left, the
+/// waiting requests of transactions whose maker cannot abort them, in an
+/// order drawn anew each pass, so that each comes up however many wait.
+pub(crate) fn pending_proofs_sql() -> String {
+    format!(
+        "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx \
+         FROM proven_tx_reqs \
+         WHERE status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg') \
+            OR (status IN ('nosend', 'unsent', 'unprocessed') AND {}) \
+         ORDER BY status IN ('nosend', 'unsent', 'unprocessed'), \
+            CASE WHEN status IN ('nosend', 'unsent', 'unprocessed') THEN random() ELSE attempts END ASC, \
+            created_at DESC \
+         LIMIT 50",
+        crate::storage::abort_action::ABORT_HELD_FOR_ANOTHER
+    )
 }
 
 /// Decide the action for one pending req given triage evidence.
@@ -400,7 +423,6 @@ fn parse_tsc_proof_response(text: &str) -> std::result::Result<Option<WocTscProo
 struct PendingProofRow {
     proven_tx_req_id: Option<f64>,
     txid: Option<String>,
-    #[allow(dead_code)]
     status: Option<String>,
     attempts: Option<f64>,
     raw_tx: Option<String>, // hex from hex(raw_tx)
@@ -935,11 +957,7 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
         // budget on zombies. Zombies are handled separately by the
         // `invalidate_stale_unmined` sweep below — pure SQL, no WoC calls,
         // runs before every proof-fetch cycle.
-        "SELECT proven_tx_req_id, txid, status, attempts, hex(raw_tx) as raw_tx \
-         FROM proven_tx_reqs \
-         WHERE status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'sending', 'reorg') \
-         ORDER BY attempts ASC, created_at DESC \
-         LIMIT 50",
+        pending_proofs_sql(),
     )
     .fetch_all(db)
     .await
@@ -949,11 +967,35 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
     let mut checked = 0u32;
     let mut proof_errors: Vec<String> = Vec::new();
 
-    // Collect all valid txids for batch triage
-    let all_txids: Vec<String> = rows
-        .iter()
-        .filter_map(|r| r.txid.as_ref().filter(|t| !t.is_empty()).cloned())
-        .collect();
+    // Collect the valid txids for batch triage: the requests in flight, and
+    // apart from them the waiting ones, which take no part in that triage.
+    let is_waiting = |r: &PendingProofRow| {
+        r.status
+            .as_deref()
+            .is_some_and(|s| WAITING_REQ_STATUSES.contains(&s))
+    };
+    let txids_where = |waiting: bool| -> Vec<String> {
+        rows.iter()
+            .filter(|r| is_waiting(r) == waiting)
+            .filter_map(|r| r.txid.as_ref().filter(|t| !t.is_empty()).cloned())
+            .collect()
+    };
+    let all_txids = txids_where(false);
+    // The waiting transactions the second source says are mined: one status
+    // request more, and only when the page holds a waiting request.
+    let waiting_txids = txids_where(true);
+    let mined_waiting: std::collections::HashSet<String> = if waiting_txids.is_empty() {
+        Default::default()
+    } else {
+        match proof_service.get_status_for_txids(&waiting_txids).await {
+            Ok(statuses) => statuses
+                .into_iter()
+                .filter(|s| s.status == "mined" && s.depth.unwrap_or(0) >= 1)
+                .map(|s| s.txid)
+                .collect(),
+            Err(_) => Default::default(),
+        }
+    };
 
     // Triage: batch status check → per-txid TriageStatus. On provider failure
     // OR suspicious results (0 confirmed of N — WoC sometimes returns all
@@ -1024,7 +1066,18 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
         let req_id = row.proven_tx_req_id.unwrap_or(0.0) as i64;
         let attempts = row.attempts.unwrap_or(0.0) as i64;
 
+        // A waiting request: its own proof once it is mined, and nothing
+        // else of this pass. No attempt is counted, and no input's spender
+        // is asked.
+        let waiting = is_waiting(row);
+        if waiting
+            && !(mined_waiting.contains(&txid)
+                && raw_tx_matches_txid(&row.raw_tx, &txid) != Some(false))
+        {
+            continue;
+        }
         let triage = match &status_map {
+            _ if waiting => TriageStatus::Mined,
             Some(map) => map.get(&txid).cloned().unwrap_or(TriageStatus::Unavailable),
             // Batch triage unavailable: no chain evidence — but still try
             // the proof fetch below (legacy fallback behavior).
@@ -1156,7 +1209,7 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
                 // mined (proof should exist but the proof providers lag —
                 // Go only counts attempts for depth-confirmed txs whose
                 // merkle fetch failed).
-                if counts_as_attempt && triage == TriageStatus::Mined {
+                if counts_as_attempt && triage == TriageStatus::Mined && !waiting {
                     let _ = increment_attempts(db, req_id, attempts).await;
                 }
             }
@@ -5698,6 +5751,160 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    /// Two users' rows of the transactions `t1`..: user 1 its maker, user 2
+    /// another holder where `other` names a status.
+    fn two_holders(conn: &rusqlite::Connection, rows: &[(&str, &str, &str, Option<&str>)]) {
+        conn.execute_batch("INSERT INTO users (user_id, identity_key) VALUES (2, '02bb')")
+            .unwrap();
+        for (i, (txid, request, maker, other)) in rows.iter().enumerate() {
+            let id = 100 + 2 * i as i64;
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, attempts, raw_tx, created_at) VALUES (?1, ?2, ?3, x'00', ?4)",
+                rusqlite::params![txid, request, i as i64, format!("2026-01-01T00:00:{i:02}Z")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid) VALUES (?1, 1, ?2, ?3, 1, 't', ?4)",
+                rusqlite::params![id, maker, format!("m{i}"), txid],
+            )
+            .unwrap();
+            if let Some(other) = other {
+                conn.execute(
+                    "INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid) VALUES (?1, 2, ?2, ?3, 0, 't', ?4)",
+                    rusqlite::params![id + 1, other, format!("o{i}"), txid],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    /// One more waiting request whose maker (user 1) cannot abort it while
+    /// user 2 holds its transaction.
+    fn two_more(conn: &rusqlite::Connection, id: i64, txid: &str) {
+        conn.execute(
+            "INSERT INTO proven_tx_reqs (txid, status, attempts, raw_tx) VALUES (?1, 'nosend', 0, x'00')",
+            rusqlite::params![txid],
+        )
+        .unwrap();
+        for (at, user, status, outgoing) in [(id, 1, "nosend", 1), (id + 1, 2, "unproven", 0)] {
+            conn.execute(
+                "INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid) VALUES (?1, ?2, ?3, ?4, ?5, 't', ?6)",
+                rusqlite::params![at, user, status, format!("w{at}"), outgoing, txid],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_proof_pass_reads_a_waiting_request_only_where_another_user_holds_its_makers_transaction()
+    {
+        let conn = monitor_test_db();
+        two_holders(
+            &conn,
+            &[
+                ("t1", "nosend", "nosend", Some("unproven")),
+                ("t2", "unsent", "sending", Some("sending")),
+                ("t3", "unprocessed", "sending", Some("completed")),
+                // No other holder; another holder whose row has ended; a
+                // maker whose own row has ended.
+                ("t4", "nosend", "nosend", None),
+                ("t5", "unsent", "sending", Some("failed")),
+                ("t6", "nosend", "failed", Some("unproven")),
+                // In flight, whoever holds it.
+                ("t7", "unmined", "unproven", None),
+                ("t8", "sending", "sending", Some("unproven")),
+                // Ended or done: no pass of this kind reads it.
+                ("t9", "invalid", "nosend", Some("unproven")),
+            ],
+        );
+        let read = |conn: &rusqlite::Connection| -> Vec<String> {
+            conn.prepare(&pending_proofs_sql())
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // Those in flight first, by attempts; then the waiting ones, in
+        // any order.
+        let mut page = read(&conn);
+        assert_eq!(page[..2], ["t7", "t8"]);
+        page[2..].sort();
+        assert_eq!(page[2..], ["t1", "t2", "t3"]);
+        // More waiting ones than a page holds: each comes up in some pass.
+        for i in 0..60 {
+            let txid = format!("w{i}");
+            two_more(&conn, 300 + 2 * i, &txid);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.extend(read(&conn));
+        }
+        assert_eq!(seen.len(), 2 + 3 + 60);
+        // A page full of requests in flight holds no waiting one.
+        for i in 0..50 {
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, attempts, raw_tx) VALUES (?1, 'unmined', 9, x'00')",
+                rusqlite::params![format!("f{i}")],
+            )
+            .unwrap();
+        }
+        let page = read(&conn);
+        assert_eq!(page.len(), 50);
+        assert!(page
+            .iter()
+            .all(|t| !["t1", "t2", "t3"].contains(&t.as_str())));
+    }
+
+    #[test]
+    fn the_mark_at_a_take_reads_the_coins_of_the_transactions_holders_alone() {
+        let conn = monitor_test_db();
+        two_holders(&conn, &[("t1", "unmined", "failed", None)]);
+        // The same coin in the rows of user 1, who holds `t1`, and of user 2,
+        // who does not.
+        conn.execute_batch(
+            "INSERT INTO outputs (output_id, user_id, transaction_id, basket_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid)
+             VALUES (50, 1, 1, 10, 1, 0, 7, 1, 'you', '', 'custom', 'cc01'), (51, 2, 1, NULL, 1, 0, 7, 1, 'you', '', 'custom', 'cc01')",
+        )
+        .unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {TAKEN_MARK_OWN_INPUT_SQL}"))
+            .unwrap()
+            .query_map(rusqlite::params!["t1", "now", "cc01", 7, "t1"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("idx_outputs_user_spendable (user_id=? AND spendable=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|l| l.contains("SCAN outputs")
+                    || l.contains("idx_outputs_spendable (spendable=?)")),
+            "{plan:?}"
+        );
+        let changed = conn
+            .execute(
+                TAKEN_MARK_OWN_INPUT_SQL,
+                rusqlite::params!["t1", "now", "cc01", 7, "t1"],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let rows: Vec<(i64, i64, Option<i64>)> = conn
+            .prepare("SELECT output_id, spendable, spent_by FROM outputs WHERE txid = 'cc01' ORDER BY output_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, [(50, 0, Some(100)), (51, 1, None)]);
     }
 
     #[test]
