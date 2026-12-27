@@ -9,14 +9,25 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - **A payment the network does not hold yet is not credited**: the call is
   answered `ERR_NOT_JUDGED`, `cause: "other"`, the payment on record and none
   of its outputs spendable; present the same payment again, and do not pay a
-  second time. It is credited, once, when its broadcast reaches the gate
-  status, a network source answers known or mined, or it carries its proof.
+  second time. The network is asked at every presentation until a node is
+  known to hold the payment: a broadcaster's status says so
+  (`SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES`, `MINED`, `IMMUTABLE`, the same
+  list for every broadcaster), a network source answers known or mined, or
+  the payment carries its proof. It is then credited, once.
+- **The presentation that credits a payment answers as a first one**:
+  `isMerge: false` and its satoshis; a presentation after the credit is a
+  merge.
+- **The monitor's send and `processAction`'s own** record a transaction as
+  taken, and the monitor offers its outputs, on the same word; until then the
+  request waits for the next pass, and `processAction` answers `sending`.
 - `INTERNALIZE_ZERO_CONF` governs nothing: the answers are the same under
   either value.
 
 ### Tests
 
-- `tests/worker_answers.mjs`, `q1` to `q9`, under each value of the setting.
+- `tests/worker_answers.mjs`, `q1` to `q16`, under each value of the setting;
+  unit tests in `src/services/arc.rs`, `src/services/woc.rs` and
+  `src/storage/internalize_action.rs`.
 
 ## 0.8.6, 2026-12-26: the lock holds serde_json 1.0.157 and ecdsa 0.17.1
 

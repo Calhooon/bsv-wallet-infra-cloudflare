@@ -586,7 +586,7 @@ try {
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
     const before = posts
     const again = await internalizeB(n, atomic)
-    assert.ok(again.result, JSON.stringify(again)); assert.deepEqual([again.result.accepted, again.result.isMerge], [true, true])
+    assert.ok(again.result, JSON.stringify(again)); assert.deepEqual([again.result.accepted, again.result.isMerge, again.result.satoshis], [true, false, 1000])
     assert.equal(posts - before, 1, 'submissions in the call')
     assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
@@ -628,9 +628,11 @@ try {
 } finally { await w.mf.dispose() }
 // A payment is credited only when the network is known to hold it, whatever INTERNALIZE_ZERO_CONF
 // is set to. `said`: the broadcaster's answer (seen, accepted with no seen word, a policy refusal,
-// down); `holds`: the txids the second source knows; `source`: whether it answers at all.
+// down); `holds`: the txids the second source knows; `source`: whether it answers at all; `arcSays`:
+// ARC's status for a send (null: no answer); `rawSays`: the explorer's answer to a raw send, its
+// HTTP status and its text (null: no answer).
 for (const setting of ['true', 'false']) {
-  let said = 'accepted', source = true, sends = 0
+  let said = 'accepted', source = true, sends = 0, arcSays = null, rawSays = null, raws = 0
   const holds = new Set()
   const q = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: setting, BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
     const url = new URL(request.url)
@@ -646,6 +648,14 @@ for (const setting of ['true', 'false']) {
     if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
       const height = Number(url.searchParams.get('height'))
       return json({ status: 'success', value: { merkleRoot: roots.get(height) ?? '00'.repeat(32), height } })
+    }
+    if (arcSays && url.host.startsWith('arc.') && url.pathname === '/v1/tx' && request.method === 'POST') {
+      try { await request.arrayBuffer() } catch { /* cancelled */ }
+      return json({ txid: '', txStatus: arcSays })
+    }
+    if (rawSays && url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/tx/raw')) {
+      raws++
+      return new Response(rawSays[1], { status: rawSays[0] })
     }
     if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
       if (!source) return new Response('local fixture refusal', { status: 400 })
@@ -699,12 +709,17 @@ for (const setting of ['true', 'false']) {
       notJudged(r)(p.t)
       assert.deepEqual([...new Set(await spendable(p.t))], [0]); assert.equal(await balance(), before); assert.deepEqual(await rows(p.t), [1, 1])
     }
-    // Presented once the network holds it: credited `value`, and once.
+    // The whole answer of a payment credited in its first call.
+    const honest = (t, satoshis = 1000) => ({ accepted: true, isMerge: false, txid: t, satoshis, sendWithResults: null, notDelayedResults: null })
+    // Presented once the network holds it: credited `value`, and once; the presentation that
+    // credits it answers as an honest first one, the next as a merge.
     const credited = async (p, present, value = 1000) => {
       const before = await balance()
-      for (const [i, isMerge] of [true, true].entries()) {
+      for (const i of [0, 1]) {
         const { r } = await present(p)
-        assert.ok(r.result, `presentation ${i}: ${JSON.stringify(r)}`); assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.txid], [true, isMerge, p.t])
+        assert.ok(r.result, `presentation ${i}: ${JSON.stringify(r)}`)
+        if (i === 0) assert.deepEqual(r.result, honest(p.t, value), JSON.stringify(r))
+        else assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.txid, r.result.satoshis], [true, true, p.t, 0], JSON.stringify(r))
         assert.deepEqual([...new Set(await spendable(p.t))], [1]); assert.equal(await balance(), before + value, `presentation ${i}`); assert.deepEqual(await rows(p.t), [1, 1])
       }
     }
@@ -744,8 +759,83 @@ for (const setting of ['true', 'false']) {
       await credited(p, x => inline(x, [pay(x.n)], proven))
       const now = make(7080), before = await balance(); said = 'seen'
       const { r, sent } = await inline(now)
-      assert.deepEqual(r.result, { accepted: true, isMerge: false, txid: now.t, satoshis: 1000, sendWithResults: null, notDelayedResults: null }, JSON.stringify(r)); assert.equal(sent, 1)
+      assert.deepEqual(r.result, honest(now.t), JSON.stringify(r)); assert.equal(sent, 1)
       assert.deepEqual(await spendable(now.t), [1]); assert.equal(await balance(), before + 1000)
+    })
+    const requestOf = async t => {
+      const r = await q.db.prepare('SELECT status, history FROM proven_tx_reqs WHERE txid = ?').bind(t).first()
+      return { status: r.status, taken: JSON.parse(r.history || '{}').broadcastTaken?.by ?? null }
+    }
+    const pass = async () => {
+      const response = await q.mf.dispatchFetch(new URL('/monitor/run?key=fixture-monitor', q.base), { method: 'POST' })
+      assert.equal(response.status, 200, await response.text())
+    }
+    const waiting = async t => { assert.deepEqual(await requestOf(t), { status: 'unsent', taken: null }); assert.deepEqual([...new Set(await spendable(t))], [0]) }
+    await check(`q10 ${on}: a payment whose only word is ARC's STORED is answered ERR_NOT_JUDGED, nothing spendable, the same presented again; credited once at SEEN_ON_NETWORK`, async () => {
+      const p = make(7090); said = 'down'; arcSays = 'STORED'
+      try { await heldBack(p, inline); await heldBack(p, inline); arcSays = 'SEEN_ON_NETWORK'; await credited(p, inline) } finally { arcSays = null }
+    })
+    await check(`q11 ${on}: the monitor's send of a held payment answered STORED by ARC: no take, its output held; answered SEEN_ON_NETWORK: the take, its output offered`, async () => {
+      const p = make(7100, 1, true); said = 'accepted'
+      await heldBack(p, rest)
+      try {
+        arcSays = 'STORED'; await pass(); await waiting(p.t)
+        arcSays = 'SEEN_ON_NETWORK'; await pass()
+      } finally { arcSays = null }
+      assert.deepEqual(await requestOf(p.t), { status: 'unmined', taken: 'monitor' }); assert.deepEqual(await spendable(p.t), [1])
+    })
+    await check(`q12 ${on}: the monitor's send answered by the explorer's raw route alone, a 200, a conflict, a transaction it has already: no take, the output held; once the network source knows it: the take, credited once`, async () => {
+      const p = make(7110), before = await balance(); said = 'accepted'
+      await heldBack(p, inline)
+      // A request with no ancestry kept is sent raw.
+      await q.exec("UPDATE proven_tx_reqs SET status = 'unsent', input_beef = NULL WHERE txid = ?", p.t)
+      said = 'down'
+      try {
+        for (const answer of [[200, `"${p.t}"`], [400, '258: txn-mempool-conflict'], [400, 'Transaction already in the mempool']]) {
+          const asked = raws
+          rawSays = answer; await pass(); assert.equal(raws, asked + 1, 'the raw route was not asked'); await waiting(p.t)
+        }
+        rawSays = [200, `"${p.t}"`]; holds.add(p.t); await pass()
+      } finally { rawSays = null }
+      assert.deepEqual(await requestOf(p.t), { status: 'unmined', taken: 'monitor' }); assert.deepEqual(await spendable(p.t), [1]); assert.equal(await balance(), before + 1000)
+    })
+    await check(`q13 ${on}: processAction's send answered by the explorer's raw route alone: no take, answered as a send not yet taken; its conflict: doubleSpend; once the network source knows the transaction: the take`, async () => {
+      said = 'down'
+      const send = async (n, answer, known = false) => {
+        const s = await q.seed(n); if (known) holds.add(s.txid)
+        const asked = raws
+        rawSays = answer(s)
+        let r
+        try { r = await q.rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: s.reference, txid: s.txid, rawTx: [...s.child], sendWith: [] }]) } finally { rawSays = null }
+        assert.ok(r.result, JSON.stringify(r)); assert.equal(raws, asked + 1, 'the raw route was not asked')
+        return [r.result.sendWithResults[0].status, r.result.notDelayedResults[0].status, (await q.row(s)).tx_status, (await requestOf(s.txid)).taken]
+      }
+      assert.deepEqual(await send(31, s => [200, `"${s.txid}"`]), ['sending', 'serviceError', 'sending', null])
+      assert.deepEqual(await send(32, () => [400, '258: txn-mempool-conflict']), ['sending', 'doubleSpend', 'sending', null])
+      assert.deepEqual(await send(33, s => [200, `"${s.txid}"`], true), ['unproven', 'success', 'unproven', 'processAction'])
+    })
+    await check(`q14 ${on}: a payment presented with no output named, twice: ERR_NOT_JUDGED each time, the network asked each time; accepted once it is seen`, async () => {
+      const p = make(7120), none = x => inline(x, []); said = 'accepted'
+      for (const i of [0, 1]) { const { r, sent } = await none(p); notJudged(r)(p.t); assert.equal(sent, 1, `presentation ${i}`) }
+      assert.deepEqual(await rows(p.t), [1, 1])
+      said = 'seen'
+      const { r } = await none(p); assert.ok(r.result, JSON.stringify(r)); assert.equal(r.result.accepted, true)
+    })
+    await check(`q15 ${on}: a held output its owner relinquished, its payment presented again: ERR_NOT_JUDGED each time, nothing spendable; credited once when seen`, async () => {
+      const p = make(7130); said = 'accepted'
+      await heldBack(p, inline)
+      const gone = await rpc('relinquishOutput', [{ identityKey: '' }, { basket: 'default', output: `${p.t}.0` }])
+      assert.equal(gone.result, 1, JSON.stringify(gone))
+      await heldBack(p, inline); await heldBack(p, inline); said = 'seen'; await credited(p, inline)
+    })
+    await check(`q16 ${on}: a payment held back, presented by two calls at once when it is seen: one answers as an honest first presentation, the other as a merge; credited once`, async () => {
+      const p = make(7140), before = await balance(); said = 'accepted'
+      await heldBack(p, inline); said = 'seen'
+      const answers = (await Promise.all([inline(p), inline(p)])).map(a => a.r.result)
+      assert.ok(answers.every(Boolean), JSON.stringify(answers))
+      answers.sort((a, b) => Number(a.isMerge) - Number(b.isMerge))
+      assert.deepEqual(answers[0], honest(p.t)); assert.deepEqual([answers[1].accepted, answers[1].isMerge, answers[1].satoshis], [true, true, 0])
+      assert.deepEqual(await spendable(p.t), [1]); assert.equal(await balance(), before + 1000); assert.deepEqual(await rows(p.t), [1, 1])
     })
   } finally { await q.mf.dispose() }
 }

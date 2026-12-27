@@ -366,6 +366,25 @@ const OFFER_HELD_OUTPUTS_SQL: &str = "UPDATE outputs SET spendable = 1, updated_
        AND spendable = 0 AND spent_by IS NULL AND basket_id IS NOT NULL \
        AND purpose = 'receive' AND updated_at = created_at";
 
+/// Whether a call answers as its payment's first credit, from what its own
+/// offer of the `named` outputs credited: `Some(true)` when it credited every
+/// one and nothing of the payment was credited before; `Some(false)` when it
+/// credited none (they were credited before it, by another call); `None` when
+/// the presentation's own kind answers.
+fn first_credit(
+    is_merge: bool,
+    credited_before: bool,
+    named: u64,
+    offered: Option<u64>,
+) -> Option<bool> {
+    match offered {
+        _ if named == 0 => None,
+        Some(0) => Some(false),
+        Some(n) if is_merge && !credited_before && n == named => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether a broadcast request stands for the txid. Binds: txid.
 const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ? LIMIT 1";
 
@@ -383,9 +402,10 @@ const INTERNALIZE_INSERT_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
 /// What an internalize broadcast left for the caller.
 #[derive(Clone, PartialEq, Eq)]
 enum PostOutcome {
-    /// The network is known to hold it (the broadcast reached the gate
-    /// status, a network source answers known or mined) or it is proven: the
-    /// one outcome that credits.
+    /// A node is known to hold it (a broadcaster's status in
+    /// `services::NODE_HELD_STATUSES`, a network source's known or mined, or
+    /// either recorded on its request) or it is proven: the one outcome that
+    /// credits.
     Sent,
     /// No word that the network holds it: the outputs stay held, the payer's
     /// inputs are restored, and the call is answered not judged.
@@ -595,9 +615,6 @@ struct OutputData {
     existing_output_id: Option<i64>,
     existing_basket_id: Option<i64>,
     existing_is_change: bool,
-    /// The row that stands is credited: offered, spent or relinquished, not
-    /// held.
-    existing_credited: bool,
 }
 
 impl OutputData {
@@ -924,7 +941,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 existing_output_id: None,
                 existing_basket_id: None,
                 existing_is_change: false,
-                existing_credited: false,
             });
         }
 
@@ -933,16 +949,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // missing remittance, an unknown protocol), which are answered first.
         require_unique_output_indexes(outputs_data.iter().map(|od| od.vout))?;
 
-        // Step 5: If merging, load existing outputs
+        // Step 5: If merging, load existing outputs. `credited_before`: an
+        // output of the payment is offered or spent already.
+        let mut credited_before = false;
         if is_merge {
             let existing_outputs = self.load_existing_outputs(user_id, &txid).await?;
+            credited_before = existing_outputs
+                .iter()
+                .any(|eo| eo.spendable || eo.spent_by.is_some());
             for od in &mut outputs_data {
                 if let Some(eo) = existing_outputs.iter().find(|o| o.vout == od.vout as i32) {
                     od.existing_output_id = Some(eo.output_id);
                     od.existing_basket_id = eo.basket_id;
                     od.existing_is_change = eo.change;
-                    od.existing_credited =
-                        eo.spendable || eo.spent_by.is_some() || eo.basket_id.is_none();
                 }
             }
         }
@@ -950,9 +969,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // A payment is credited only when the network is known to hold it.
         // With no proof of its own, on no row or on one that is not
         // `completed`, and with no proof or take on its request, a call asks
-        // the network at step 10 (`ask`) and writes what it writes held
-        // (`offer` 0): only that step's `Sent` offers it. A payment whose
-        // named outputs are all credited already is merged as it stands.
+        // the network at step 10, on every presentation (`ask`, a merge's),
+        // and writes what it writes held (`offer` 0): only that step's `Sent`
+        // offers it.
         let awaits = !has_proof
             && !matches!(&existing_tx, Some(etx) if matches!(etx.status, TransactionStatus::Completed));
         let known_held = !awaits || (is_merge && self.standing_req_offers(&txid).await?);
@@ -966,11 +985,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .is_some();
         let own_nosend =
             matches!(&existing_tx, Some(etx) if matches!(etx.status, TransactionStatus::NoSend));
-        let ask = is_merge
-            && !known_held
-            && (!req_stands || own_nosend || outputs_data.iter().any(|od| !od.existing_credited));
+        let ask = is_merge && !known_held;
         let named = serde_json::json!(outputs_data.iter().map(|od| od.vout).collect::<Vec<_>>())
             .to_string();
+        let named_count = outputs_data.len() as u64;
+        // What a first presentation answers as its satoshis.
+        let payment_satoshis: i64 = outputs_data
+            .iter()
+            .filter(|od| od.protocol == WALLET_PAYMENT_PROTOCOL)
+            .map(|od| od.satoshis as i64)
+            .sum();
+        // How many of the named outputs this call's offer credited, when it
+        // made one, and whether it wrote a row held.
+        let mut offered: Option<u64> = None;
+        let mut wrote_held = false;
 
         // Step 6: Calculate satoshi changes (from what step 5 read; step 9
         // corrects the sum for an output whose row another call wrote since)
@@ -1196,12 +1224,18 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             // — spent_by stays NULL on genuinely spent stakes),
                             // so this relaxation there would re-open the
                             // 2026-07-08 resurrection incident.
+                            //
+                            // A relinquished row of a payment that is not
+                            // credited is held again, as its insert wrote it
+                            // (`updated_at` = `created_at`): the offer of the
+                            // call the network's word reaches credits it.
                             r#"UPDATE outputs
                             SET basket_id = ?, type = 'P2PKH', change = 1,
                                 spendable = CASE WHEN spent_by IS NULL AND ? = 1 THEN 1 ELSE spendable END,
                                 derivation_prefix = ?, derivation_suffix = ?,
                                 sender_identity_key = ?, custom_instructions = NULL,
-                                updated_at = CASE WHEN spendable = 0 AND spent_by IS NULL
+                                updated_at = CASE WHEN basket_id IS NULL AND ? = 0 THEN created_at
+                                    WHEN spendable = 0 AND spent_by IS NULL
                                     AND updated_at = created_at THEN updated_at ELSE ? END
                             WHERE output_id = ? AND (basket_id IS NOT NULL OR spent_by IS NULL)"#,
                         )
@@ -1210,6 +1244,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         .bind(payment.derivation_prefix.as_str())
                         .bind(payment.derivation_suffix.as_str())
                         .bind(payment.sender_identity_key.as_str())
+                        .bind(offer)
                         .bind(now)
                         .bind(output_id)
                         .execute(self.db)
@@ -1256,6 +1291,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             queue.push_front(standing);
                             continue;
                         }
+                        wrote_held |= offer == 0;
                         let new_out_id = out_meta.last_row_id;
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
@@ -1365,6 +1401,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             continue;
                         }
 
+                        wrote_held |= offer == 0;
                         let output_id = meta.last_row_id;
                         let store = crate::r2::BlobStore::new(self.blobs);
                         let (script_d1, _) = store
@@ -1390,13 +1427,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // A merge of a payment the network is known to hold: the named
         // outputs an earlier presentation left held are credited.
         if is_merge && known_held {
-            Query::new(OFFER_HELD_OUTPUTS_SQL)
+            let meta = Query::new(OFFER_HELD_OUTPUTS_SQL)
                 .bind(now)
                 .bind(transaction_id)
                 .bind(user_id)
                 .bind(named.as_str())
                 .execute(self.db)
                 .await?;
+            offered = Some(meta.changes as u64);
         }
 
         // Step 10: Link proof or ensure monitoring
@@ -1459,10 +1497,21 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
-                // The network holds it: a merge offers the outputs the monitor
-                // frees, as the monitor's take offers them, and every call
-                // the outputs it names (best-effort, as every write after a
-                // take is).
+                // The network holds it: every call offers the outputs it
+                // names, and a merge then the outputs the monitor frees, as
+                // the monitor's take offers them (best-effort, as every write
+                // after a take is).
+                if offer == 0 && post == PostOutcome::Sent {
+                    let written = Query::new(OFFER_HELD_OUTPUTS_SQL)
+                        .bind(now)
+                        .bind(transaction_id)
+                        .bind(user_id)
+                        .bind(named.as_str())
+                        .execute(self.db)
+                        .await;
+                    offered = written_after_take(&txid, "the named outputs' offer", written)
+                        .map(|meta| meta.changes as u64);
+                }
                 if ask && post == PostOutcome::Sent {
                     let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
                         .bind(now)
@@ -1470,16 +1519,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         .execute(self.db)
                         .await;
                     written_after_take(&txid, "the outputs' offer", freed);
-                }
-                if offer == 0 && post == PostOutcome::Sent {
-                    let offered = Query::new(OFFER_HELD_OUTPUTS_SQL)
-                        .bind(now)
-                        .bind(transaction_id)
-                        .bind(user_id)
-                        .bind(named.as_str())
-                        .execute(self.db)
-                        .await;
-                    written_after_take(&txid, "the named outputs' offer", offered);
                 }
                 if let PostOutcome::Rejected(own) = &post {
                     // The call already wrote its transaction row and its
@@ -1535,10 +1574,28 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
+        // One call answers as the payment's first: the one whose offer
+        // credited it, whichever presentation it is. The offer is one
+        // statement, so of two calls at once the other is the merge.
+        let mut answer_merge = is_merge;
+        match first_credit(is_merge, credited_before, named_count, offered) {
+            Some(true) if merge_results.iter().all(|m| m.merged) => {
+                answer_merge = false;
+                net_satoshis = payment_satoshis;
+                merge_results.clear();
+            }
+            Some(false) => {
+                answer_merge = true;
+                if wrote_held {
+                    net_satoshis = 0;
+                }
+            }
+            _ => {}
+        }
         let noop = merge_noop(&merge_results);
         Ok(StorageInternalizeActionResult {
             accepted: true,
-            is_merge,
+            is_merge: answer_merge,
             txid,
             satoshis: net_satoshis,
             send_with_results: None,
@@ -4885,6 +4942,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(offer(1, "[0,1,2,3,4,5]"), 0);
+    }
+
+    /// One call answers as the payment's first credit: the one whose offer
+    /// credited every output it names, with nothing credited before.
+    #[test]
+    fn the_call_whose_offer_credits_the_payment_answers_as_its_first() {
+        // Presented again, and credited by this call.
+        assert_eq!(first_credit(true, false, 2, Some(2)), Some(true));
+        // Credited before this call, or by another at the same moment.
+        assert_eq!(first_credit(true, true, 1, Some(0)), Some(false));
+        assert_eq!(first_credit(false, false, 1, Some(0)), Some(false));
+        // Another output of a payment credited before, a part, no output
+        // named, no offer made (a payment with its proof): its own kind.
+        assert_eq!(first_credit(true, true, 1, Some(1)), None);
+        assert_eq!(first_credit(true, false, 2, Some(1)), None);
+        assert_eq!(first_credit(false, false, 0, Some(0)), None);
+        assert_eq!(first_credit(false, false, 1, None), None);
     }
 
     /// The monitor's re-mark offers a held wallet payment and a held basket

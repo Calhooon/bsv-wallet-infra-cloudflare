@@ -44,13 +44,6 @@ struct ArcTxStatusResponse {
 // TX Status Classification
 // =============================================================================
 
-/// Statuses that indicate the broadcast succeeded. `STORED` is included because
-/// ARC has persisted the tx — per canonical wallet-toolbox behavior (TS
-/// `ARC.ts:290-306` and bsv-wallet-toolbox-rs `arc.rs:299-302`), a persisted tx
-/// will propagate and treating it as success avoids the phantom cascade caused
-/// by forcing retry when ARC is merely slow to flip to `SEEN_ON_NETWORK`.
-const SEEN_STATUSES: &[&str] = &["SEEN_ON_NETWORK", "STORED", "MINED"];
-
 /// Statuses that indicate the tx was accepted but not yet confirmed on the network.
 const ACCEPTED_STATUSES: &[&str] = &[
     "SENT_TO_NETWORK",
@@ -58,6 +51,7 @@ const ACCEPTED_STATUSES: &[&str] = &[
     "REQUESTED_BY_NETWORK",
     "ANNOUNCED_TO_NETWORK",
     "RECEIVED",
+    "STORED",
     "QUEUED",
 ];
 
@@ -70,7 +64,7 @@ const REJECTED_STATUSES: &[&str] = &["REJECTED"];
 /// Classify an ARC tx_status string into a broadcast outcome.
 fn classify_tx_status(status: &str) -> TxStatusClass {
     let upper = status.to_uppercase();
-    if SEEN_STATUSES.iter().any(|s| *s == upper) {
+    if super::node_holds(&upper) {
         TxStatusClass::SeenOnNetwork
     } else if ACCEPTED_STATUSES.iter().any(|s| *s == upper) {
         TxStatusClass::Accepted
@@ -287,9 +281,6 @@ fn process_broadcast_response(
         else {
             return Err(no_answer());
         };
-        if is_already_known(&own_words) {
-            return Ok(taken());
-        }
         let said = format!(
             "ARC {} : {}",
             code,
@@ -297,6 +288,9 @@ fn process_broadcast_response(
         );
         if code == 466 || is_double_spend_body(&own_words) {
             return Err(BroadcastResponseError::DoubleSpend(said));
+        }
+        if is_already_known(&own_words) {
+            return Ok(taken());
         }
         if matches!(code, 461..=463) || is_invalid_tx_body(&own_words) {
             return Err(BroadcastResponseError::InvalidTx(said));
@@ -306,15 +300,19 @@ fn process_broadcast_response(
     if answer.is_none() {
         return Err(no_answer());
     }
-    if is_already_known(&own_words) {
-        return Ok(taken());
-    }
 
     let resp: ArcBroadcastResponse = serde_json::from_str(text)
         .map_err(|e| BroadcastResponseError::TryNext(format!("ARC response parse error: {}", e)))?;
 
     let tx_status_str = resp.tx_status.unwrap_or_default();
     let classification = classify_tx_status(&tx_status_str);
+    // A conflict is a conflict, whatever its words beside it.
+    if classification != TxStatusClass::DoubleSpend
+        && !is_double_spend_body(&own_words)
+        && is_already_known(&own_words)
+    {
+        return Ok(taken());
+    }
 
     match classification {
         TxStatusClass::DoubleSpend => Err(BroadcastResponseError::DoubleSpend(format!(
@@ -608,9 +606,57 @@ mod tests {
             TxStatusClass::SeenOnNetwork
         );
         assert_eq!(classify_tx_status("MINED"), TxStatusClass::SeenOnNetwork);
-        // STORED counts as seen — canonical wallet-toolbox behavior
-        // (TS ARC.ts:290-306, bsv-wallet-toolbox-rs arc.rs:299-302).
-        assert_eq!(classify_tx_status("STORED"), TxStatusClass::SeenOnNetwork);
+    }
+
+    /// One list says which statuses are a node's word, for every broadcaster:
+    /// a status of receipt is not one of them.
+    #[test]
+    fn a_status_of_receipt_is_not_a_nodes_word() {
+        for status in crate::services::NODE_HELD_STATUSES {
+            assert_eq!(classify_tx_status(status), TxStatusClass::SeenOnNetwork);
+            assert!(
+                crate::services::arcade::arcade_status_rank(status)
+                    >= crate::services::arcade::arcade_status_rank(
+                        crate::services::arcade::ARCADE_GATE_STATUS
+                    ),
+                "{status}"
+            );
+        }
+        for status in ACCEPTED_STATUSES {
+            assert!(!crate::services::node_holds(status), "{status}");
+            let body = format!(r#"{{"txid":"abc123","txStatus":"{status}"}}"#);
+            assert!(
+                matches!(
+                    process_broadcast_response(200, &body),
+                    Err(BroadcastResponseError::TryNext(_))
+                ),
+                "{status}"
+            );
+        }
+    }
+
+    /// An answer that names a conflict is a conflict, whatever its words
+    /// beside it.
+    #[test]
+    fn an_answer_that_names_a_conflict_is_never_a_take() {
+        for (http, body) in [
+            (
+                466,
+                r#"{"status":466,"title":"Conflicting tx found","extraInfo":"already in mempool"}"#,
+            ),
+            (
+                200,
+                r#"{"txStatus":"DOUBLE_SPEND_ATTEMPTED","extraInfo":"already in mempool"}"#,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    process_broadcast_response(http, body),
+                    Err(BroadcastResponseError::DoubleSpend(_))
+                ),
+                "{body}"
+            );
+        }
     }
 
     #[test]

@@ -657,7 +657,7 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
         }
     };
     // INTERNALIZE_ZERO_CONF moves nothing: under either value a payment is credited
-    // when the network is known to hold it.
+    // when a node is known to hold it, or it carries its proof.
     let internalize_zero_conf = env
         .var("INTERNALIZE_ZERO_CONF")
         .ok()

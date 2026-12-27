@@ -22,8 +22,56 @@ pub struct BroadcastResult {
     pub txid: String,
     /// Status string for the transaction (e.g. "sent", "seen_on_network").
     pub tx_status: String,
-    /// Whether the provider confirmed the tx was seen on the P2P network.
+    /// Whether a node is known to hold the transaction: the provider's status
+    /// is one of [`NODE_HELD_STATUSES`], or a network source knows it.
     pub seen_on_network: bool,
+}
+
+/// The broadcasters' statuses that say a node holds the transaction, the same
+/// for every broadcaster: each can only follow a node's own validation. Any
+/// other status (a submission received, stored, announced or sent on) is no
+/// such word.
+pub const NODE_HELD_STATUSES: &[&str] = &[
+    "SEEN_ON_NETWORK",
+    "SEEN_MULTIPLE_NODES",
+    "MINED",
+    "IMMUTABLE",
+];
+
+/// Whether a broadcaster's status says a node holds the transaction.
+pub fn node_holds(status: &str) -> bool {
+    NODE_HELD_STATUSES.contains(&status)
+}
+
+/// A send's result as a take: `Ok` only when a node is known to hold the
+/// transaction, by the broadcaster's status or, where its answer is no such
+/// word, by the second source (known or mined). Any other `Ok` is a
+/// `ServiceError`: sent, and waiting. An error is returned as it is.
+pub(crate) async fn held_by_a_node<P: ProofService>(
+    sent: std::result::Result<BroadcastResult, BroadcastError>,
+    source: &P,
+    txid: &str,
+) -> std::result::Result<BroadcastResult, BroadcastError> {
+    let result = sent?;
+    if result.seen_on_network {
+        return Ok(result);
+    }
+    let answer = source.get_status_for_txids(&[txid.to_string()]).await;
+    let known = answer
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .is_some_and(|s| s.status == "known" || s.status == "mined");
+    if known {
+        Ok(BroadcastResult {
+            txid: txid.to_string(),
+            tx_status: "known to the network".to_string(),
+            seen_on_network: true,
+        })
+    } else {
+        Err(BroadcastError::ServiceError(
+            "sent, and not known to the network yet".to_string(),
+        ))
+    }
 }
 
 /// Error from a broadcast or proof service.

@@ -510,7 +510,7 @@ pub async fn run_monitor<
     };
 
     // Task 1: Broadcast unsent/sending transactions
-    match send_waiting(db, blobs, broadcast).await {
+    match send_waiting(db, blobs, broadcast, proof_service).await {
         Ok((sent_count, err_count, send_errors)) => {
             result.sent = sent_count;
             result.send_errors = err_count;
@@ -627,10 +627,17 @@ pub async fn run_monitor<
 // Task 1: Broadcast unsent/sending transactions
 // =============================================================================
 
-async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>>(
+/// A request is taken, and what its transaction's rows held is freed, only
+/// when a node is known to hold it (`services::held_by_a_node`); after any
+/// other answer the request waits for the next pass.
+async fn send_waiting<
+    B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
+    P: ProofService,
+>(
     db: &D1Database,
     blobs: &worker::Bucket,
     broadcast: &B,
+    proof_service: &P,
 ) -> Result<(u32, u32, Vec<String>)> {
     // ORDER BY attempts ASC first (review M-C): rows that fail or no-op
     // accrue attempts and sink, so a wall of stuck rows can no longer
@@ -761,9 +768,9 @@ async fn send_waiting<B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValu
             }
         };
 
-        match broadcast_result {
+        match crate::services::held_by_a_node(broadcast_result, proof_service, &txid).await {
             Ok(_result) => {
-                console_log!("send_waiting: broadcast OK txid={}", txid);
+                console_log!("send_waiting: a node holds txid={}", txid);
                 let now = Utc::now().to_rfc3339();
                 let mut batch = BatchCollector::new(db);
                 let _ = batch.add(

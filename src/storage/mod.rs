@@ -35,8 +35,9 @@ pub struct StorageD1<'a, B: BroadcastService + ProofService = crate::services::w
     beef_verification_mode: BeefVerificationMode,
     header_provider: Option<&'a HeaderProvider>,
     /// The setting `INTERNALIZE_ZERO_CONF`, read and kept: it moves nothing. A
-    /// payment is credited, unconfirmed too, when the network is known to hold
-    /// it, under either value.
+    /// payment is credited, unconfirmed too, when a node is known to hold it
+    /// (`services::NODE_HELD_STATUSES`, or a network source's known or mined),
+    /// or when it carries its proof, under either value.
     internalize_zero_conf: bool,
     /// The bucket `internalizeAction` may read a BEEF at rest from (NL-7):
     /// the binding `BEEF_AT_REST` and its bucket's name. `None`: the

@@ -153,18 +153,57 @@ impl WocProvider {
 // BroadcastService
 // =============================================================================
 
+/// WoC's answer to a raw send that is not a 200, read by its words on a 4xx:
+/// a conflict first, then an invalid transaction, then one it has already
+/// (`Ok`, never a node's word); anything else is the service's error.
+fn read_refusal(status: u16, text: &str) -> std::result::Result<BroadcastResult, BroadcastError> {
+    let said = format!(
+        "WoC {} : {}",
+        status,
+        text.chars().take(200).collect::<String>()
+    );
+    if !(400..500).contains(&status) {
+        return Err(BroadcastError::ServiceError(said));
+    }
+    let lower = text.to_lowercase();
+    let names = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if names(&[
+        "double spend",
+        "double-spend",
+        "conflict",
+        "missing inputs",
+        "already spent",
+    ]) {
+        return Err(BroadcastError::DoubleSpend(said));
+    }
+    if names(&[
+        "mandatory-script-verify-flag-failed",
+        "bad-txns",
+        "scriptnumber overflow",
+    ]) {
+        return Err(BroadcastError::InvalidTx(said));
+    }
+    if names(&["already", "mempool", "known"]) {
+        return Ok(BroadcastResult {
+            txid: String::new(),
+            tx_status: "sent".to_string(),
+            seen_on_network: false,
+        });
+    }
+    Err(BroadcastError::ServiceError(said))
+}
+
 impl BroadcastService for WocProvider {
     /// Broadcast a raw transaction hex via WoC `POST /tx/raw`.
     ///
     /// Classification:
-    /// - 200 -> success
-    /// - 400+ with "already"/"mempool"/"known" in body -> success (already broadcast)
-    /// - 400+ with double-spend indicators -> DoubleSpend
-    /// - 400+ with invalid-tx indicators -> InvalidTx
-    /// - 5xx / network error -> ServiceError (transient)
+    /// - 200 -> sent
+    /// - any other status -> [`read_refusal`]
+    /// - network error -> ServiceError (transient)
     ///
-    /// WoC does not provide `seen_on_network` info, so that is always `false`.
-    /// Returns `tx_status: "sent"` on success.
+    /// No answer of this route says a node holds the transaction:
+    /// `seen_on_network` is always `false` and `tx_status` `"sent"`; a caller
+    /// asks `/txs/status`.
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
@@ -218,63 +257,7 @@ impl BroadcastService for WocProvider {
             });
         }
 
-        // 400+ -- check if "already known" (not a real rejection)
-
-        if status >= 500 {
-            // Server error -- transient
-            return Err(BroadcastError::ServiceError(format!(
-                "WoC {} : {}",
-                status,
-                &text[..std::cmp::min(200, text.len())]
-            )));
-        }
-
-        if status >= 400 {
-            // "Transaction already in the mempool" or similar -- already broadcast, OK
-            if text.contains("already") || text.contains("mempool") || text.contains("known") {
-                return Ok(BroadcastResult {
-                    txid: String::new(),
-                    tx_status: "sent".to_string(),
-                    seen_on_network: false,
-                });
-            }
-            // Classify by body content
-            let lower = text.to_lowercase();
-            if lower.contains("double spend")
-                || lower.contains("txn-mempool-conflict")
-                || lower.contains("missing inputs")
-                || lower.contains("already spent")
-            {
-                return Err(BroadcastError::DoubleSpend(format!(
-                    "WoC {} : {}",
-                    status,
-                    &text[..std::cmp::min(200, text.len())]
-                )));
-            }
-            if lower.contains("mandatory-script-verify-flag-failed")
-                || lower.contains("bad-txns")
-                || lower.contains("scriptnumber overflow")
-            {
-                return Err(BroadcastError::InvalidTx(format!(
-                    "WoC {} : {}",
-                    status,
-                    &text[..std::cmp::min(200, text.len())]
-                )));
-            }
-            // Unknown 4xx -- treat as transient (WoC rate-limits, etc.)
-            return Err(BroadcastError::ServiceError(format!(
-                "WoC {} : {}",
-                status,
-                &text[..std::cmp::min(200, text.len())]
-            )));
-        }
-
-        // Any other status code -- treat as service/transient error
-        Err(BroadcastError::ServiceError(format!(
-            "WoC unexpected status {}: {}",
-            status,
-            &text[..std::cmp::min(200, text.len())]
-        )))
+        read_refusal(status, &text)
     }
 
     /// Broadcast BEEF hex via WoC. WoC does not natively support BEEF,
@@ -1298,6 +1281,42 @@ mod tests {
     // =========================================================================
     // BroadcastResult construction
     // =========================================================================
+
+    /// A conflict is read before any word that the transaction is there
+    /// already, and no answer of the raw send is a node's word.
+    #[test]
+    fn a_conflict_is_read_first_and_no_raw_send_answer_is_a_nodes_word() {
+        for text in [
+            "258: txn-mempool-conflict",
+            "inputs already spent",
+            "Missing inputs",
+            "double spend of an output known",
+        ] {
+            assert!(
+                matches!(read_refusal(400, text), Err(BroadcastError::DoubleSpend(_))),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            read_refusal(400, "16: bad-txns-inputs-duplicate"),
+            Err(BroadcastError::InvalidTx(_))
+        ));
+        for text in ["Transaction already in the mempool", "txn-already-known"] {
+            assert!(
+                matches!(read_refusal(400, text), Ok(r) if !r.seen_on_network),
+                "{text}"
+            );
+        }
+        for (status, text) in [(429, "slow down"), (503, "txn-already-known"), (302, "")] {
+            assert!(
+                matches!(
+                    read_refusal(status, text),
+                    Err(BroadcastError::ServiceError(_))
+                ),
+                "{status} {text}"
+            );
+        }
+    }
 
     #[test]
     fn test_broadcast_result_fields() {

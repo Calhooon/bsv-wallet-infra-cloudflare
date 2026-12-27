@@ -19,8 +19,8 @@ routes = [
 # The operator sets the header service's URL here.
 CHAINTRACKS_URL = "https://headers.example"
 BEEF_VERIFICATION = "strict"
-# Moves nothing: under either value a payment is credited when the network is
-# known to hold it.
+# Moves nothing: under either value a payment is credited when a node is known
+# to hold it, or it carries its proof.
 INTERNALIZE_ZERO_CONF = "true"
 # BROADCASTER selects the broadcast provider (2026-07-13 Arcade V2 migration):
 #   unset / "arc"  = the pre-migration ARC→WoC MultiProvider path (no-regression default)
