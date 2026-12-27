@@ -642,17 +642,27 @@ fn send_may_start(started_ms: i64, now_ms: i64) -> bool {
 }
 
 /// The waiting requests of a pass, in the order they are sent: the least
-/// tried first, then the oldest made. Every send that does not end in a take
-/// adds an attempt, so a request sent again and again sinks behind the rest.
+/// tried first, then the oldest made. A send that does not end in a take adds
+/// an attempt wherever the store takes that write, and a request put back
+/// among them keeps its attempts (`PUT_BACK_SQL`), so a request sent again and
+/// again sinks behind the rest.
 const WAITING_SQL: &str = "SELECT proven_tx_req_id, txid, status, attempts, \
      hex(raw_tx) AS raw_tx, batch, hex(input_beef) AS input_beef \
      FROM proven_tx_reqs WHERE status IN ('unsent', 'sending') \
      ORDER BY attempts ASC, created_at ASC LIMIT 100";
 
+/// Puts a request the network does not know back among the waiting ones, with
+/// the attempts it has: it has been tried, and goes behind one tried less.
+/// Binds: updated_at, proven_tx_req_id.
+const PUT_BACK_SQL: &str = "UPDATE proven_tx_reqs \
+     SET status = 'unsent', updated_at = ? WHERE proven_tx_req_id = ? \
+     AND status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'reorg')";
+
 /// The attempt of a waiting request whose send wrote no record of its own.
 /// It adds nothing to the row's size, so a row with no room for a record
 /// still counts: `datetime('now')` is the shortest form of a time the table
-/// holds, shorter than a note's stamp by more than the count can grow.
+/// holds, five bytes shorter than a note's stamp, and a count below 2^31
+/// takes at most four.
 /// Binds: proven_tx_req_id.
 const COUNT_ATTEMPT_SQL: &str = "UPDATE proven_tx_reqs \
      SET attempts = attempts + 1, updated_at = datetime('now') \
@@ -689,8 +699,10 @@ async fn record_not_taken(
 /// other answer the request waits for the next pass. The second source is
 /// asked at most once a request sent, so at most 100 times a pass (the
 /// `LIMIT` of `WAITING_SQL`). No send starts once `SEND_WAITING_BUDGET_MS`
-/// has gone: a request not reached is left as it is for the next pass. A send
-/// whose record cannot be written is counted, and the task goes on.
+/// has gone: a request not reached is left as it is for the next pass. Where a
+/// send's record cannot be written, its attempt is counted if the store takes
+/// that smaller write, the pass's result says what was not written, and the
+/// task goes on.
 async fn send_waiting<
     B: BroadcastService + StreamBroadcast<wasm_bindgen::JsValue>,
     P: ProofService,
@@ -1245,9 +1257,10 @@ async fn check_for_proofs<P: ProofService, H: HeaderService>(
 ///   * ConfirmedDoubleSpend — an input is consumed by a DIFFERENT
 ///     network-known tx: req 'doubleSpend', tx 'failed', inputs released,
 ///     created outputs de-recognized (the one factual non-ARC fail path).
-///   * Rebroadcast — nothing conflicts: requeue 'unsent' (attempts reset) so
-///     send_waiting re-broadcasts and ARC delivers a real verdict (Go
-///     proofTimeoutUpdates semantics: timeout → unsent, never → invalid).
+///   * Rebroadcast — nothing conflicts: requeue 'unsent' (attempts kept, so
+///     it goes behind a request tried less) so send_waiting re-broadcasts and
+///     ARC delivers a real verdict (Go proofTimeoutUpdates: timeout → unsent,
+///     never → invalid).
 ///   * Hold — evidence incomplete: change nothing.
 async fn escalate_unknown_req<P: ProofService>(
     db: &D1Database,
@@ -1369,15 +1382,12 @@ async fn escalate_unknown_req<P: ProofService>(
                 "escalation: txid={} network-unknown with no conflicting spend — requeueing for re-broadcast (ARC verdict)",
                 txid
             );
-            Query::new(
-                "UPDATE proven_tx_reqs SET status = 'unsent', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ? \
-                 AND status IN ('unmined', 'unknown', 'unconfirmed', 'callback', 'reorg')",
-            )
-            .bind(now.as_str())
-            .bind(req_id)
-            .execute(db)
-            .await
-            .map_err(|e| Error::from(e.to_string()))?;
+            Query::new(PUT_BACK_SQL)
+                .bind(now.as_str())
+                .bind(req_id)
+                .execute(db)
+                .await
+                .map_err(|e| Error::from(e.to_string()))?;
         }
         EscalationVerdict::Hold => {}
     }
@@ -4534,6 +4544,26 @@ mod tests {
             self.0.last_insert_rowid()
         }
 
+        /// A request the network does not know, put back by the proof task.
+        fn put_back(&mut self, attempts: i64) -> i64 {
+            let id = self.make(attempts);
+            let now = self.now();
+            self.0
+                .execute(
+                    "UPDATE proven_tx_reqs SET status = 'unmined' WHERE proven_tx_req_id = ?1",
+                    [id],
+                )
+                .unwrap();
+            let put = self.0.execute(PUT_BACK_SQL, rusqlite::params![now, id]);
+            assert_eq!(put.unwrap(), 1);
+            id
+        }
+
+        fn attempts(&self, id: i64) -> i64 {
+            let read = "SELECT attempts FROM proven_tx_reqs WHERE proven_tx_req_id = ?1";
+            self.0.query_row(read, [id], |r| r.get(0)).unwrap()
+        }
+
         fn order(&self) -> Vec<i64> {
             let mut read = self.0.prepare(WAITING_SQL).unwrap();
             let ids = read.query_map([], |r| r.get(0)).unwrap();
@@ -4563,6 +4593,14 @@ mod tests {
         assert_eq!(w.pass(3), order[..3]);
         // 3, 5, 5 and 5 now, then 9: among equals the oldest made is first.
         assert_eq!(w.order(), [4, 1, 2, 3, 0].map(|i| made[i]));
+        // Requests the proof task puts back stand at the attempts they have:
+        // among those tried as often, by when they were made.
+        let back = [w.put_back(3), w.put_back(7)];
+        assert_eq!(back.map(|id| w.attempts(id)), [3, 7]);
+        assert_eq!(
+            w.order(),
+            [made[4], back[0], made[1], made[2], made[3], back[1], made[0]]
+        );
         // A pass reads at most 100.
         let mut many = Waiting::new();
         let new: Vec<i64> = (0..120).map(|_| many.make(0)).collect();
@@ -4573,12 +4611,42 @@ mod tests {
     fn a_new_request_is_sent_in_the_first_pass_after_it_was_made() {
         for sends in 1..=6usize {
             let mut w = Waiting::new();
-            for i in 0..310 {
+            for i in 0..200 {
                 w.make(1 + i % 40);
             }
             for _ in 0..5 {
                 let mine = w.make(0);
                 assert_eq!(w.pass(sends)[0], mine, "{sends} sends a pass");
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_tried_once_is_sent_before_those_put_back_which_keep_their_attempts() {
+        for count in [5, 50] {
+            for sends in 1..=6usize {
+                let mut w = Waiting::new();
+                let back: Vec<i64> = (0..count)
+                    .map(|i| w.put_back(UNKNOWN_ESCALATION_ATTEMPTS + i % 4))
+                    .collect();
+                for (i, id) in (0..).zip(&back) {
+                    assert_eq!(w.attempts(*id), UNKNOWN_ESCALATION_ATTEMPTS + i % 4);
+                }
+                // A pass's proof task puts back as many as it may; then a
+                // request is made, tried once, and the next pass sends.
+                for _ in 0..5 {
+                    for _ in 0..ESCALATION_BUDGET_PER_RUN {
+                        w.put_back(UNKNOWN_ESCALATION_ATTEMPTS);
+                    }
+                    let mine = w.make(1);
+                    assert_eq!(w.pass(sends)[0], mine, "{count} back, {sends} sends");
+                    // Taken: it waits no more.
+                    w.0.execute(
+                        "UPDATE proven_tx_reqs SET status = 'unmined' WHERE proven_tx_req_id = ?1",
+                        [mine],
+                    )
+                    .unwrap();
+                }
             }
         }
     }

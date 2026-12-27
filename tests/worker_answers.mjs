@@ -1047,6 +1047,18 @@ store.head = async function (key) {
       assert.deepEqual(p.sent, waiting); assert.ok(new Date(Date.now() + ahead).getUTCMinutes() > 0, 'the sends took less than a minute')
       assert.equal(p.ran.purged, 1, JSON.stringify(p.ran)); assert.ok(urls.some(u => u.includes(nosend.txid)), 'the nosend request was not looked for')
     })
+    await check('m9 requests the network does not know, put back among the waiting ones by the pass\'s proof task, keep their attempts: a request tried once and made after them is sent first in the next pass', async () => {
+      await m.exec('DELETE FROM proven_tx_reqs')
+      const back = await older(161, 5), known = await m.seed(170, false, 'unproven')
+      for (const t of [...back, known.txid]) await m.exec("UPDATE proven_tx_reqs SET status = 'unmined' WHERE txid = ?", t)
+      held.add(known.txid)
+      await pass([])
+      for (const t of back) assert.deepEqual(await tried(t), ['unsent', 3])
+      const mine = await wait(171, 1, new Date(Date.now() + ahead + 1000).toISOString())
+      assert.deepEqual((await pass([...back, mine])).sent, [mine, ...back.slice(0, 3)])
+      assert.deepEqual(await tried(mine), ['unsent', 2])
+      assert.deepEqual(await Promise.all(back.map(tried)), [4, 4, 4, 3, 3].map(n => ['unsent', n]))
+    })
   } finally { await m.mf.dispose() }
 }
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
