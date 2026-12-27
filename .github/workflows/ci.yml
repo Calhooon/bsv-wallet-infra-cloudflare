@@ -115,7 +115,11 @@ jobs:
 
         node tests/worker_coin_era.mjs
 
-        node tests/worker_pass_reads.mjs'
+        node tests/worker_pass_reads.mjs
+
+        node tests/worker_unread_request.mjs
+
+        node tests/worker_call_text.mjs'
   reference-client:
     name: reference-client
     runs-on: ubuntu-latest

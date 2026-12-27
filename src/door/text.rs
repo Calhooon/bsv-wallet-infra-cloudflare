@@ -1,0 +1,551 @@
+//! The text a call stores, bounded before anything is written: a label, an
+//! output tag and a basket name each, and all the text of one call together.
+//! [`TEXT`] is the one list of what is counted and what is not; the check
+//! ([`check_text`]) and its tests read it, and every method the server answers
+//! stands in it or in [`STORES_NO_TEXT`].
+
+use serde_json::Value;
+
+/// The most bytes of one label, one output tag or one basket name. The bound
+/// is the wallet interface's own, not this server's: its types
+/// `LabelStringUnder300Bytes`, `OutputTagStringUnder300Bytes` and
+/// `BasketStringUnder300Bytes` (`Wallet.interfaces.ts`), held by its
+/// validator as `validateLabel`, `validateTag` and `validateBasket`, 300 UTF-8
+/// bytes (`validationHelpers.ts`), at `@bsv/sdk` 3.2.0.
+pub const MAX_NAME_BYTES: u64 = 300;
+
+/// The most bytes of all the text one call stores, together: 64 KiB. This
+/// server's own bound.
+pub const MAX_CALL_TEXT_BYTES: u64 = 65_536;
+
+/// How one argument of a method is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// A name under the wallet interface's type named here: at most
+    /// [`MAX_NAME_BYTES`], and counted in the call's text.
+    Name(&'static str),
+    /// Counted in the call's text; no bound of its own.
+    Counted,
+    /// JSON kept as it is given: its whole text is counted.
+    Json,
+    /// Not counted, and why.
+    Not(&'static str),
+}
+
+/// One argument of one method. `field` is the path from the method's
+/// arguments: members joined by `.`, `[]` for each item of a list, `|` between
+/// the spellings a member is read under, and `@n` the member's place where the
+/// arguments, or that part of them, are written as an array.
+#[derive(Debug, Clone, Copy)]
+pub struct Text {
+    pub method: &'static str,
+    pub field: &'static str,
+    pub held: Held,
+}
+
+const fn text(method: &'static str, field: &'static str, held: Held) -> Text {
+    Text {
+        method,
+        field,
+        held,
+    }
+}
+
+const LABEL: Held = Held::Name("LabelStringUnder300Bytes");
+const TAG: Held = Held::Name("OutputTagStringUnder300Bytes");
+const BASKET: Held = Held::Name("BasketStringUnder300Bytes");
+const PAYMENT: Held = Held::Not("a payment's bytes, held by door::payment");
+const SCRIPT: Held = Held::Not("a script");
+const LOOKED_UP: Held = Held::Not("names what is stored already");
+const UNREAD: Held = Held::Not("not read");
+
+/// Every text argument of every method that stores text.
+#[rustfmt::skip]
+pub const TEXT: &[Text] = &[
+    text("findOrInsertUser", "identityKey", Held::Not("the session's own key, or refused")),
+
+    text("createAction", "description@0", Held::Counted),
+    text("createAction", "inputBEEF@1", UNREAD),
+    text("createAction", "inputs@2[].outpoint@0", LOOKED_UP),
+    text("createAction", "inputs@2[].inputDescription@1", Held::Counted),
+    text("createAction", "inputs@2[].unlockingScript@2", SCRIPT),
+    text("createAction", "outputs@3[].lockingScript@0", SCRIPT),
+    text("createAction", "outputs@3[].outputDescription@2", Held::Counted),
+    text("createAction", "outputs@3[].basket@3", BASKET),
+    text("createAction", "outputs@3[].customInstructions@4", Held::Counted),
+    text("createAction", "outputs@3[].tags@5[]", TAG),
+    text("createAction", "labels@6[]", LABEL),
+    text("createAction", "options@7", UNREAD),
+
+    text("processAction", "reference@4", LOOKED_UP),
+    text("processAction", "txid@5", Held::Not("the transaction's own id, or refused")),
+    text("processAction", "rawTx@6", PAYMENT),
+    text("processAction", "sendWith@7[]", LOOKED_UP),
+
+    text("internalizeAction", "tx@0", PAYMENT),
+    text("internalizeAction", "beefAtRest", PAYMENT),
+    text("internalizeAction", "outputs@1[].protocol@1", Held::Not("one of two words, or refused")),
+    text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationPrefix@0", Held::Counted),
+    text("internalizeAction", "outputs@1[].paymentRemittance@2.derivationSuffix@1", Held::Counted),
+    text("internalizeAction", "outputs@1[].paymentRemittance@2.senderIdentityKey@2", Held::Counted),
+    text("internalizeAction", "outputs@1[].insertionRemittance@3.basket@0", BASKET),
+    text("internalizeAction", "outputs@1[].insertionRemittance@3.customInstructions@1", Held::Counted),
+    text("internalizeAction", "outputs@1[].insertionRemittance@3.tags@2[]", TAG),
+    text("internalizeAction", "description@2", Held::Counted),
+    text("internalizeAction", "labels@3[]", LABEL),
+
+    text("insertCertificate", "certType|type@0", Held::Counted),
+    text("insertCertificate", "serialNumber@1", Held::Counted),
+    text("insertCertificate", "certifier@2", Held::Counted),
+    text("insertCertificate", "subject@3", Held::Counted),
+    text("insertCertificate", "verifier@4", Held::Counted),
+    text("insertCertificate", "revocationOutpoint@5", Held::Counted),
+    text("insertCertificate", "signature@6", Held::Counted),
+    text("insertCertificate", "fields@7[].fieldName@0", Held::Counted),
+    text("insertCertificate", "fields@7[].fieldValue@1", Held::Counted),
+    text("insertCertificate", "fields@7[].masterKey@2", Held::Counted),
+
+    text("insertCertificateAuth", "certType|type@0", Held::Counted),
+    text("insertCertificateAuth", "serialNumber@1", Held::Counted),
+    text("insertCertificateAuth", "certifier@2", Held::Counted),
+    text("insertCertificateAuth", "subject@3", Held::Counted),
+    text("insertCertificateAuth", "verifier@4", Held::Counted),
+    text("insertCertificateAuth", "revocationOutpoint@5", Held::Counted),
+    text("insertCertificateAuth", "signature@6", Held::Counted),
+    text("insertCertificateAuth", "fields@7[].fieldName@0", Held::Counted),
+    text("insertCertificateAuth", "fields@7[].fieldValue@1", Held::Counted),
+    text("insertCertificateAuth", "fields@7[].masterKey@2", Held::Counted),
+
+    text("updateTransactionStatusAfterBroadcast", "txid", LOOKED_UP),
+    text("updateTransactionStatusAfterBroadcast", "notes", Held::Json),
+];
+
+/// The methods that store no text of a caller's: they read, or they write a
+/// state, a time or a number on rows the caller names.
+pub const STORES_NO_TEXT: &[&str] = &[
+    "makeAvailable",
+    "getSettings",
+    "migrate",
+    "getCapabilities",
+    "destroy",
+    "listOutputs",
+    "listActions",
+    "findProvenTxReqs",
+    "getBalance",
+    "getAnalyticsSummary",
+    "getBeefForTxid",
+    "abortAction",
+    "listCertificates",
+    "relinquishCertificate",
+    "relinquishOutput",
+    "reserveOutputs",
+    "unreserveOutputs",
+    "reviewStatus",
+    "beginStorageTransaction",
+    "commitStorageTransaction",
+    "rollbackStorageTransaction",
+];
+
+/// `field` as a refusal names it: the first spelling of each member, no places.
+fn public_name(field: &str) -> String {
+    let members: Vec<String> = field
+        .split('.')
+        .map(|step| {
+            let (member, list) = split_list(step);
+            let names = member.split_once('@').map_or(member, |(names, _)| names);
+            let name = names.split('|').next().unwrap_or(names);
+            format!("{name}{}", if list { "[]" } else { "" })
+        })
+        .collect();
+    members.join(".")
+}
+
+fn split_list(step: &str) -> (&str, bool) {
+    step.strip_suffix("[]")
+        .map_or((step, false), |member| (member, true))
+}
+
+/// Hands `found` every value of `args` at `path`, whichever way it is written.
+fn visit(args: &Value, path: &str, found: &mut dyn FnMut(&Value)) {
+    let (step, rest) = match path.split_once('.') {
+        Some((step, rest)) => (step, Some(rest)),
+        None => (path, None),
+    };
+    let (member, list) = split_list(step);
+    let (names, place) = match member.split_once('@') {
+        Some((names, place)) => (names, place.parse::<usize>().ok()),
+        None => (member, None),
+    };
+    let mut enter = |value: &Value| match rest {
+        Some(rest) => visit(value, rest, found),
+        None => found(value),
+    };
+    let mut each = |value: &Value| match value {
+        Value::Array(items) if list => items.iter().for_each(&mut enter),
+        _ if list => {}
+        _ => enter(value),
+    };
+    match args {
+        Value::Object(members) => names
+            .split('|')
+            .filter_map(|name| members.get(name))
+            .for_each(&mut each),
+        Value::Array(places) => {
+            if let Some(value) = place.and_then(|at| places.get(at)) {
+                each(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Holds the text `method` would store of `params` to the two bounds. The
+/// refusal's text names the argument, or the call's text, and the bound.
+///
+/// An argument of another form than the method reads is passed over here: the
+/// method's own reading refuses it.
+pub fn check_text(method: &str, params: &Value) -> Result<(), String> {
+    let mut total = 0u64;
+    for row in TEXT.iter().filter(|row| row.method == method) {
+        let mut over = false;
+        let args = crate::dispatch::text_args(method, params);
+        match row.held {
+            Held::Not(_) => {}
+            Held::Json => visit(args, row.field, &mut |value| {
+                total = total.saturating_add(super::bounds::json_len(value));
+            }),
+            Held::Name(_) | Held::Counted => visit(args, row.field, &mut |value| {
+                let bytes = value.as_str().map_or(0, |s| s.len() as u64);
+                over |= matches!(row.held, Held::Name(_)) && bytes > MAX_NAME_BYTES;
+                total = total.saturating_add(bytes);
+            }),
+        }
+        if over {
+            return Err(format!(
+                "{} must be at most {MAX_NAME_BYTES} bytes",
+                public_name(row.field)
+            ));
+        }
+    }
+    if total > MAX_CALL_TEXT_BYTES {
+        return Err(format!(
+            "the call's text must be at most {MAX_CALL_TEXT_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::certificates::InsertCertificateArgs;
+    use serde_json::json;
+
+    const TOTAL_TEXT: &str = "the call's text must be at most 65536 bytes";
+
+    /// The arguments of `method` with `value` at `field` and nothing else,
+    /// named (the spelling `name` of a member read under more than one).
+    fn named(field: &str, name: usize, value: Value) -> Value {
+        field.rsplit('.').fold(value, |inner, step| {
+            let (member, list) = split_list(step);
+            let names = member.split_once('@').map_or(member, |(names, _)| names);
+            let names: Vec<&str> = names.split('|').collect();
+            let key = names[name.min(names.len() - 1)];
+            json!({ key: if list { json!([inner]) } else { inner } })
+        })
+    }
+
+    /// The same, each part written as an array; `None` where a member has no place.
+    fn placed(field: &str, value: Value) -> Option<Value> {
+        field.rsplit('.').try_fold(value, |inner, step| {
+            let (member, list) = split_list(step);
+            let place: usize = member.split_once('@')?.1.parse().ok()?;
+            let mut places = vec![Value::Null; place + 1];
+            places[place] = if list { json!([inner]) } else { inner };
+            Some(Value::Array(places))
+        })
+    }
+
+    /// Every form of the arguments a caller may send `value` at `field` in.
+    fn forms(row: &Text, value: &Value) -> Vec<Value> {
+        let auth = json!({ "identityKey": "" });
+        if row.held == Held::Json {
+            let last = named(row.field, 0, value.clone());
+            return vec![
+                last.clone(),
+                json!(["txid", true, last]),
+                json!([auth, "txid", true, last]),
+            ];
+        }
+        let mut args: Vec<Value> = (0..2)
+            .map(|name| named(row.field, name, value.clone()))
+            .collect();
+        args.extend(placed(row.field, value.clone()));
+        args.iter()
+            .flat_map(|a| [json!([auth, a]), json!([a])])
+            .chain(args.iter().filter(|a| a.is_object()).cloned())
+            .collect()
+    }
+
+    /// Text whose length in its own column is `bytes`: a string, or JSON of
+    /// that length.
+    fn sized(held: Held, bytes: u64) -> Value {
+        match held {
+            Held::Json => json!([{ "w": "x".repeat(bytes as usize - r#"[{"w":""}]"#.len()) }]),
+            _ => json!("x".repeat(bytes as usize)),
+        }
+    }
+
+    #[test]
+    fn every_method_answered_stands_in_the_table() {
+        let source = include_str!("../dispatch.rs");
+        let arms = source
+            .split_once("let result = match method {")
+            .and_then(|(_, rest)| rest.split_once("// Not yet implemented"))
+            .expect("the dispatch's arms")
+            .0;
+        let mut answered = Vec::new();
+        for line in arms.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            if let Some((names, _)) = line.split_once("=>") {
+                answered.extend(names.split('"').skip(1).step_by(2));
+            }
+        }
+        assert!(answered.len() > 25, "{answered:?}");
+        for method in &answered {
+            let stores = TEXT.iter().any(|row| row.method == *method);
+            assert_ne!(
+                stores,
+                STORES_NO_TEXT.contains(method),
+                "{method}: its text arguments in TEXT, or its name in STORES_NO_TEXT"
+            );
+        }
+        for method in TEXT
+            .iter()
+            .map(|row| row.method)
+            .chain(STORES_NO_TEXT.iter().copied())
+        {
+            assert!(answered.contains(&method), "{method} is not answered");
+        }
+    }
+
+    #[test]
+    fn each_argument_is_held_at_its_bound_in_every_form() {
+        for row in TEXT {
+            let (bound, refusal) = match row.held {
+                Held::Name(_) => (
+                    MAX_NAME_BYTES,
+                    format!("{} must be at most 300 bytes", public_name(row.field)),
+                ),
+                Held::Counted | Held::Json => (MAX_CALL_TEXT_BYTES, TOTAL_TEXT.to_string()),
+                Held::Not(_) => {
+                    for params in forms(row, &sized(row.held, MAX_CALL_TEXT_BYTES + 1)) {
+                        assert_eq!(check_text(row.method, &params), Ok(()), "{row:?}");
+                    }
+                    continue;
+                }
+            };
+            for bytes in [bound - 1, bound] {
+                for params in forms(row, &sized(row.held, bytes)) {
+                    assert_eq!(check_text(row.method, &params), Ok(()), "{row:?} {bytes}");
+                }
+            }
+            for params in forms(row, &sized(row.held, bound + 1)) {
+                assert_eq!(
+                    check_text(row.method, &params),
+                    Err(refusal.clone()),
+                    "{row:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_small_texts_are_held_together() {
+        let labels =
+            |n: usize| json!([{}, { "description": "", "labels": vec!["l".repeat(256); n] }]);
+        assert_eq!(check_text("createAction", &labels(256)), Ok(()));
+        assert_eq!(
+            check_text("createAction", &labels(257)),
+            Err(TOTAL_TEXT.to_string())
+        );
+        // Across arguments: 65,536 bytes, and one more in another argument.
+        let call = |description: &str| {
+            json!([{}, {
+                "description": description,
+                "labels": ["l".repeat(300)],
+                "inputs": [{ "inputDescription": "i".repeat(10_000) }],
+                "outputs": [{
+                    "lockingScript": "00".repeat(100_000),
+                    "outputDescription": "o".repeat(20_000),
+                    "basket": "b".repeat(300),
+                    "customInstructions": "c".repeat(34_336),
+                    "tags": ["t".repeat(300), "u".repeat(300)],
+                }],
+            }])
+        };
+        assert_eq!(check_text("createAction", &call("")), Ok(()));
+        assert_eq!(
+            check_text("createAction", &call("d")),
+            Err(TOTAL_TEXT.to_string())
+        );
+    }
+
+    #[test]
+    fn a_name_is_counted_in_utf8_bytes() {
+        let label = |s: String| json!([{}, { "labels": [s] }]);
+        assert!(check_text("createAction", &label("é".repeat(150))).is_ok());
+        assert_eq!(
+            check_text("createAction", &label("é".repeat(151))),
+            Err("labels[] must be at most 300 bytes".to_string())
+        );
+    }
+
+    #[test]
+    fn a_description_has_no_bound_of_its_own() {
+        let call = json!([{}, { "description": "d".repeat(65_536) }]);
+        for method in ["createAction", "internalizeAction"] {
+            assert_eq!(check_text(method, &call), Ok(()));
+        }
+    }
+
+    /// The table's places are the places the typed readings take: each type
+    /// read from an array whose every text is its own name.
+    #[test]
+    fn the_places_are_the_types_own() {
+        let create = json!([
+            "description",
+            null,
+            [[
+                format!("{}.0", "11".repeat(32)),
+                "inputDescription",
+                null,
+                null,
+                null
+            ]],
+            [[
+                "51",
+                1,
+                "outputDescription",
+                "basket",
+                "customInstructions",
+                ["tags"]
+            ]],
+            null,
+            null,
+            ["labels"],
+            null
+        ]);
+        let args = crate::dispatch::create_action_args(create.clone()).unwrap();
+        let output = &args.outputs.as_ref().unwrap()[0];
+        assert_eq!(args.description, "description");
+        assert_eq!(
+            args.inputs.as_ref().unwrap()[0].input_description,
+            "inputDescription"
+        );
+        assert_eq!(output.output_description, "outputDescription");
+        assert_eq!(output.basket.as_deref(), Some("basket"));
+        assert_eq!(
+            output.custom_instructions.as_deref(),
+            Some("customInstructions")
+        );
+        assert_eq!(output.tags, Some(vec!["tags".to_string()]));
+        assert_eq!(args.labels, Some(vec!["labels".to_string()]));
+        reads_its_own_names("createAction", &create);
+
+        let internalize = json!([
+            [1],
+            [
+                [
+                    0,
+                    "wallet payment",
+                    ["derivationPrefix", "derivationSuffix", "senderIdentityKey"]
+                ],
+                [
+                    1,
+                    "basket insertion",
+                    null,
+                    ["basket", "customInstructions", ["tags"]]
+                ]
+            ],
+            "description",
+            ["labels"],
+            null
+        ]);
+        let params = json!([{}, internalize]);
+        let crate::beef_at_rest::InternalizeParams::Inline(args) =
+            crate::beef_at_rest::parse_internalize_params(&params).unwrap()
+        else {
+            panic!("the inline form");
+        };
+        let payment = args.outputs[0].payment_remittance.as_ref().unwrap();
+        let insertion = args.outputs[1].insertion_remittance.as_ref().unwrap();
+        assert_eq!(payment.derivation_prefix, "derivationPrefix");
+        assert_eq!(payment.derivation_suffix, "derivationSuffix");
+        assert_eq!(payment.sender_identity_key, "senderIdentityKey");
+        assert_eq!(insertion.basket, "basket");
+        assert_eq!(
+            insertion.custom_instructions.as_deref(),
+            Some("customInstructions")
+        );
+        assert_eq!(insertion.tags, Some(vec!["tags".to_string()]));
+        assert_eq!(args.description, "description");
+        assert_eq!(args.labels, Some(vec!["labels".to_string()]));
+        reads_its_own_names("internalizeAction", &internalize);
+
+        let certificate = json!([
+            "certType",
+            "serialNumber",
+            "certifier",
+            "subject",
+            "verifier",
+            "revocationOutpoint",
+            "signature",
+            [["fieldName", "fieldValue", "masterKey"]]
+        ]);
+        let args: InsertCertificateArgs = serde_json::from_value(certificate.clone()).unwrap();
+        // Every member named: one added to the type does not build until it is
+        // read here, and in the table.
+        let InsertCertificateArgs {
+            cert_type,
+            serial_number,
+            certifier,
+            subject,
+            verifier,
+            revocation_outpoint,
+            signature,
+            fields,
+        } = args;
+        assert_eq!(cert_type, "certType");
+        assert_eq!(serial_number, "serialNumber");
+        assert_eq!(certifier, "certifier");
+        assert_eq!(subject, "subject");
+        assert_eq!(verifier.as_deref(), Some("verifier"));
+        assert_eq!(revocation_outpoint.as_deref(), Some("revocationOutpoint"));
+        assert_eq!(signature.as_deref(), Some("signature"));
+        let crate::storage::certificates::CertificateFieldInput {
+            field_name,
+            field_value,
+            master_key,
+        } = fields.unwrap().remove(0);
+        assert_eq!(field_name, "fieldName");
+        assert_eq!(field_value, "fieldValue");
+        assert_eq!(master_key.as_deref(), Some("masterKey"));
+        reads_its_own_names("insertCertificate", &certificate);
+        reads_its_own_names("insertCertificateAuth", &certificate);
+    }
+
+    /// Each counted argument of `method`, read by the table from `args`, is the
+    /// one text there: its own name.
+    fn reads_its_own_names(method: &str, args: &Value) {
+        for row in TEXT.iter().filter(|row| row.method == method) {
+            if matches!(row.held, Held::Not(_)) {
+                continue;
+            }
+            let mut read = Vec::new();
+            visit(args, row.field, &mut |v| read.push(v.clone()));
+            let name = public_name(row.field);
+            let own = name.rsplit('.').next().unwrap().trim_end_matches("[]");
+            assert_eq!(read, [json!(own)], "{row:?}");
+        }
+    }
+}

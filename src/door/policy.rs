@@ -1,6 +1,7 @@
 //! The checks on a JSON-RPC call before it is dispatched: the request budgets
-//! (`StorageServer.ts:752-855`) on every call, and `findOrInsertUser` bound to
-//! the session's identity (`:1046-1050`).
+//! (`StorageServer.ts:752-855`) on every call, `findOrInsertUser` bound to
+//! the session's identity (`:1046-1050`), and the text a call stores
+//! (`door::text`).
 
 use serde_json::Value;
 
@@ -62,7 +63,8 @@ pub fn check_request(
     id: &Value,
 ) -> Result<(), Refusal> {
     check_budgets(method, params, id)?;
-    check_user_bound(method, params, identity_key, id)
+    check_user_bound(method, params, identity_key, id)?;
+    super::text::check_text(method, params).map_err(|m| invalid(id, m))
 }
 
 /// `findOrInsertUser` names the session's own identity key or is refused as
@@ -152,6 +154,18 @@ mod tests {
         .is_ok());
         assert!(check_request("findOrInsertUser", &json!([]), me, &json!(3)).is_ok());
         assert!(check_request("listOutputs", &json!(["02bb"]), me, &json!(3)).is_ok());
+    }
+
+    #[test]
+    fn a_call_over_a_text_bound_is_an_invalid_parameter() {
+        let label = json!([{}, {"description": "an action", "labels": ["l".repeat(301)]}]);
+        let r = check_request("createAction", &label, "02aa", &json!(4)).unwrap_err();
+        assert_eq!(r.body["error"]["name"], "WERR_INVALID_PARAMETER");
+        assert_eq!(r.body["id"], 4);
+        assert_eq!(message(r), "labels[] must be at most 300 bytes");
+        let field = json!([{}, {"fields": [{"fieldName": "n", "fieldValue": "v".repeat(65_536)}]}]);
+        let r = check_request("insertCertificate", &field, "02aa", &json!(4)).unwrap_err();
+        assert_eq!(message(r), "the call's text must be at most 65536 bytes");
     }
 
     #[test]
