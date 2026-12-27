@@ -477,26 +477,6 @@ try {
     const alone = await rpcB('updateTransactionStatusAfterBroadcast', [own.t, false]); assert.ok(!alone.error, JSON.stringify(alone))
     assert.equal((await requestOf(own.t)).attempts, attempts + 1)
   })
-  await check('t20 a user\'s delayed send goes out at the monitor\'s next pass, however many another user queued before it', async () => {
-    const n = 7100
-    arcTakes = true
-    try {
-      await monitorRun(); await monitorRun()
-      const many = []
-      for (let i = 0; i < 101; i++) {
-        const a = await actionOf(w.rpc, await takeCoin(w.rpc, n + i))
-        const r = await processOf(w.rpc, a.reference, a.tx, { delayed: true }); assert.ok(r.result, JSON.stringify(r)); many.push(a.t)
-      }
-      const b = await actionOf(rpcB, await takeCoin(rpcB, n + 200))
-      const r = await processOf(rpcB, b.reference, b.tx, { delayed: true }); assert.ok(r.result, JSON.stringify(r))
-      assert.doesNotMatch(JSON.stringify((await w.rpc('findProvenTxReqs', [{}, { txids: [many[100]] }])).result[0]), /queuedAt/)
-      await monitorRun()
-      const waiting = (await Promise.all(many.map(requestOf))).filter(q => q.status === 'unsent').length
-      assert.deepEqual([(await requestOf(b.t)).status, waiting], ['unmined', 2])
-      await monitorRun()
-      assert.deepEqual((await Promise.all(many.map(requestOf))).filter(q => q.status !== 'unmined'), [])
-    } finally { arcTakes = false }
-  })
   // ---------------------------------------------------------------------------------------
   // The table: the states of a transaction T that its maker A and another user B hold (or A
   // alone), the calls that touch it, and after each call the rules below.
@@ -775,29 +755,6 @@ try {
     }
     return table
   }
-  await check('t21 a request that waits comes up in its turn, however many others are queued after it', async () => {
-    await readyTable()
-    const waits = []
-    for (let i = 0; i < 3; i++) { const x = await plant({ n: 0, a: made('nosend'), b: null, request: 'nosend', refused: 'none' }); const r = await sendBeside(x, 'A'); assert.ok(r.result, JSON.stringify(r)); waits.push(x.t) }
-    // Ten minutes pass, and a hundred more are queued.
-    await w.exec("UPDATE proven_tx_reqs SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-10 minutes'), history = CASE WHEN json_type(history, '$.queuedAt') IS NULL THEN history ELSE json_set(history, '$.queuedAt', json_extract(history, '$.queuedAt') - 600) END WHERE txid IN (?, ?, ?)", ...waits)
-    for (let i = 0; i < 100; i++) await plant({ n: 0, a: made('sending'), b: null, request: 'unsent', refused: 'none' })
-    arcTakes = true
-    try { await monitorRun() } finally { arcTakes = false }
-    assert.deepEqual((await Promise.all(waits.map(requestOf))).map(q => q.status), ['unmined', 'unmined', 'unmined'])
-    await readyTable()
-  })
-  await check('t22 a user\'s queued requests are counted whoever else holds them', async () => {
-    const waits = []
-    for (let i = 0; i < 3; i++) { const x = await plant({ n: 0, a: made('nosend'), b: made('nosend'), request: 'nosend', refused: 'none' }); await sendBeside(x, 'A'); waits.push(x.t) }
-    // Ninety-nine of others, each queued a second later.
-    const then = new Date(Date.now() + 1000).toISOString()
-    for (let i = 0; i < 99; i++) { const x = await plant({ n: 0, a: null, b: made('sending'), request: 'unsent', refused: 'none' }); await w.exec('UPDATE proven_tx_reqs SET created_at = ? WHERE txid = ?', then, x.t) }
-    arcTakes = true
-    try { await monitorRun() } finally { arcTakes = false }
-    assert.deepEqual((await Promise.all(waits.map(requestOf))).map(q => q.status), ['unmined', 'unsent', 'unsent'])
-    await readyTable()
-  })
   await check('t23 a transaction whose abort was refused ends on evidence: its proof completes every holder\'s row; another transaction that spent its input ends every holder\'s row, and the maker\'s other input is offered again', async () => {
     const proven = await plant({ n: 0, a: made('nosend'), b: got('unproven'), request: 'unmined', refused: 'verdict' })
     const refused = await abortOf(w.rpc, proven.rows.A.reference); assert.ok(refused.error?.message.endsWith(SENT(proven.t)), JSON.stringify(refused))

@@ -225,27 +225,6 @@ pub(crate) const RECORD_TAKEN_SQL: &str = "UPDATE proven_tx_reqs SET history = j
          ELSE json_object('previous', history) END, \
     '$.broadcastTaken', json_object('when', ?, 'by', ?)) WHERE txid = ?";
 
-/// The place in the monitor's queue of a waiting request (`unsent`), kept
-/// under the history's own `queuedAt` key as a time (seconds): when a user
-/// queued it, later by 3 seconds for each other request of that user's that
-/// waits (a pass is 300 seconds and sends 100). `send_waiting` sends in that
-/// order, so one user's many leave room for each other user, and a request
-/// that has waited comes up whatever is queued after it. A second user who
-/// queues it can only bring it forward. Reads the caller's own sent or waiting
-/// transactions and the request of each. Binds: user_id, txid, txid.
-pub(crate) const QUEUED_AT_SQL: &str = "UPDATE proven_tx_reqs SET history = (\
-    WITH place AS (SELECT CAST(strftime('%s', 'now') AS INTEGER) + 3 * COUNT(*) AS at \
-         FROM transactions t CROSS JOIN proven_tx_reqs w ON w.txid = t.txid \
-         WHERE t.user_id = ? AND t.status IN ('sending', 'unproven') \
-           AND w.status IN ('unsent', 'sending') AND w.txid != ?) \
-    SELECT json_set(\
-        CASE WHEN json_valid(history) AND json_type(history) = 'object' THEN history \
-             ELSE json_object('previous', history) END, \
-        '$.queuedAt', MIN(place.at, COALESCE(\
-            CASE WHEN json_valid(history) THEN json_extract(history, '$.queuedAt') END, place.at))) \
-      FROM place) \
-     WHERE txid = ? AND status = 'unsent'";
-
 /// Why a broadcast request was marked refused (`invalid`, `doubleSpend`),
 /// under the history's own `refusal` key: `{when, by, outcome, detail,
 /// secondSource}`. `outcome` is `invalidTx`, `doubleSpend` or `aborted`;
@@ -457,24 +436,9 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         .await
     }
 
-    /// Give the caller's request for `txid`, if it waits on a send, its place
-    /// in the monitor's queue (`QUEUED_AT_SQL`). An error is logged, never
-    /// answered: the request waits all the same.
-    pub(super) async fn take_place_in_queue(&self, user_id: i64, txid: &str) {
-        let placed = Query::new(QUEUED_AT_SQL)
-            .bind(user_id)
-            .bind(txid)
-            .bind(txid)
-            .execute(self.db)
-            .await;
-        if let Err(e) = placed {
-            worker::console_error!("the queue place of {} was not written: {}", txid, e);
-        }
-    }
-
     /// Append a hint to the request for `txid`; with `retry`, a request in
     /// flight or waiting waits for the monitor's send. The attempt is counted
-    /// where no other user holds the transaction: it is that user's place too.
+    /// where no other user holds the transaction: it is that user's send too.
     pub(super) async fn record_hint(
         &self,
         user_id: i64,

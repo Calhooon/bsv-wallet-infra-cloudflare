@@ -896,7 +896,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             }
         }
-        self.take_place_in_queue(user_id, provided_txid).await;
         bench.lap("broadcast");
 
         // =====================================================================
@@ -958,7 +957,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .bind(user_id)
                 .execute(self.db)
                 .await?;
-                self.take_place_in_queue(user_id, sw_txid).await;
             }
         }
         bench.done();

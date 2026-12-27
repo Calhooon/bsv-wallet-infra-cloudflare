@@ -1499,7 +1499,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         return Err(e);
                     }
                 };
-                self.take_place_in_queue(user_id, &txid).await;
                 // Every outcome but a take gives back what step 7b
                 // transitioned: the refusals, the policy hold, a payment at
                 // rest queued for the monitor's send, and the transient fault.

@@ -51,10 +51,6 @@ shape changes.
   certificates: `1` for one relinquished, `0` for any other number.
 - **`updateTransactionStatusAfterBroadcast`** with `success` false counts an
   attempt only on a request no other user holds.
-- **The monitor's send** takes waiting requests by their attempts, then by the
-  place each took when it was queued: the time, and 3 seconds more for each
-  other request of the same user's that waited. What is answered does not
-  change.
 - **The monitor's proof pass** also reads a request that waits (`nosend`,
   `unsent`, `unprocessed`) while its transaction's maker cannot abort it: it
   asks for that transaction's own proof, by its id, once the second source
