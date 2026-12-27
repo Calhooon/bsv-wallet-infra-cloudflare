@@ -202,10 +202,6 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   }
 
   // A caller the server has not seen: no row of its own is written either.
-  const stranger = session(PrivateKey.fromRandom())
-  const output = { lockingScript: '51', satoshis: 1000, outputDescription: 'an output' }
-  await check('createAction with many labels, each within its own bound and together over the call\'s, is refused and nothing of it is stored', () =>
-    refused(stranger, 'createAction', { description: 'an action', labels: Array.from({ length: 219 }, (_, i) => `${i} `.padEnd(300, 'l')), outputs: [output] }, CALL_REFUSAL))
   // (Its largest calls are 1.9 MB: a longer one is signed for longer than the local
   // server keeps an idle connection.)
   const stranger = session(PrivateKey.fromRandom())
