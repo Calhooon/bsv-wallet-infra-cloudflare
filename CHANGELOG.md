@@ -4,6 +4,20 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.7, 2026-12-27: a payment is credited when the network holds it
+
+- **A payment the network does not hold yet is not credited**: the call is
+  answered `ERR_NOT_JUDGED`, `cause: "other"`, the payment on record and none
+  of its outputs spendable; present the same payment again, and do not pay a
+  second time. It is credited, once, when its broadcast reaches the gate
+  status, a network source answers known or mined, or it carries its proof.
+- `INTERNALIZE_ZERO_CONF` governs nothing: the answers are the same under
+  either value.
+
+### Tests
+
+- `tests/worker_answers.mjs`, `q1` to `q9`, under each value of the setting.
+
 ## 0.8.6, 2026-12-26: the lock holds serde_json 1.0.157 and ecdsa 0.17.1
 
 - **serde_json 1.0.157**, the requirement and the lock; **ecdsa 0.17.1**, the

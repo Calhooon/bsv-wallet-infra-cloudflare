@@ -517,37 +517,41 @@ try {
   }
   const userB = (await w.db.prepare('SELECT user_id FROM users WHERE identity_key = ?').bind(keyB.toPublicKey().toString()).first()).user_id
   const rowsOf = async t => (await w.db.prepare('SELECT vout, spendable, change, custom_instructions IS NOT NULL AS kept FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, userB).all()).results.map(o => [o.vout, o.spendable, o.change, o.kept])
-  await check('h1 a second presentation of a held payment at rest names a wallet payment, a basket insertion with instructions and one without: each new row is written by its INSERT held where the monitor frees it (the payment, the insertion with instructions), offered where not', async () => {
+  // The answer of a payment the network is not known to hold yet: not judged, on record.
+  const notHeldYet = (r, t) => {
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.equal(r.error.parameter, 'tx')
+    assert.deepEqual(r.error.data, { code: 'ERR_NOT_JUDGED', cause: 'other', txid: t, input: null })
+  }
+  await check('h1 a second presentation of a held payment at rest names a wallet payment, a basket insertion with instructions and one without: each new row is written held by its INSERT', async () => {
     const n = 6601, { atomic, t } = largePayment(n, 3)
     const first = await presentAtRest(n, atomic, [paid(n, 0)])
-    assert.ok(first.r.result, JSON.stringify(first.r)); assert.equal(first.posts, 0)
+    notHeldYet(first.r, t); assert.equal(first.posts, 0)
     await w.exec('CREATE TABLE IF NOT EXISTS fixture_inserted (txid TEXT, vout INTEGER, spendable INTEGER)')
     await w.exec(`CREATE TRIGGER fixture_insert_seen AFTER INSERT ON outputs WHEN NEW.txid = '${t}' BEGIN INSERT INTO fixture_inserted VALUES (NEW.txid, NEW.vout, NEW.spendable); END`)
     let r
     try { r = await presentAtRest(n, atomic, [paid(n, 1), kept(2), plain(3)], 'again') } finally { await w.exec('DROP TRIGGER fixture_insert_seen') }
-    assert.ok(r.r.result, JSON.stringify(r.r)); assert.deepEqual([r.r.result.accepted, r.r.result.isMerge], [true, true])
+    notHeldYet(r.r, t)
     const seen = (await w.db.prepare('SELECT vout, spendable FROM fixture_inserted WHERE txid = ? ORDER BY vout').bind(t).all()).results.map(o => [o.vout, o.spendable])
-    assert.deepEqual(seen, [[1, 0], [2, 0], [3, 1]])
-    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0], [1, 0], [2, 0], [3, 1]])
+    assert.deepEqual(seen, [[1, 0], [2, 0], [3, 0]])
+    assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0], [1, 0], [2, 0], [3, 0]])
   })
-  await check('h2 a held payment at rest presented again by its user as a basket insertion without instructions: not re-classed (mergeResults merged false), kept a wallet payment, and offered at the monitor\'s take', async () => {
+  await check('h2 a held payment at rest presented again by its user as a basket insertion without instructions: not judged and not re-classed, kept a wallet payment, and offered at the monitor\'s take', async () => {
     const n = 6602, { atomic, t } = largePayment(n)
     const first = await presentAtRest(n, atomic, [paid(n, 0)])
-    assert.ok(first.r.result, JSON.stringify(first.r))
+    notHeldYet(first.r, t)
     assert.deepEqual(await rowsOf(t), [[0, 0, 1, 0]])
     const again = await presentAtRest(n, atomic, [plain(0)], 'again')
-    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.r.result.isMerge, true)
-    assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: false }])
+    notHeldYet(again.r, t)
     assert.deepEqual(await rowsOf(t), [[0, 0, 1, 0]])
     arcTakes = true
     try { await monitorRun() } finally { arcTakes = false }
     assert.deepEqual(await rowsOf(t), [[0, 1, 1, 0]])
   })
-  await check('h3 a held payment at rest presented again as a basket insertion with instructions: re-classed (still freed by the monitor), merged', async () => {
+  await check('h3 a held payment at rest presented again as a basket insertion with instructions: not judged, re-classed and held', async () => {
     const n = 6603, { atomic, t } = largePayment(n)
     await presentAtRest(n, atomic, [paid(n, 0)])
     const again = await presentAtRest(n, atomic, [kept(0)], 'again')
-    assert.ok(again.r.result, JSON.stringify(again.r)); assert.deepEqual(again.r.result.mergeResults, [{ outputIndex: 0, merged: true }])
+    notHeldYet(again.r, t)
     assert.deepEqual(await rowsOf(t), [[0, 0, 0, 1]])
   })
   // A payment presented again with no broadcast request writes one, as a first presentation does.
@@ -556,7 +560,7 @@ try {
     return r ? { status: r.status, taken: !!JSON.parse(r.history || '{}').broadcastTaken } : null
   }
   const reqInsertErrs = t => w.exec(`CREATE TRIGGER fixture_req_insert_errs BEFORE INSERT ON proven_tx_reqs WHEN NEW.txid = '${t}' BEGIN SELECT RAISE(ABORT, 'fixture: the store errs'); END`)
-  await check('x1 a payment at rest with no broadcast request, presented again: the request stands queued unsent and the answer is a first presentation\'s (sendWithResults unproven, notDelayedResults serviceError); the monitor\'s take offers it', async () => {
+  await check('x1 a payment at rest with no broadcast request, presented again: the request stands queued unsent and the answer is a first presentation\'s, not judged; the monitor\'s take offers it', async () => {
     const n = 6701, { atomic, t } = largePayment(n)
     await reqInsertErrs(t)
     let first
@@ -564,9 +568,7 @@ try {
     assert.ok(first.r.error, JSON.stringify(first.r)); assert.equal(await reqOf(t), null)
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
     const again = await presentAtRest(n, atomic, [paid(n, 0)], 'again')
-    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.posts, 0)
-    assert.deepEqual([again.r.result.accepted, again.r.result.isMerge], [true, true])
-    assert.deepEqual(answerOf(again), { swr: [[t, 'unproven']], ndr: [[t, 'serviceError']] })
+    notHeldYet(again.r, t); assert.equal(again.posts, 0)
     assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
     arcTakes = true
@@ -589,12 +591,11 @@ try {
     assert.deepEqual(await reqOf(t), { status: 'unmined', taken: true })
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 1]])
   })
-  await check('x3 a merge onto a row whose request stands sends nothing and writes no request', async () => {
+  await check('x3 a payment at rest presented again, its request standing unsent: not judged, nothing sent, the request as it was', async () => {
     const n = 6703, { atomic, t } = largePayment(n, 1)
-    const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
+    const first = await presentAtRest(n, atomic, [paid(n, 0)]); notHeldYet(first.r, t)
     const again = await presentAtRest(n, atomic, [paid(n, 1)], 'again')
-    assert.ok(again.r.result, JSON.stringify(again.r)); assert.equal(again.posts, 0)
-    assert.deepEqual(answerOf(again), { swr: null, ndr: null })
+    notHeldYet(again.r, t); assert.equal(again.posts, 0)
     assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
   })
   await check('x4 a payment with no broadcast request presented again, naming another output, while the broadcaster gives no answer: both outputs held, the request standing, nothing taken', async () => {
@@ -608,14 +609,14 @@ try {
       assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0]])
       again = await internalizeB(n, atomic, 1)
     } finally { arcade = 'accept' }
-    assert.ok(again.result, JSON.stringify(again)); assert.equal(again.result.isMerge, true)
+    notHeldYet(again, t)
     const req = await reqOf(t)
     assert.ok(req, 'no request'); assert.equal(req.taken, false)
     assert.deepEqual((await rowsOf(t)).map(([v, s]) => [v, s]), [[0, 0], [1, 0]])
   })
   await check('a1 the monitor\'s send of a payment at rest asks arc.gorillapool.io alone, and it alone decides; a page that is not an ARC answer is no answer, whatever its words', async () => {
     const n = 6801, { atomic, t } = largePayment(n)
-    const first = await presentAtRest(n, atomic, [paid(n, 0)]); assert.ok(first.r.result, JSON.stringify(first.r))
+    const first = await presentAtRest(n, atomic, [paid(n, 0)]); notHeldYet(first.r, t)
     assert.deepEqual(await reqOf(t), { status: 'unsent', taken: false })
     arcHosts.length = 0; arcPages = true
     try { await monitorRun() } finally { arcPages = false }
@@ -625,5 +626,128 @@ try {
   })
   // END
 } finally { await w.mf.dispose() }
+// A payment is credited only when the network is known to hold it, whatever INTERNALIZE_ZERO_CONF
+// is set to. `said`: the broadcaster's answer (seen, accepted with no seen word, a policy refusal,
+// down); `holds`: the txids the second source knows; `source`: whether it answers at all.
+for (const setting of ['true', 'false']) {
+  let said = 'accepted', source = true, sends = 0
+  const holds = new Set()
+  const q = await boot({ BROADCASTER: 'arcade', ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: setting, BEEF_AT_REST_BUCKET: 'fixture-beefs' }, async request => {
+    const url = new URL(request.url)
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+    if (url.host === 'arcade.test' && request.method === 'POST' && ['/tx', '/txs'].includes(url.pathname)) {
+      sends++
+      if (said === 'policy') return json({ error: 'transaction failed validation', reason: 'local fixture policy refusal 465', status: 465, title: 'fixture' }, 400)
+      if (said === 'down') return json({ error: 'local fixture outage' }, 503)
+      return json({ txStatus: 'RECEIVED' }, 202)
+    }
+    if (url.host === 'arcade.test' && url.pathname === '/events') return new Response(`data: ${JSON.stringify({ txid: url.searchParams.get('callbackToken'), txStatus: said === 'seen' ? 'SEEN_ON_NETWORK' : 'ACCEPTED_BY_NETWORK' })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+    if (url.host === 'arcade.test' && url.pathname === '/policy') return json({ policy: { miningFee: { satoshis: 100, bytes: 1000 } } })
+    if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
+      const height = Number(url.searchParams.get('height'))
+      return json({ status: 'success', value: { merkleRoot: roots.get(height) ?? '00'.repeat(32), height } })
+    }
+    if (url.host === 'api.whatsonchain.com' && request.method === 'POST' && url.pathname.endsWith('/txs/status')) {
+      if (!source) return new Response('local fixture refusal', { status: 400 })
+      const { txids } = JSON.parse(await request.text())
+      return json(txids.map(t => holds.has(t) ? { txid: t } : { txid: t, error: 'unknown' }))
+    }
+    return new Response('not found', { status: 404 })
+  })
+  try {
+    const key = PrivateKey.fromRandom(), rpc = q.session(key)
+    const user = (await rpc('findOrInsertUser', [key.toPublicKey().toString()])).result.user.userId
+    const from = PrivateKey.fromRandom().toPublicKey().toString()
+    const bucket = await q.mf.getR2Bucket('BEEF_AT_REST')
+    const pay = (n, index = 0) => ({ outputIndex: index, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: Buffer.from(`q${n + index}`).toString('base64'), senderIdentityKey: from } })
+    const shelf = index => ({ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'shelf' } })
+    // A payment of `outputs` outputs over a funding proven at 800000 + n; `large` puts it past the
+    // D1 line, so that at rest it is never posted from the call.
+    const make = (n, outputs = 1, large = false) => {
+      const funding = raw(Buffer.alloc(32, n % 256), 0x51, n, 1, 1000 * outputs)
+      const carrier = Buffer.concat([Buffer.from([0x00, 0x6a, 0x4d, 0x88, 0x13]), Buffer.alloc(5000, 0x5a)])
+      const length = Buffer.alloc(3); length[0] = 0xfd; length.writeUInt16LE(carrier.length, 1)
+      const subject = large
+        ? Buffer.concat([u32(1), Buffer.from([1]), hash(funding), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([outputs + 1]), ...Array.from({ length: outputs }, () => Buffer.concat([sats(1000), Buffer.from([1, 0x51])])), sats(0), length, carrier, u32(n + 1)])
+        : raw(hash(funding), 0x51, n + 1, outputs)
+      roots.set(800000 + n, Buffer.from(hash(funding)).reverse().toString('hex'))
+      return { n, subject, t: txid(subject), atomic: Buffer.concat([u32(0x01010101), hash(subject), bumped(funding, 800000 + n), Buffer.from([2, 1, 0]), funding, Buffer.from([0]), subject]) }
+    }
+    const call = async (args, outputs) => {
+      const before = sends
+      const r = await rpc('internalizeAction', [{ identityKey: '' }, { ...args, outputs, description: 'a payment', labels: [], seekPermission: false }])
+      return { r, sent: sends - before }
+    }
+    const inline = (p, outputs = [pay(p.n)], atomic = p.atomic) => call({ tx: atomic.toString('hex') }, outputs)
+    const rest = async (p, outputs = [pay(p.n)]) => {
+      const r2Key = `fixture/q-${p.n}.beef`
+      const object = await bucket.put(r2Key, new Uint8Array(p.atomic), { customMetadata: { 'recipient-identity-key': key.toPublicKey().toString() } })
+      return call({ beefAtRest: { r2Key, size: p.atomic.length, etag: object.etag, bucket: 'fixture-beefs' } }, outputs)
+    }
+    const balance = async () => (await rpc('getBalance', [{ identityKey: '' }, { basket: 'default' }])).result.balance
+    const spendable = async t => (await q.db.prepare('SELECT spendable FROM outputs WHERE txid = ? AND user_id = ? ORDER BY vout').bind(t, user).all()).results.map(o => o.spendable)
+    const rows = async t => [(await q.db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE txid = ?').bind(t).first()).n, (await q.db.prepare('SELECT COUNT(*) AS n FROM proven_tx_reqs WHERE txid = ?').bind(t).first()).n]
+    const notJudged = r => t => {
+      assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r)); assert.equal(r.error.parameter, 'tx')
+      assert.deepEqual(r.error.data, { code: 'ERR_NOT_JUDGED', cause: 'other', txid: t, input: null })
+      assert.equal(r.error.message, `Transaction ${t} is not judged: the network is not known to hold it yet. The payment is on record and is not credited: present the same payment again, and do not pay a second time.`)
+    }
+    // Presented while the network does not hold it: answered not judged, nothing credited.
+    const heldBack = async (p, present) => {
+      const before = await balance()
+      const { r } = await present(p)
+      notJudged(r)(p.t)
+      assert.deepEqual([...new Set(await spendable(p.t))], [0]); assert.equal(await balance(), before); assert.deepEqual(await rows(p.t), [1, 1])
+    }
+    // Presented once the network holds it: credited `value`, and once.
+    const credited = async (p, present, value = 1000) => {
+      const before = await balance()
+      for (const [i, isMerge] of [true, true].entries()) {
+        const { r } = await present(p)
+        assert.ok(r.result, `presentation ${i}: ${JSON.stringify(r)}`); assert.deepEqual([r.result.accepted, r.result.isMerge, r.result.txid], [true, isMerge, p.t])
+        assert.deepEqual([...new Set(await spendable(p.t))], [1]); assert.equal(await balance(), before + value, `presentation ${i}`); assert.deepEqual(await rows(p.t), [1, 1])
+      }
+    }
+    const on = `INTERNALIZE_ZERO_CONF=${setting}`
+    const first = make(7000)
+    await check(`q1 ${on}: a payment the broadcaster accepts with no seen word is answered ERR_NOT_JUDGED; no output of it is spendable, the balance is unchanged`, async () => { said = 'accepted'; await heldBack(first, inline) })
+    await check(`q2 ${on}: the same payment presented again while the network does not hold it: the same answer, nothing credited, one transaction row and one request`, async () => { said = 'accepted'; await heldBack(first, inline); await heldBack(first, inline) })
+    await check(`q3 ${on}: the same payment presented again once the broadcast is seen: credited once`, async () => { said = 'seen'; await credited(first, inline) })
+    await check(`q4 ${on}: a payment held back, presented again once a network source knows it, the broadcaster still without a seen word: credited once`, async () => {
+      const p = make(7010); said = 'accepted'
+      await heldBack(p, inline); holds.add(p.t); await credited(p, inline)
+    })
+    for (const [i, [label, answer]] of [['a policy refusal', 'policy'], ['no answer from the broadcaster', 'down']].entries()) {
+      await check(`q5 ${on}: ${label} is not the network's word: ERR_NOT_JUDGED, nothing credited, the same presented again; credited once when seen`, async () => {
+        const p = make(7020 + 10 * i); said = answer
+        await heldBack(p, inline); await heldBack(p, inline); said = 'seen'; await credited(p, inline)
+      })
+    }
+    await check(`q6 ${on}: a payment at rest queued for the monitor's send: ERR_NOT_JUDGED, nothing credited, the same presented again; credited once when a network source knows it`, async () => {
+      const p = make(7040, 1, true); said = 'seen'
+      await heldBack(p, rest); await heldBack(p, rest); holds.add(p.t); await credited(p, rest)
+    })
+    await check(`q7 ${on}: a payment no network source answers for: ERR_NOT_JUDGED, nothing credited; credited once when seen`, async () => {
+      const p = make(7050); said = 'accepted'; source = false
+      try { await heldBack(p, inline) } finally { source = true }
+      said = 'seen'; await credited(p, inline)
+    })
+    await check(`q8 ${on}: a wallet payment and a basket insertion without instructions in one payment: both held back, both credited once when seen`, async () => {
+      const p = make(7060, 2), both = x => inline(x, [pay(x.n), shelf(1)]); said = 'accepted'
+      await heldBack(p, both); await heldBack(p, both); said = 'seen'; await credited(p, both)
+    })
+    await check(`q9 ${on}: a payment held back, presented again with its own proof: credited once; a payment seen at once is credited in its first call`, async () => {
+      const p = make(7070), height = 900900; said = 'accepted'
+      await heldBack(p, inline)
+      roots.set(height, Buffer.from(hash(p.subject)).reverse().toString('hex'))
+      const proven = Buffer.concat([u32(0x01010101), hash(p.subject), provenBeef(p.subject, height)])
+      await credited(p, x => inline(x, [pay(x.n)], proven))
+      const now = make(7080), before = await balance(); said = 'seen'
+      const { r, sent } = await inline(now)
+      assert.deepEqual(r.result, { accepted: true, isMerge: false, txid: now.t, satoshis: 1000 }, JSON.stringify(r)); assert.equal(sent, 1)
+      assert.deepEqual(await spendable(now.t), [1]); assert.equal(await balance(), before + 1000)
+    })
+  } finally { await q.mf.dispose() }
+}
 console.log(`Answer Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

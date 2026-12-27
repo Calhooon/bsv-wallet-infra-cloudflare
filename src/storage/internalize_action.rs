@@ -13,10 +13,7 @@ use crate::beef_at_rest::{AtRestBucket, BeefAtRest};
 use crate::d1::Query;
 use crate::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::error::{Error, Result};
-use crate::types::{
-    merge_noop, MergeResult, ReviewActionResult, ReviewActionResultStatus, SendWithResult,
-    StorageInternalizeActionResult,
-};
+use crate::types::{merge_noop, MergeResult, StorageInternalizeActionResult};
 use bsv_sdk::transaction::{Beef, Txid};
 use bsv_sdk::wallet::{BasketInsertion, InternalizeActionArgs, WalletPayment};
 use chrono::Utc;
@@ -326,15 +323,14 @@ const INTERNALIZE_INSERT_TX_SQL: &str = "INSERT INTO transactions ( \
 const INTERNALIZE_EXISTING_OUTPUTS_SQL: &str = "SELECT output_id, user_id, transaction_id, \
         basket_id, txid, vout, satoshis, script_length, script_offset, type, provided_by, \
         purpose, spendable, change, derivation_prefix, derivation_suffix, \
-        sender_identity_key, custom_instructions, created_at, updated_at \
+        sender_identity_key, custom_instructions, spent_by, created_at, updated_at \
      FROM outputs WHERE user_id = ? AND txid = ?";
 
 /// A wallet payment's outputs row. The schema holds one row to
 /// (transaction_id, vout, user_id); when one stands the statement writes
 /// nothing (`changes == 0`) and the output is merged onto that row. The
 /// script follows by a second statement (the blob store needs the row's id).
-/// A wallet payment's row is one the monitor frees: it is written held
-/// (spendable 0) when `offer` is 0, offered when 1.
+/// It is written held (spendable 0) when `offer` is 0, offered when 1.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
 /// script_length, offer, derivation_prefix, derivation_suffix,
 /// sender_identity_key, created_at, updated_at.
@@ -347,37 +343,28 @@ const INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
 /// A basket insertion's outputs row, under the same key and the same rule;
-/// written held (spendable 0) when `offer` is 0 and it carries its
-/// instructions (one the monitor frees), else offered.
+/// written held (spendable 0) when `offer` is 0, offered when 1.
 /// Binds: user_id, transaction_id, basket_id, txid, vout, satoshis,
-/// script_length, offer, custom_instructions, custom_instructions,
-/// created_at, updated_at.
+/// script_length, offer, custom_instructions, created_at, updated_at.
 const INTERNALIZE_INSERT_BASKET_OUTPUT_SQL: &str = "INSERT INTO outputs ( \
         user_id, transaction_id, basket_id, txid, vout, satoshis, \
         locking_script, script_length, type, spendable, change, \
         custom_instructions, provided_by, purpose, created_at, updated_at \
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', \
-        CASE WHEN ? = 0 AND ? IS NOT NULL THEN 0 ELSE 1 END, 0, \
+     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'custom', ?, 0, \
         ?, 'storage', 'receive', ?, ?) \
      ON CONFLICT(transaction_id, vout, user_id) DO NOTHING";
 
-/// The outputs the monitor offers again at the send's take and at the stored
-/// proof (`send_waiting`, `store_proof_result`): a wallet payment's
-/// (`change = 1`), and a basket insertion's that carries its instructions.
-/// The call's hold below, and a merge's INSERTs above, hold an output only
-/// where it is one of these.
-macro_rules! freed_by_the_monitor {
-    () => {
-        "(change = 1 OR custom_instructions IS NOT NULL)"
-    };
-}
-
-/// A call's outputs held until the monitor frees them.
-/// Binds: updated_at, transaction_id, user_id.
-const HOLD_CALL_OUTPUTS_SQL: &str = concat!(
-    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ? AND ",
-    freed_by_the_monitor!()
-);
+/// The outputs a call names (a JSON array of their indexes), offered once
+/// the network is known to hold their transaction: the rows an internalize
+/// wrote held and nothing has written since. Every write that spends or
+/// relinquishes a row moves its `updated_at`, so such a row is never offered
+/// again here.
+/// Binds: updated_at, transaction_id, user_id, the indexes.
+const OFFER_HELD_OUTPUTS_SQL: &str = "UPDATE outputs SET spendable = 1, updated_at = ? \
+     WHERE transaction_id = ? AND user_id = ? \
+       AND vout IN (SELECT value FROM json_each(?)) \
+       AND spendable = 0 AND spent_by IS NULL AND basket_id IS NOT NULL \
+       AND purpose = 'receive' AND updated_at = created_at";
 
 /// Whether a broadcast request stands for the txid. Binds: txid.
 const REQ_STANDS_SQL: &str = "SELECT 1 AS one FROM proven_tx_reqs WHERE txid = ? LIMIT 1";
@@ -396,24 +383,26 @@ const INTERNALIZE_INSERT_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
 /// What an internalize broadcast left for the caller.
 #[derive(Clone, PartialEq, Eq)]
 enum PostOutcome {
-    /// Accepted, already known, or proven: nothing to hold.
+    /// The network is known to hold it (the broadcast reached the gate
+    /// status, a network source answers known or mined) or it is proven: the
+    /// one outcome that credits.
     Sent,
-    /// A transient fault: outputs demoted, the payer's inputs restored.
+    /// No word that the network holds it: the outputs stay held, the payer's
+    /// inputs are restored, and the call is answered not judged.
     Transient,
-    /// A policy refusal (B5, #50): outputs demoted, inputs held, the req
-    /// queued `unsent` for the monitor's re-announce.
+    /// A policy refusal (B5, #50) of a transaction no network source knows:
+    /// held and answered as `Transient`, the req queued `unsent` for the
+    /// monitor's re-announce.
     PolicyHeld,
     /// A BEEF at rest the second source does not know, or gives no answer
-    /// for: never posted from the request; the outputs the monitor frees are
-    /// held until its send of it is taken or its proof is stored, the inputs are
-    /// given back, and a request this call writes, or a standing `nosend`
-    /// one, is queued `unsent` for the monitor's send.
+    /// for: never posted from the request, held and answered as `Transient`;
+    /// a request this call writes, or a standing `nosend` one, is queued
+    /// `unsent` for the monitor's send.
     Queued,
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source could not be asked (an error): the rows are held, as a
-    /// transient fault's are, but never credited, whatever
-    /// INTERNALIZE_ZERO_CONF says, and the call is refused. The refusal's
-    /// words, kept on the request.
+    /// transient fault's are, and the call is refused. The refusal's words,
+    /// kept on the request.
     RefusalHeld(String),
     /// The broadcaster refused it (double-spend or invalid) and the second
     /// source answered that it does not know it: the call is refused; the
@@ -521,6 +510,7 @@ struct OutputRow {
     derivation_suffix: Option<String>,
     sender_identity_key: Option<String>,
     custom_instructions: Option<String>,
+    spent_by: Option<f64>,
     created_at: Option<String>,
     updated_at: Option<String>,
 }
@@ -542,7 +532,7 @@ impl OutputRow {
             provided_by: self.provided_by.unwrap_or_else(|| "you".to_string()),
             purpose: self.purpose,
             output_description: None,
-            spent_by: None,
+            spent_by: self.spent_by.map(|v| v as i64),
             sequence_number: None,
             spending_description: None,
             spendable: self.spendable.map(|v| v != 0.0).unwrap_or(false),
@@ -605,6 +595,9 @@ struct OutputData {
     existing_output_id: Option<i64>,
     existing_basket_id: Option<i64>,
     existing_is_change: bool,
+    /// The row that stands is credited: offered, spent or relinquished, not
+    /// held.
+    existing_credited: bool,
 }
 
 impl OutputData {
@@ -880,36 +873,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 return Err(held_refused(&txid, &answer));
             }
         }
-        // What this call writes is offered (spendable 1) unless it merges,
-        // with no proof of its own, onto a row that is not `completed` and
-        // whose request records neither a proof nor a broadcaster's take:
-        // then a new output the monitor frees is held, and a re-basketed
-        // wallet payment keeps its spendable, as the presentation that wrote
-        // the row left it. A first presentation is decided at step 10.
-        //
-        // A merge with no proof onto a row that is not `completed`, for whose
-        // txid no broadcast request stands, goes through step 10's
-        // send-or-hold as a first presentation does: the request is written
-        // and the transaction sent or queued. What it writes that the
-        // monitor frees is held, and stays held until the take offers it.
-        let heal = match &existing_tx {
-            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
-                Query::new(REQ_STANDS_SQL)
-                    .bind(txid.as_str())
-                    .fetch_optional::<serde_json::Value>(self.db)
-                    .await?
-                    .is_none()
-            }
-            _ => false,
-        };
-        let offer: i64 = match &existing_tx {
-            _ if heal => 0,
-            Some(etx) if !has_proof && !matches!(etx.status, TransactionStatus::Completed) => {
-                i64::from(self.standing_req_offers(&txid).await?)
-            }
-            _ => 1,
-        };
-
         // Step 4: Extract and validate output specifications
         let mut outputs_data: Vec<OutputData> = Vec::new();
         for output_spec in &args.outputs {
@@ -961,6 +924,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 existing_output_id: None,
                 existing_basket_id: None,
                 existing_is_change: false,
+                existing_credited: false,
             });
         }
 
@@ -977,9 +941,36 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     od.existing_output_id = Some(eo.output_id);
                     od.existing_basket_id = eo.basket_id;
                     od.existing_is_change = eo.change;
+                    od.existing_credited =
+                        eo.spendable || eo.spent_by.is_some() || eo.basket_id.is_none();
                 }
             }
         }
+
+        // A payment is credited only when the network is known to hold it.
+        // With no proof of its own, on no row or on one that is not
+        // `completed`, and with no proof or take on its request, a call asks
+        // the network at step 10 (`ask`) and writes what it writes held
+        // (`offer` 0): only that step's `Sent` offers it. A payment whose
+        // named outputs are all credited already is merged as it stands.
+        let awaits = !has_proof
+            && !matches!(&existing_tx, Some(etx) if matches!(etx.status, TransactionStatus::Completed));
+        let known_held = !awaits || (is_merge && self.standing_req_offers(&txid).await?);
+        let offer = i64::from(known_held);
+        let req_stands = is_merge
+            && !known_held
+            && Query::new(REQ_STANDS_SQL)
+                .bind(txid.as_str())
+                .fetch_optional::<serde_json::Value>(self.db)
+                .await?
+                .is_some();
+        let own_nosend =
+            matches!(&existing_tx, Some(etx) if matches!(etx.status, TransactionStatus::NoSend));
+        let ask = is_merge
+            && !known_held
+            && (!req_stands || own_nosend || outputs_data.iter().any(|od| !od.existing_credited));
+        let named = serde_json::json!(outputs_data.iter().map(|od| od.vout).collect::<Vec<_>>())
+            .to_string();
 
         // Step 6: Calculate satoshi changes (from what step 5 read; step 9
         // corrects the sum for an output whose row another call wrote since)
@@ -1030,11 +1021,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             // proof pipeline forever (funds invisible). BUMP present ⇒
             // 'completed'; else 'unproven' and the req flips to 'unmined' so
             // the monitor proves it. Chain-factual: the counterparty holds
-            // the tx (and possibly its proof) in hand.
-            if matches!(
-                existing_tx.as_ref().unwrap().status,
-                TransactionStatus::NoSend
-            ) {
+            // the tx (and possibly its proof) in hand. A call that asks the
+            // network over a standing request leaves both to its take.
+            if own_nosend && !(ask && req_stands) {
                 let promoted = if has_proof { "completed" } else { "unproven" };
                 Query::new(
                     "UPDATE transactions SET status = ?, updated_at = ? WHERE transaction_id = ? AND status = 'nosend'",
@@ -1161,9 +1150,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // that changes 0 rows (relinquished/terminal row) must be visible
         // in the result, never a silent accepted:true.
         let mut merge_results: Vec<MergeResult> = Vec::new();
-        // #56 fix 14: the broadcast-failure demotion (spendable=0 pending
-        // the monitor) must be visible in the result.
-        let mut outputs_demoted = false;
 
         // Each output is taken from a queue. An output whose insert writes
         // nothing (the schema holds one row to (transaction_id, vout,
@@ -1214,7 +1200,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             SET basket_id = ?, type = 'P2PKH', change = 1,
                                 spendable = CASE WHEN spent_by IS NULL AND ? = 1 THEN 1 ELSE spendable END,
                                 derivation_prefix = ?, derivation_suffix = ?,
-                                sender_identity_key = ?, custom_instructions = NULL, updated_at = ?
+                                sender_identity_key = ?, custom_instructions = NULL,
+                                updated_at = CASE WHEN spendable = 0 AND spent_by IS NULL
+                                    AND updated_at = created_at THEN updated_at ELSE ? END
                             WHERE output_id = ? AND (basket_id IS NOT NULL OR spent_by IS NULL)"#,
                         )
                         .bind(change_basket_id)
@@ -1318,7 +1306,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             r#"UPDATE outputs
                             SET basket_id = ?, type = 'custom', change = 0,
                                 custom_instructions = ?, derivation_prefix = NULL,
-                                derivation_suffix = NULL, sender_identity_key = NULL, updated_at = ?
+                                derivation_suffix = NULL, sender_identity_key = NULL,
+                                updated_at = CASE WHEN spendable = 0 AND spent_by IS NULL
+                                    AND updated_at = created_at THEN updated_at ELSE ? END
                             WHERE output_id = ? AND basket_id IS NOT NULL
                               AND NOT (? IS NULL AND spendable = 0 AND spent_by IS NULL
                                        AND (change = 1 OR custom_instructions IS NOT NULL))"#,
@@ -1354,7 +1344,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                             .bind(od.satoshis as i64)
                             .bind(od.locking_script.len() as i64)
                             .bind(offer)
-                            .bind(insertion.custom_instructions.as_deref())
                             .bind(insertion.custom_instructions.as_deref())
                             .bind(now)
                             .bind(now)
@@ -1398,13 +1387,25 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }
         }
 
+        // A merge of a payment the network is known to hold: the named
+        // outputs an earlier presentation left held are credited.
+        if is_merge && known_held {
+            Query::new(OFFER_HELD_OUTPUTS_SQL)
+                .bind(now)
+                .bind(transaction_id)
+                .bind(user_id)
+                .bind(named.as_str())
+                .execute(self.db)
+                .await?;
+        }
+
         // Step 10: Link proof or ensure monitoring
         //
         // Three-layer proof linking (matches TypeScript wallet-toolbox pattern):
         //   Layer 1: Inline link — if proven_tx exists, link immediately
         //   Layer 2: Monitor — create proven_tx_req so monitor finds/confirms proof
         //   Layer 3: Safety net — review_status() catches any missed links
-        if !is_merge || heal {
+        if !is_merge || ask {
             let mut linked = false;
 
             if has_proof {
@@ -1430,22 +1431,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 {
                     Ok(post) => post,
                     Err(e) => {
-                        // No take: the call answers the first error with the
-                        // outputs the monitor frees held and the inputs given
-                        // back; a hold or a restore that also fails is logged.
-                        if let Err(demote_err) = Query::new(HOLD_CALL_OUTPUTS_SQL)
-                            .bind(now)
-                            .bind(transaction_id)
-                            .bind(user_id)
-                            .execute(self.db)
-                            .await
-                        {
-                            worker::console_error!(
-                                "internalize: outputs of txid={} not held after an error: {}",
-                                txid,
-                                demote_err
-                            );
-                        }
+                        // No take: the call answers the first error with its
+                        // outputs held, as they were written, and the inputs
+                        // given back; a restore that also fails is logged.
                         if let Err(restore_err) = self
                             .restore_internalized_inputs(&input_transitions, now)
                             .await
@@ -1461,11 +1449,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 };
                 // Every outcome but a take gives back what step 7b
                 // transitioned: the refusals, the policy hold, a payment at
-                // rest queued for the monitor's send, and the transient fault
-                // whatever INTERNALIZE_ZERO_CONF says.
+                // rest queued for the monitor's send, and the transient fault.
                 // The restore and the steps after it are independent: when the
-                // restore errs, the credit of a transaction that was not taken
-                // is still taken back below, and the call then answers the
+                // restore errs, they run, and the call then answers the
                 // restore's error.
                 let restore = if post != PostOutcome::Sent {
                     self.restore_internalized_inputs(&input_transitions, now)
@@ -1473,11 +1459,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 } else {
                     Ok(())
                 };
-                // A merge that writes the broadcast request: at the take,
-                // the outputs the monitor frees are offered, as the
-                // monitor's take offers them (best-effort, as every write
-                // after a take is).
-                if heal && post == PostOutcome::Sent {
+                // The network holds it: a merge offers the outputs the monitor
+                // frees, as the monitor's take offers them, and every call
+                // the outputs it names (best-effort, as every write after a
+                // take is).
+                if ask && post == PostOutcome::Sent {
                     let freed = Query::new(crate::monitor::REMARK_FREED_OUTPUTS_SQL)
                         .bind(now)
                         .bind(txid.as_str())
@@ -1485,144 +1471,78 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                         .await;
                     written_after_take(&txid, "the outputs' offer", freed);
                 }
-                if let PostOutcome::Rejected(own) = &post {
-                    // The call already wrote its transaction row and its
-                    // spendable=1 outputs, and D1 has no rollback: the
-                    // compensation takes this call's credit back explicitly
-                    // (the reference internalizes in one transaction,
-                    // internalizeAction.ts:417-437).
-                    self.compensate_rejected_internalize(
-                        &txid,
-                        &raw_tx,
-                        transaction_id,
-                        user_id,
-                        own.as_ref(),
-                    )
-                    .await;
-                    restore?;
-                    return Err(self.tx_refused(&txid).await);
-                }
-                // A policy refusal (B5, #50) demotes whatever INTERNALIZE_ZERO_CONF
-                // says: Arcade files a script failure under 461 and an input sum
-                // short of the outputs under 465, so a refused payment is not
-                // credited until the tracker rule's evidence, the broadcaster's
-                // SEEN_ON_NETWORK on a later announce or a checked proof (the
-                // monitor's promotions), makes its outputs spendable.
-                let demote = match post {
-                    PostOutcome::Sent | PostOutcome::Rejected(..) => false,
-                    PostOutcome::Transient => !self.internalize_zero_conf,
-                    PostOutcome::PolicyHeld | PostOutcome::Queued | PostOutcome::RefusalHeld(_) => {
-                        true
-                    }
-                };
-
-                if demote {
-                    outputs_demoted = true; // #56 fix 14: canonical fields below
-                                            // Broadcast hit a network error (WoC down, DNS failure, timeout)
-                                            // or a policy refusal. Mark outputs non-spendable to prevent
-                                            // phantom UTXOs from inflating the user's balance. The monitor
-                                            // will retry the broadcast every 5 minutes and set spendable = 1
-                                            // once the broadcaster sees the transaction or it is confirmed
-                                            // on-chain.
-                                            //
-                                            // ZERO-CONF dev lever (env INTERNALIZE_ZERO_CONF=true): SKIP this
-                                            // demotion on a transient fault only. The operator funds from
-                                            // their own already-broadcast wallet, so the funding tx is
-                                            // genuinely on-network and the only reason it would land here is
-                                            // a transient provider hiccup (ARC/WoC timeout). Keeping
-                                            // spendable = 1 makes the deposit usable immediately (0-conf)
-                                            // instead of waiting ~1 block for the monitor to reconcile. The
-                                            // proven_tx_req still exists, so the monitor fetches the proof
-                                            // and completes the status normally. NOTE: a DoubleSpend/InvalidTx
-                                            // hard-rejects upstream in create_proven_tx_req, and a policy
-                                            // refusal is demoted under either setting; only the transient
-                                            // ServiceError path keeps its outputs here.
-                    let hold = if post == PostOutcome::Queued && self.internalize_zero_conf {
-                        // A transaction at rest queued for the monitor's send
-                        // holds what the monitor frees; with
-                        // INTERNALIZE_ZERO_CONF off it holds every output, as
-                        // a transient fault does.
-                        HOLD_CALL_OUTPUTS_SQL
-                    } else {
-                        "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?"
-                    };
-                    if let Err(e) = Query::new(hold)
+                if offer == 0 && post == PostOutcome::Sent {
+                    let offered = Query::new(OFFER_HELD_OUTPUTS_SQL)
                         .bind(now)
                         .bind(transaction_id)
                         .bind(user_id)
+                        .bind(named.as_str())
                         .execute(self.db)
-                        .await
+                        .await;
+                    written_after_take(&txid, "the named outputs' offer", offered);
+                }
+                if let PostOutcome::Rejected(own) = &post {
+                    // The call already wrote its transaction row and its
+                    // outputs, and D1 has no rollback: the compensation fails
+                    // them explicitly (the reference internalizes in one
+                    // transaction, internalizeAction.ts:417-437). An action
+                    // of the caller's own is the monitor's to end, with the
+                    // inputs it holds.
+                    if !existing_tx.as_ref().is_some_and(|etx| etx.is_outgoing) {
+                        self.compensate_rejected_internalize(
+                            &txid,
+                            &raw_tx,
+                            transaction_id,
+                            user_id,
+                            own.as_ref(),
+                        )
+                        .await;
+                    }
+                    restore?;
+                    return Err(self.tx_refused(&txid).await);
+                }
+                // A policy refusal is re-announced by the monitor: the row
+                // reads `sending` (`unsent` is the req's word, no transaction
+                // status) until send_waiting's accepted arm moves it to
+                // `unproven` and marks the caller's inputs again.
+                if post == PostOutcome::PolicyHeld {
+                    if let Err(e) = Query::new(
+                        "UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND status = 'unproven'",
+                    )
+                    .bind(now)
+                    .bind(transaction_id)
+                    .execute(self.db)
+                    .await
                     {
-                        // The first error is answered.
                         restore?;
                         return Err(e);
                     }
-                    // #22: the step-7b flips were rolled back above
-                    // (internalizeAction.ts:120-128, :626-636). A policy
-                    // refusal is re-announced by the monitor: the row reads
-                    // `sending` (`unsent` is the req's word, no transaction
-                    // status) until send_waiting's accepted arm moves it to
-                    // `unproven` and marks the caller's inputs again.
-                    if post == PostOutcome::PolicyHeld {
-                        if let Err(e) = Query::new(
-                            "UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND status = 'unproven'",
-                        )
-                        .bind(now)
-                        .bind(transaction_id)
-                        .execute(self.db)
-                        .await
-                        {
-                            restore?;
-                            return Err(e);
-                        }
-                    }
-                } else if post == PostOutcome::Transient && !heal {
-                    worker::console_log!(
-                        "internalize: broadcast ServiceError for {} but INTERNALIZE_ZERO_CONF=true — keeping outputs spendable (0-conf)",
-                        txid
-                    );
                 }
                 restore?;
-                if let PostOutcome::RefusalHeld(reason) = post {
+                match post {
+                    PostOutcome::Sent | PostOutcome::Rejected(_) => {}
                     // The rows stay held without credit; the caller is
                     // answered the refusal.
-                    return Err(held_refused(&txid, &reason));
+                    PostOutcome::RefusalHeld(reason) => return Err(held_refused(&txid, &reason)),
+                    PostOutcome::Transient | PostOutcome::PolicyHeld | PostOutcome::Queued => {
+                        worker::console_log!(
+                            "internalize: the network is not known to hold {}; held without credit",
+                            txid
+                        );
+                        return Err(network_not_known_error(&txid));
+                    }
                 }
             }
         }
 
         let noop = merge_noop(&merge_results);
-        // btc-relay #56 fix 14, CONFORMANT form (wallet-toolbox
-        // WalletStorage.interfaces.ts:272-303): a ServiceError demotion is
-        // expressed via the canonical fields — sendWithResults 'unproven'
-        // (a TS wallet's throwIfUnsuccessfulInternalizeAction tolerates it,
-        // matching accepted-and-spendable-once-confirmed) and
-        // notDelayedResults 'serviceError' (queued for delayed retries by
-        // the monitor). Valid on this path by construction: the demotion
-        // only fires for a non-merge tx unknown to storage (!linked).
-        let (send_with_results, not_delayed_results) = if outputs_demoted {
-            (
-                Some(vec![SendWithResult {
-                    txid: txid.clone(),
-                    status: "unproven".to_string(),
-                }]),
-                Some(vec![ReviewActionResult {
-                    txid: txid.clone(),
-                    status: ReviewActionResultStatus::ServiceError,
-                    competing_txs: None,
-                    competing_beef: None,
-                }]),
-            )
-        } else {
-            (None, None)
-        };
         Ok(StorageInternalizeActionResult {
             accepted: true,
             is_merge,
             txid,
             satoshis: net_satoshis,
-            send_with_results,
-            not_delayed_results,
+            send_with_results: None,
+            not_delayed_results: None,
             merge_results: if merge_results.is_empty() {
                 None
             } else {
@@ -1847,8 +1767,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(row.is_some_and(|r| r.standing == "proven" || r.standing == "taken"))
     }
 
-    /// Returns what the broadcast left: anything but `Sent` marks the outputs
-    /// non-spendable until the monitor confirms the broadcast.
+    /// Returns what the broadcast left: only `Sent` credits the payment.
     async fn create_proven_tx_req(
         &self,
         txid: &str,
@@ -1958,9 +1877,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 // A BEEF at rest is never made whole to be posted (NL-7). The
                 // subject the network already holds needs no broadcast; one it
                 // does not know, or gives no answer for, is queued for the
-                // monitor's send. Meanwhile, with INTERNALIZE_ZERO_CONF on, the
-                // outputs the monitor frees are held; with it off or unset,
-                // every output the call wrote is held (the demotion below).
+                // monitor's send, its outputs held.
                 BeefBlob::AtRest { .. } => {
                     if self.network_knows_txid(txid).await == NetworkWord::Knows {
                         Ok(crate::services::BroadcastResult {
@@ -1981,11 +1898,37 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             }
         };
+        // Where the broadcaster gave no word that the network holds the
+        // transaction, the second source is asked: known or mined is a take.
+        let judged = match &broadcast_result {
+            Ok(result) => result.seen_on_network,
+            // Each asks the second source in its own arm below.
+            Err(
+                crate::services::BroadcastError::DoubleSpend(_)
+                | crate::services::BroadcastError::InvalidTx(_),
+            ) => true,
+            Err(_) => queued,
+        };
+        let broadcast_result = if judged {
+            broadcast_result
+        } else if self.network_knows_txid(txid).await == NetworkWord::Knows {
+            Ok(crate::services::BroadcastResult {
+                txid: txid.to_string(),
+                tx_status: "known to the network".to_string(),
+                seen_on_network: true,
+            })
+        } else {
+            broadcast_result.and_then(|_| {
+                Err(crate::services::BroadcastError::ServiceError(
+                    "sent, and not known to the network yet".to_string(),
+                ))
+            })
+        };
         let mut policy_hint = None;
         let post = match broadcast_result {
             Err(_) if queued => PostOutcome::Queued,
             Ok(_result) => {
-                // Broadcast succeeded (new or already known) -- proceed
+                // The network holds it (new or already known) -- proceed
                 PostOutcome::Sent
             }
             Err(crate::services::BroadcastError::DoubleSpend(msg)) => {
@@ -2043,8 +1986,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 }
             }
             Err(crate::services::BroadcastError::ServiceError(_)) => {
-                // Service error -- proceed cautiously, monitor will retry broadcast.
-                // Caller must mark outputs non-spendable until broadcast is confirmed.
+                // No word that the network holds it: the outputs stay held.
                 PostOutcome::Transient
             }
             Err(crate::services::BroadcastError::PolicyRefusal(refusal)) => {
@@ -2411,6 +2353,24 @@ pub fn tx_refused_error(txid: &str, member: &str) -> Error {
              payment again, and do not pay a second time."
         ),
         data: serde_json::json!({ "code": TX_REFUSED_CODE, "txid": txid, "refusal": member }),
+    }
+}
+
+/// The answer of an internalizeAction whose transaction the network is not
+/// known to hold yet: not judged, in the shape every payment this server does
+/// not judge is answered in ([`crate::beef_at_rest::NOT_JUDGED_CODE`], `cause`
+/// `other`). The payment is on record, held without credit.
+pub fn network_not_known_error(txid: &str) -> Error {
+    Error::Refused {
+        message: format!(
+            "Transaction {txid} is not judged: the network is not known to hold it yet. The \
+             payment is on record and is not credited: present the same payment again, and do \
+             not pay a second time."
+        ),
+        data: serde_json::json!({
+            "code": crate::beef_at_rest::NOT_JUDGED_CODE, "cause": crate::node_word::OTHER,
+            "txid": txid, "input": null,
+        }),
     }
 }
 
@@ -3881,7 +3841,6 @@ mod tests {
                     1i64,
                     1i64,
                     Option::<&str>::None,
-                    Option::<&str>::None,
                     "t",
                     "t"
                 ],
@@ -4069,9 +4028,7 @@ mod tests {
         Rejected,
         /// A policy refusal (460 to 475 but 466).
         PolicyHeld,
-        /// No verdict, under INTERNALIZE_ZERO_CONF = true.
-        TransientZeroConf,
-        /// No verdict, under INTERNALIZE_ZERO_CONF = false.
+        /// No word that the network holds it.
         Transient,
     }
 
@@ -4079,9 +4036,7 @@ mod tests {
     /// (double-spend or invalid) given the second source's answer.
     fn mk_post_after_refusal(
         answer: std::result::Result<Vec<crate::services::TxStatusDetail>, String>,
-        zero_conf: bool,
     ) -> MkPost {
-        let _ = zero_conf; // a refusal held is demoted under either setting
         match network_word(answer) {
             NetworkWord::Knows => MkPost::Sent,
             NetworkWord::DoesNotKnow => MkPost::Rejected,
@@ -4135,7 +4090,7 @@ mod tests {
                 0,
                 1000,
                 25,
-                1,
+                0,
                 "p",
                 "s",
                 "02cc",
@@ -4149,7 +4104,15 @@ mod tests {
             i22_restore(conn, &transitions);
         }
         match post {
-            MkPost::Sent | MkPost::TransientZeroConf => {}
+            MkPost::Sent => {
+                let offered = conn
+                    .execute(
+                        OFFER_HELD_OUTPUTS_SQL,
+                        rusqlite::params!["t9", tx, MK_CALLER, "[0]"],
+                    )
+                    .unwrap();
+                assert_eq!(offered, 1);
+            }
             MkPost::Rejected => {
                 conn.execute(
                     COMPENSATE_FAIL_TX_SQL,
@@ -4168,11 +4131,6 @@ mod tests {
                 .unwrap();
             }
             MkPost::PolicyHeld | MkPost::Transient => {
-                conn.execute(
-                    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND user_id = ?",
-                    rusqlite::params!["td", tx, MK_CALLER],
-                )
-                .unwrap();
                 if matches!(post, MkPost::PolicyHeld) {
                     conn.execute(
                         "UPDATE transactions SET status = 'sending', updated_at = ? WHERE transaction_id = ? AND status = 'unproven'",
@@ -4221,7 +4179,6 @@ mod tests {
         for post in [
             MkPost::Rejected,
             MkPost::PolicyHeld,
-            MkPost::TransientZeroConf,
             MkPost::Transient,
             MkPost::Sent,
         ] {
@@ -4253,7 +4210,6 @@ mod tests {
         for (post, end) in [
             (MkPost::Rejected, (1, None)),
             (MkPost::PolicyHeld, (1, None)),
-            (MkPost::TransientZeroConf, (1, None)),
             (MkPost::Transient, (1, None)),
             (MkPost::Sent, (0, Some(2))),
         ] {
@@ -4380,9 +4336,8 @@ mod tests {
             }])
         };
         for post in [
-            mk_post_after_refusal(error(), true),
-            mk_post_after_refusal(error(), false),
-            mk_post_after_refusal(unknown(), true),
+            mk_post_after_refusal(error()),
+            mk_post_after_refusal(unknown()),
         ] {
             let (conn, raw, t) = setup();
             let before = mk_rows(&conn, MK_OWNER);
@@ -4813,7 +4768,7 @@ mod tests {
     }
 
     // =========================================================================
-    // An output is held only where the monitor's re-marks free it
+    // An output is held until the network holds its payment
     // =========================================================================
 
     /// The re-mark's text, pinned: the one statement run at
@@ -4882,71 +4837,84 @@ mod tests {
             .collect()
     }
 
-    /// The holds of a call and of a merge hold exactly the rows each of the
-    /// monitor's re-marks frees: a wallet payment's, a basket insertion's
-    /// that carries its instructions.
+    /// Every output a call writes for a payment the network is not known to
+    /// hold is held, whichever its class, and the offer credits the named
+    /// ones once: a row written since (spent, relinquished) and a row an
+    /// internalize did not write are left.
     #[test]
-    fn an_output_is_held_only_where_the_monitor_frees_it() {
-        let remarks = monitor_remarks();
-        let now = "2026-12-08T00:00:00Z";
-        for remark in &remarks {
-            let freed = held_classes_db(0);
-            freed.execute(remark, rusqlite::params![now, "aa"]).unwrap();
-            let freed = vouts_at(&freed, 1);
-
-            let call = held_classes_db(1);
-            call.execute(HOLD_CALL_OUTPUTS_SQL, rusqlite::params![now, 1, 1])
-                .unwrap();
-            assert_eq!(vouts_at(&call, 0), freed, "{remark}");
-
-            // A merge's new rows, written by their INSERTs with offer 0: a
-            // wallet payment (vout 0), a basket insertion with instructions
-            // (vout 2) and one without (vout 3): held exactly where the
-            // re-mark frees.
-            let merge = held_classes_db(1);
-            merge.execute("DELETE FROM outputs", []).unwrap();
-            merge
-                .execute(
-                    INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
-                    rusqlite::params![1, 1, 10, "aa", 0, 1, 1, 0, "p", "s", "02cc", now, now],
-                )
-                .unwrap();
-            for (vout, instructions) in [(2, Some("i")), (3, None)] {
-                merge
-                    .execute(
-                        INTERNALIZE_INSERT_BASKET_OUTPUT_SQL,
-                        rusqlite::params![
-                            1,
-                            1,
-                            10,
-                            "aa",
-                            vout,
-                            1,
-                            1,
-                            0,
-                            instructions,
-                            instructions,
-                            now,
-                            now
-                        ],
-                    )
-                    .unwrap();
-            }
-            assert_eq!(vouts_at(&merge, 0), vec![0, 2], "{remark}");
-            merge.execute(remark, rusqlite::params![now, "aa"]).unwrap();
-            assert!(vouts_at(&merge, 0).is_empty(), "{remark}");
+    fn an_output_is_held_until_the_network_holds_its_payment_and_is_then_offered_once() {
+        let conn = held_classes_db(1);
+        conn.execute("DELETE FROM outputs", []).unwrap();
+        conn.execute(
+            INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
+            rusqlite::params![1, 1, 10, "aa", 0, 1, 1, 0, "p", "s", "02cc", "t1", "t1"],
+        )
+        .unwrap();
+        for (vout, instructions) in [(1, Some("i")), (2, None), (3, None), (4, None), (5, None)] {
+            conn.execute(
+                INTERNALIZE_INSERT_BASKET_OUTPUT_SQL,
+                rusqlite::params![1, 1, 10, "aa", vout, 1, 1, 0, instructions, "t1", "t1"],
+            )
+            .unwrap();
         }
+        assert_eq!(vouts_at(&conn, 1), Vec::<i64>::new());
+        // Vout 3: spent outside this server and marked so; vout 4:
+        // relinquished; vout 5: another writer's.
+        conn.execute_batch(
+            "UPDATE outputs SET updated_at = 't2' WHERE vout = 3;
+             UPDATE outputs SET basket_id = NULL WHERE vout = 4;
+             UPDATE outputs SET purpose = 'change' WHERE vout = 5;",
+        )
+        .unwrap();
+        let offer = |user: i64, named: &str| {
+            conn.execute(
+                OFFER_HELD_OUTPUTS_SQL,
+                rusqlite::params!["t3", 1, user, named],
+            )
+            .unwrap()
+        };
+        assert_eq!(offer(2, "[0,1,2,3,4,5]"), 0, "another user's call");
+        assert_eq!(offer(1, "[0]"), 1, "the named output alone");
+        assert_eq!(vouts_at(&conn, 1), vec![0]);
+        assert_eq!(offer(1, "[0,1,2,3,4,5]"), 2);
+        assert_eq!(vouts_at(&conn, 1), vec![0, 1, 2]);
+        // Spent since: never offered again.
+        conn.execute(
+            "UPDATE outputs SET spendable = 0, updated_at = 't4' WHERE vout = 0",
+            [],
+        )
+        .unwrap();
+        assert_eq!(offer(1, "[0,1,2,3,4,5]"), 0);
+    }
+
+    /// The monitor's re-mark offers a held wallet payment and a held basket
+    /// insertion that carries its instructions; one without is offered by
+    /// the next presentation.
+    #[test]
+    fn the_monitors_re_mark_offers_the_payment_and_the_insertion_with_instructions() {
+        for remark in monitor_remarks() {
+            let conn = held_classes_db(0);
+            conn.execute(&remark, rusqlite::params!["2026-12-08T00:00:00Z", "aa"])
+                .unwrap();
+            assert_eq!(vouts_at(&conn, 1), vec![0, 1, 2]);
+        }
+    }
+
+    /// A payment the network is not known to hold is answered not judged, in
+    /// the shape of every such answer.
+    #[test]
+    fn a_payment_the_network_is_not_known_to_hold_is_answered_not_judged() {
+        let answer = crate::door::errors::rpc_error(
+            serde_json::json!(1),
+            &network_not_known_error(&"77".repeat(32)),
+        );
+        assert_eq!(answer["error"]["code"], -32602);
+        assert_eq!(answer["error"]["parameter"], "tx");
         assert_eq!(
-            vouts_at(
-                &{
-                    let c = held_classes_db(0);
-                    c.execute(&remarks[0], rusqlite::params![now, "aa"])
-                        .unwrap();
-                    c
-                },
-                1
-            ),
-            vec![0, 1, 2]
+            answer["error"]["data"],
+            serde_json::json!({
+                "code": "ERR_NOT_JUDGED", "cause": "other", "txid": "77".repeat(32), "input": null
+            })
         );
     }
 }

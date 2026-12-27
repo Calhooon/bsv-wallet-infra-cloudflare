@@ -157,6 +157,10 @@ const outbound = async request => {
     try { await request.arrayBuffer() } catch { /* cancelled */ }
     return new Response(JSON.stringify({ txid: '', txStatus: 'SEEN_ON_NETWORK' }), { headers: { 'content-type': 'application/json' } })
   }
+  // The network holds every payment a door takes, at rest too.
+  if (url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {
+    return new Response(JSON.stringify(JSON.parse(await request.text()).txids.map(txid => ({ txid }))), { headers: { 'content-type': 'application/json' } })
+  }
   if (url.host === 'headers.test' && url.pathname === '/findChainTipHeaderHex') {
     tipAsks++
     if (onTipAsk) { onTipAsk(); onTipAsk = null }

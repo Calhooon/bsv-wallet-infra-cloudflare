@@ -656,9 +656,8 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
             return Ok(add_cors_headers(response));
         }
     };
-    // ZERO-CONF dev lever: when INTERNALIZE_ZERO_CONF=true, a freshly-internalized
-    // deposit stays spendable even if the internalize-time broadcast hits a transient
-    // ServiceError — removing the ~1-block wait for the monitor to reconcile spendable.
+    // INTERNALIZE_ZERO_CONF moves nothing: under either value a payment is credited
+    // when the network is known to hold it.
     let internalize_zero_conf = env
         .var("INTERNALIZE_ZERO_CONF")
         .ok()
