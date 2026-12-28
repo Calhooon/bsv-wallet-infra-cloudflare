@@ -27,6 +27,12 @@
 //!   both sides of each activation, and below the newest proof carried by
 //!   one block and by two. `EVERY_FORM_COUNT` sets how many forms are drawn (20,000 by
 //!   default), `EVERY_FORM_SEED` the seed.
+//! - `no_door_takes_a_payment_that_spends_a_coin_proven_before_genesis`:
+//!   over as many forms, each with a transaction that spends a coin proven
+//!   before Genesis, whatever its script: neither door takes one, and the
+//!   signer ends no action for that spend;
+//! - `a_coin_proven_before_genesis_is_answered_where_it_is_spent`: what a
+//!   payment's other faults, ahead of that spend and past it, answer;
 //! - `the_spend_height_is_one_value_for_a_payment`: proofs on both sides of
 //!   Chronicle in each order, with no tip and a tip below them: one answer;
 //! - `two_spenders_of_one_coin`: the library's answer, at both doors in
@@ -483,6 +489,21 @@ impl Form<'_> {
         }
     }
 
+    /// Whether a transaction whose spends are judged (this form the usual
+    /// one: folded unproven) spends a coin the payment proves before Genesis.
+    fn spends_before_genesis(&self) -> bool {
+        let raws = raws(self.set, self.salt);
+        self.copies
+            .iter()
+            .filter(|(_, name)| *name == Name::Unnamed)
+            .flat_map(|(k, _)| &self.set[*k].spends)
+            .any(|(p, _)| {
+                self.set[*p].carried
+                    && self.set[*p].mined.is_some_and(|h| h < GENESIS)
+                    && raws[*p].len() != 64
+            })
+    }
+
     /// The usual form without what lies above its proven transactions:
     /// each transaction the subject reaches over the inputs of transactions
     /// folded unproven, proofs carried for those alone.
@@ -660,6 +681,17 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
             fa.short()
         ));
     }
+    // (x) No door takes a payment that spends a coin proven before Genesis:
+    // the door's own rule, where the library goes on. An answer it gives for
+    // that is held to the usual form's, not to what the library reads past
+    // that spend.
+    let before_genesis = form.usual().spends_before_genesis();
+    if before_genesis && (fi == A::Taken || fa == A::Taken) {
+        wrong.push("a payment that spends a coin proven before Genesis is taken".to_string());
+    }
+    let held = before_genesis
+        && matches!(&fa, A::Typed { code, cause, .. }
+            if code == "ERR_NOT_JUDGED" && cause == "beforeGenesis");
     let distinct = form
         .copies
         .iter()
@@ -682,11 +714,11 @@ fn judge(form: &Form, tip: impl Into<Option<u32>>, size: usize) -> Judged {
     let by_id_alone = |v: &Verdict| verdict_kind(v) == "spend refused ParentIsTxidOnly";
     let walk_short = |a: &A| matches!(a, A::Typed { code, cause, .. } if code == "ERR_NOT_JUDGED" && cause == "other");
     for (door, a) in [("inline", &fi), ("at rest", &fa)] {
-        if by_id_alone(&verdict) != walk_short(a) {
+        if !held && by_id_alone(&verdict) != walk_short(a) {
             wrong.push(format!("{door} {a:?}; the library alone: {verdict:?}"));
         }
     }
-    let usual = match library_refuses_form(&verdict) {
+    let usual = match library_refuses_form(&verdict).filter(|_| !held) {
         // A form the library refuses as a form: that refusal at both doors.
         Some(kind) => {
             for (door, a) in [("inline", &fi), ("at rest", &fa)] {
@@ -1358,6 +1390,240 @@ fn every_form_answers_as_its_usual_form() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// No door takes a payment that spends a coin proven before Genesis, whatever
+/// its script says, and `processAction` ends no action for it: over as many
+/// forms as the property above draws, each with a proven transaction before
+/// Genesis and an unproven one spending it. Each form is held to every other
+/// part of the property as well.
+#[test]
+fn no_door_takes_a_payment_that_spends_a_coin_proven_before_genesis() {
+    let count = forms_count();
+    let mut r = Rng(form_seed() ^ 0x6E51_5000);
+    let (mut drawn, mut answered) = (0u64, 0u64);
+    let mut wrong = Vec::new();
+    let mut n = 0u32;
+    while drawn < count {
+        n += 1;
+        let mut set = draw_set(&mut r);
+        // A proven transaction and one that spends it, unproven.
+        let Some((k, p)) = (0..set.len()).find_map(|k| {
+            let (p, _) = set[k]
+                .spends
+                .iter()
+                .find(|(p, _)| set[*p].mined.is_some())?;
+            Some((k, *p))
+        }) else {
+            continue;
+        };
+        set[p].mined = Some([600_000, GENESIS - 1][r.below(2) as usize]);
+        set[p].carried = true;
+        set[k].mined = None;
+        let form = draw_form(&set, &mut r, n);
+        if !form.usual().spends_before_genesis() {
+            continue;
+        }
+        drawn += 1;
+        let tip = draw_tip(&set, &mut r);
+        let size = if r.below(4) == 0 { 13 } else { 1 << 16 };
+        let j = judge(&form, tip, size);
+        answered +=
+            u64::from(matches!(&j.form.1, A::Typed { cause, .. } if cause == "beforeGenesis"));
+        if !j.wrong.is_empty() {
+            wrong.push(format!("form {n} (tip {tip:?}): {}", j.wrong.join("; ")));
+        }
+    }
+    println!(
+        "{drawn} forms that spend a coin proven before Genesis; {answered} answered beforeGenesis"
+    );
+    assert!(answered > drawn / 4, "{answered} of {drawn}");
+    assert!(
+        wrong.is_empty(),
+        "{} of {drawn} forms; the first ten:\n{}",
+        wrong.len(),
+        wrong
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// A payment that spends a coin proven before Genesis is answered in the
+/// order its transactions and inputs are read: a fault read ahead of that
+/// spend is the answer (an earlier transaction's or input's script, an output
+/// this transaction may not pay), and nothing past it is (its own script, a
+/// later input's or transaction's, the sum of its amounts, a later entry's
+/// false proof). At both doors, the at-rest door read in chunks of 64 KiB and
+/// of 13 bytes, and by the signer, who sends what is not judged.
+#[test]
+fn a_coin_proven_before_genesis_is_answered_where_it_is_spent() {
+    use Name::{Named as N, Unnamed as U, Wrong};
+    const OLD: Option<u32> = Some(GENESIS - 1);
+    let p2sh = [&[0xa9, 0x14][..], &[0u8; 20], &[0x87]].concat();
+    let one = |lock: &[u8]| vec![t(&[], &[lock], OLD), t(&[(0, 0)], &[ANY_ERA], None)];
+    // Two proven coins, one after Genesis and one before, spent in turn.
+    let two = |first: &[u8], second: &[u8], old_first: bool| {
+        let heights = if old_first {
+            [OLD, Some(NOW)]
+        } else {
+            [Some(NOW), OLD]
+        };
+        vec![
+            t(&[], &[first], heights[0]),
+            t(&[], &[second], heights[1]),
+            t(&[(0, 0), (1, 0)], &[ANY_ERA], None),
+        ]
+    };
+    // A chain of two over the old coin, and one ahead of its spend.
+    let after = vec![
+        t(&[], &[ANY_ERA], OLD),
+        t(&[(0, 0)], &[NO_ERA], None),
+        t(&[(1, 0)], &[ANY_ERA], None),
+    ];
+    let ahead = vec![
+        t(&[], &[NO_ERA], Some(NOW)),
+        t(&[], &[ANY_ERA], OLD),
+        t(&[(0, 0)], &[ANY_ERA], None),
+        t(&[(2, 0), (1, 0)], &[ANY_ERA], None),
+    ];
+    let creates = vec![
+        t(&[], &[ANY_ERA, ANY_ERA], OLD),
+        t(&[(0, 1)], &[ANY_ERA], None),
+    ];
+    let pays_p2sh = vec![t(&[], &[ANY_ERA], OLD), t(&[(0, 0)], &[&p2sh], None)];
+    let old = |k: usize, vin: u64| ("ERR_NOT_JUDGED", "beforeGenesis", k, Some(vin));
+    let refused = |k: usize, vin: Option<u64>| ("ERR_SPEND_REFUSED", "", k, vin);
+    type Row<'a> = (
+        &'a str,
+        Vec<T>,
+        Vec<(usize, Name)>,
+        (&'a str, &'a str, usize, Option<u64>),
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "its script passes",
+            one(ANY_ERA),
+            vec![(0, N), (1, U)],
+            old(1, 0),
+        ),
+        (
+            "its script fails",
+            one(NO_ERA),
+            vec![(0, N), (1, U)],
+            old(1, 0),
+        ),
+        (
+            "the spend ahead of the coin",
+            one(NO_ERA),
+            vec![(1, U), (0, N)],
+            old(1, 0),
+        ),
+        (
+            "a later input fails",
+            two(ANY_ERA, NO_ERA, true),
+            vec![(0, N), (1, N), (2, U)],
+            old(2, 0),
+        ),
+        (
+            "an earlier input fails",
+            two(NO_ERA, ANY_ERA, false),
+            vec![(0, N), (1, N), (2, U)],
+            refused(2, Some(0)),
+        ),
+        (
+            "an earlier input passes",
+            two(ANY_ERA, NO_ERA, false),
+            vec![(0, N), (1, N), (2, U)],
+            old(2, 1),
+        ),
+        (
+            "a later spend fails",
+            after.clone(),
+            vec![(0, N), (1, U), (2, U)],
+            old(1, 0),
+        ),
+        (
+            "a later spend fails, released by the same entry",
+            after.clone(),
+            vec![(2, U), (1, U), (0, N)],
+            old(1, 0),
+        ),
+        (
+            "an earlier spend fails",
+            ahead.clone(),
+            vec![(0, N), (1, N), (2, U), (3, U)],
+            refused(2, Some(0)),
+        ),
+        (
+            "an earlier spend fails, released by the same entry",
+            ahead,
+            vec![(1, N), (2, U), (3, U), (0, N)],
+            refused(2, Some(0)),
+        ),
+        (
+            "it pays more than it spends",
+            creates,
+            vec![(0, N), (1, U)],
+            old(1, 0),
+        ),
+        (
+            "it pays a P2SH output",
+            pays_p2sh,
+            vec![(0, N), (1, U)],
+            refused(1, None),
+        ),
+        (
+            "a later entry's proof is false",
+            after,
+            vec![(0, N), (1, U), (2, Wrong(7))],
+            old(1, 0),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, set, copies, (code, cause, k, input)) in rows {
+        let signable = !copies.iter().any(|(_, n)| matches!(n, Wrong(_)));
+        let form = Form {
+            set: &set,
+            salt: 0x0012_0001,
+            copies,
+            version: V2,
+        };
+        let w = form.write();
+        let want = A::Typed {
+            code: code.into(),
+            cause: cause.into(),
+            txid: w.txids[k].clone(),
+            input,
+        };
+        for (door, a) in [
+            ("inline", inline(&w.bytes, NOW).0),
+            ("at rest", at_rest(&w.bytes, NOW, 1 << 16).0),
+            ("at rest by 13", at_rest(&w.bytes, NOW, 13).0),
+            ("with no tip", at_rest(&w.bytes, None, 1 << 16).0),
+        ] {
+            if a != want {
+                wrong.push(format!("{name}, {door}: {a:?}, not {want:?}"));
+            }
+        }
+        if signable {
+            let (stored, subject) = form.stored();
+            let signed = signer(&stored, &subject, Some(NOW));
+            let right = match &signed {
+                Some(SendJudgment::NotJudged(words)) => {
+                    code == "ERR_NOT_JUDGED" && words.contains("before Genesis")
+                }
+                Some(SendJudgment::Refused(e)) => A::of(e) == want,
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{name}, the signer: {signed:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The spend's height is one value for a payment: every proof is checked

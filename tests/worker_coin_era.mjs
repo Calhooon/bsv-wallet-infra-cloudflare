@@ -369,6 +369,9 @@ try {
   await witness('coin-era-c2-tip-lag', CHRONICLE, () => chainOver([CHRONICLE], NEWER_ONLY), 'taken', CHRONICLE - 2)
   // A floor before Genesis.
   await witness('coin-era-c3-pre-genesis-floor', 980000, () => chainOver([600000], OP_TRUE), 'ERR_NOT_JUDGED beforeGenesis')
+  // The coin the subject itself spends proven before Genesis, its script passing and failing.
+  await witness('a coin proven before Genesis, its script passing', 980000, () => { const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE]]), height: 600002 }; return [p, subjectOf(p.raw)] }, 'ERR_NOT_JUDGED beforeGenesis')
+  await witness('a coin proven before Genesis, its script failing', 980000, () => { const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, Buffer.from([0x00])]]), height: 600003 }; return [p, subjectOf(p.raw)] }, 'ERR_NOT_JUDGED beforeGenesis')
   // A parent whose every input is proven before Chronicle, carried without its proof, a lock
   // only the newer era runs: not judged; with the parent's proof at its height, refused.
   await witness('a parent over old coins, unproven, a newer-only lock', 980000, () => chainOver([900000, 905000], NEWER_ONLY), 'ERR_NOT_JUDGED coinEraUnsettled')
@@ -533,7 +536,7 @@ try {
   {
     door = await boot()
     served = tipAt(980000)
-    const weighed = Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x9c, 0x08, 0x3d]), Buffer.from([0x80]),
+    const weighed = Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x60, 0x82, 0x3b]), Buffer.from([0x80]),
       Buffer.concat(Array.from({ length: 40 }, () => Buffer.from([0x76, 0xa8, 0x75]))), Buffer.from([0x75, 0x51])])
     const again = repeat => {
       const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE], [1000, OP_TRUE]]), height: 700000 + (++marker % 1000) }
@@ -733,12 +736,13 @@ try {
     const coinbase = height => { const c = { raw: tx([[Buffer.alloc(32), 0xffffffff, Buffer.from([3, 1, 2, ++marker % 256])]], [[1000, OP_TRUE]]), height }; return [c, subjectOf(c.raw)] }
     // OP_1 <8,000,000> OP_NUM2BIN OP_DROP OP_1: one element past the memory budget.
     const wide = Buffer.from([0x51, 0x03, 0x00, 0x12, 0x7a, 0x80, 0x75, 0x51])
-    const twice = Buffer.concat([Buffer.from([0x51, 0x03, 0x9c, 0x08, 0x3d, 0x80]), ...Array.from({ length: 300 }, () => Buffer.from([0x76, 0xa8, 0x75])), Buffer.from([0x75, 0x51])])
+    const twice = Buffer.concat([Buffer.from([0x51, 0x03, 0x60, 0x82, 0x3b, 0x80]), ...Array.from({ length: 300 }, () => Buffer.from([0x76, 0xa8, 0x75])), Buffer.from([0x75, 0x51])])
     const cases = [
       ['ERR_SPEND_REFUSED', () => over(Buffer.from([0x00]))],
       ['ERR_NOT_FINAL', () => ordinary(960000, 980001, 0xfffffffe)],
       ['ERR_IMMATURE_COINBASE', () => coinbase(979950)],
       ['ERR_NOT_JUDGED beforeGenesis', () => chainOver([600001], OP_TRUE)],
+      ['ERR_NOT_JUDGED beforeGenesis', () => over(OP_TRUE, 600004 + (++marker % 256))],
       ['ERR_NOT_JUDGED coinEraUnsettled', () => chainOver([700001], NEWER_ONLY)],
       ['ERR_NOT_JUDGED workBudget', () => chainOver([700002], twice)],
       ['ERR_NOT_JUDGED memoryBudget', () => over(wide)],

@@ -10,8 +10,9 @@
 //! An unproven coin's era is an interval (`crate::coin_era`): from the
 //! highest height its creator's own proven ancestry gives, to the spend's
 //! era. Each era it can lie in is read, and the payment doors take it only
-//! when every reading passes. A spend or a coin from before Genesis has no
-//! word here, and a door refuses it.
+//! when every reading passes. A spend from before Genesis has no word, and a
+//! coin proven before Genesis is not judged here ([`before_genesis`]): a door
+//! refuses both.
 //!
 //! [`NodeWord::of_this_server`] is the one place this server builds it, and
 //! the two budgets below are the only figures of the server's own in a
@@ -158,8 +159,9 @@ impl NodeWord {
     /// `source_height` (`None`: an unproven coin).
     ///
     /// # Errors
-    /// The library's [`NotJudgedCause`]: a spend or a coin before Genesis, or
-    /// a tip with no next height.
+    /// [`NotJudgedCause`]: a spend before Genesis or a tip with no next height,
+    /// the library's word; a coin proven before Genesis, this server's own
+    /// ([`before_genesis`]).
     pub fn for_input(&self, source_height: Option<u32>) -> Result<ScriptFlags, NotJudgedCause> {
         let spend_height = match self.tip {
             Some(tip) => Some(
@@ -169,9 +171,26 @@ impl NodeWord {
             ),
             None => None,
         };
-        self.chain
-            .word_for_input(Word::Standard, spend_height, source_height)
+        let word = self
+            .chain
+            .word_for_input(Word::Standard, spend_height, source_height)?;
+        match source_height.and_then(|height| before_genesis(height, &self.chain)) {
+            Some(cause) => Err(cause),
+            None => Ok(word),
+        }
     }
+}
+
+/// This server's rule for a coin proven at `height`: one from before Genesis
+/// is not judged, whatever its scripts say, and no door takes it. The one
+/// place the height is asked, for the one-input check ([`NodeWord::for_input`])
+/// and for the stream's judgment (`crate::beef_at_rest`).
+#[must_use]
+pub fn before_genesis(height: u32, chain: &ChainParams) -> Option<NotJudgedCause> {
+    (height < chain.genesis_height).then_some(NotJudgedCause::PreGenesisCoin {
+        height,
+        genesis_height: chain.genesis_height,
+    })
 }
 
 // =============================================================================

@@ -574,6 +574,10 @@ fn node(b: &Built, tip: Option<u32>) -> V {
         }
         let mut total = 0;
         for (i, (lock, height, _)) in coins.iter().enumerate() {
+            // No coin proven before Genesis is judged, whatever its scripts say.
+            if height.is_some_and(|h| h < chain.genesis_height) {
+                return V::NotJudged;
+            }
             let Ok(word) = chain.word_for_input(Word::Standard, spend_height, *height) else {
                 return V::NotJudged;
             };
@@ -1079,7 +1083,7 @@ fn the_work_budget_is_the_stacks_figure() {
                 "",
                 2,
                 Coin::Proven(NOW),
-                hashed(1023),
+                hashed(511),
                 Unlock::Bytes(Vec::new()),
             )),
             V::Taken,
@@ -1092,7 +1096,7 @@ fn the_work_budget_is_the_stacks_figure() {
                 "",
                 2,
                 Coin::Proven(NOW),
-                hashed(1024),
+                hashed(512),
                 Unlock::Bytes(Vec::new()),
             )),
             V::NotJudged,
@@ -1100,7 +1104,7 @@ fn the_work_budget_is_the_stacks_figure() {
         ),
         (
             "two inputs each within the per-input bound, together past the transaction's 2^31 units",
-            two_inputs(600),
+            two_inputs(300),
             V::NotJudged,
             Some(total),
         ),

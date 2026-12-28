@@ -37,6 +37,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 
+use bsv_sdk::script::NotJudgedCause;
 use bsv_sdk::transaction::beef_stream::SpendRefusal;
 use bsv_sdk::transaction::beef_stream::{
     display_hex, AsyncVerifyError, ChainTip, Hash32, Step, TxBody,
@@ -778,6 +779,30 @@ struct Live {
     again: bool,
 }
 
+/// A transaction entry decoded from the chunk in hand and not yet placed.
+struct Decoded {
+    offset: u64,
+    txid: Hash32,
+    /// Its bytes and the BUMP its entry names; `None`: a txid alone.
+    tx: Option<(TxBody, Option<u64>)>,
+    /// Where its entry lies in the chunk; one begun in an earlier chunk lies
+    /// from the chunk's start.
+    at: std::ops::Range<usize>,
+}
+
+/// The first spend of a coin proven before Genesis, in the order the verifier
+/// runs the payment's transactions: the payment's answer unless the verifier
+/// refuses it for something it reads earlier ([`Tee::held_before_genesis`]).
+struct BeforeGenesis {
+    txid: Hash32,
+    /// The input, and its place in the stream.
+    vin: u32,
+    offset: u64,
+    cause: NotJudgedCause,
+    /// The entry that has the transaction run, until it is handed on.
+    entry: Option<Vec<u8>>,
+}
+
 /// What a transaction's entry claims of its proof, read as the library's
 /// verifier reads it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -829,6 +854,13 @@ enum Claim {
 /// without a refusal, or at the end once the verifier has taken the payment
 /// ([`Tee::settle`]): never for a transaction the verifier has not run or
 /// has refused.
+///
+/// A coin proven before Genesis is not judged, whatever its scripts say
+/// ([`node_word::before_genesis`]). The walk stops at the first transaction
+/// that spends one: the verifier is handed the bytes up to the entry that has
+/// it run, then that entry, and no byte after it. What the verifier refuses
+/// in what it reads before that spend stands; otherwise the payment is not
+/// judged, and its answer names that input.
 struct Tee<'s, 'h, S, H> {
     inner: &'s mut S,
     decoder: BeefDecoder,
@@ -851,11 +883,22 @@ struct Tee<'s, 'h, S, H> {
     tip_from: TipFrom,
     /// The judgment's tip, once taken; shared with the verifier's tracker.
     tip: std::sync::Arc<std::sync::Mutex<Option<Option<ChainTip>>>>,
-    /// Transactions decoded and not yet placed, in wire order, each with the
-    /// BUMP its entry names.
-    decoded: Vec<(u64, Hash32, TxBody, Option<u64>)>,
+    /// Entries decoded and not yet placed, in wire order.
+    decoded: Vec<Decoded>,
+    /// An entry named a BUMP that does not prove it: nothing after it is
+    /// placed.
+    false_claim: bool,
+    /// The spend the walk stopped at.
+    before_genesis: Option<BeforeGenesis>,
     /// Transactions that wait for a creator not yet placed, by txid.
     held: HashMap<Hash32, Held>,
+    /// A BUMP of the payment is from before Genesis: the walk may stop at a
+    /// spend, so it keeps the verifier's order past a txid alone too.
+    old: bool,
+    /// In such a payment, the creators named by txid alone and not placed:
+    /// the verifier waits on none of them, and refuses what spends one where
+    /// it reads it.
+    by_id: HashSet<Hash32>,
     /// For each creator not yet placed, the transactions that wait on it.
     wakes: HashMap<Hash32, Vec<Hash32>>,
     /// Held transactions whose every creator is placed, by offset.
@@ -863,7 +906,8 @@ struct Tee<'s, 'h, S, H> {
     /// The creators placed with an output not yet spent.
     live: HashMap<Hash32, Live>,
     /// The transactions placed whose outputs are all spent and a copy of
-    /// which could be placed again ([`Live::again`]): never placed again.
+    /// which could be placed again ([`Live::again`]), or, in a payment with
+    /// a BUMP from before Genesis, every one: never placed again.
     spent: HashSet<Hash32>,
     /// The outputs of each unproven creator whose interval touches more than
     /// one era, until spent.
@@ -913,7 +957,11 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             tip_from,
             tip,
             decoded: Vec::new(),
+            false_claim: false,
+            before_genesis: None,
             held: HashMap::new(),
+            old: false,
+            by_id: HashSet::new(),
             wakes: HashMap::new(),
             released: BTreeSet::new(),
             live: HashMap::new(),
@@ -933,7 +981,9 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
     }
 
     fn watch(&mut self, mut input: &[u8]) {
+        let len = input.len();
         while self.watching {
+            let from = len - input.len();
             match self.decoder.next(&mut input) {
                 Ok(Step::Element(Element::Tx {
                     offset,
@@ -948,7 +998,12 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                         self.subject = Some((txid, body.clone()));
                     }
                     self.rests_on.note(txid, &body);
-                    self.decoded.push((offset, txid, body, bump_index));
+                    self.decoded.push(Decoded {
+                        offset,
+                        txid,
+                        tx: Some((body, bump_index)),
+                        at: from..len - input.len(),
+                    });
                 }
                 Ok(Step::Element(Element::Bump(bump))) => {
                     let at = self.bumps.len();
@@ -956,9 +1011,17 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                         self.proofs.entry(*txid).or_insert(bump.block_height);
                         self.carried.insert((*txid, at));
                     }
+                    self.old |= bump.block_height < u64::from(self.chain.genesis_height);
                     self.bumps.push((bump.offset, bump.block_height, bump.root));
                 }
-                Ok(Step::Element(Element::TxidOnly { .. })) => {}
+                Ok(Step::Element(Element::TxidOnly { offset, txid })) => {
+                    self.decoded.push(Decoded {
+                        offset,
+                        txid,
+                        tx: None,
+                        at: from..len - input.len(),
+                    });
+                }
                 Ok(Step::NeedMore) | Ok(Step::Done) => break,
                 // The verifier reads the same bytes and names the refusal.
                 Err(_) => self.watching = false,
@@ -1042,20 +1105,119 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
 
     /// Place every decoded transaction whose creators are placed, in wire
     /// order, each followed by every held one it releases, earliest on the
-    /// wire first, as the library folds them.
-    fn place_decoded(&mut self) {
+    /// wire first, as the library folds them; up to the first that spends a
+    /// coin proven before Genesis, answered with its entry's place in the
+    /// chunk. Where the chunk's later bytes are no BEEF, the transactions
+    /// before them are placed for that spend alone.
+    fn place_decoded(&mut self) -> Option<std::ops::Range<usize>> {
         let (_, spend, _) = self.spend();
-        for (offset, txid, body, bump_index) in std::mem::take(&mut self.decoded) {
-            if !self.watching {
+        for d in std::mem::take(&mut self.decoded) {
+            if self.false_claim {
                 break;
             }
-            self.admit(offset, txid, body, bump_index, spend);
-            while let Some((_, next)) = self.released.pop_first() {
+            match d.tx {
+                Some((body, bump_index)) => self.admit(d.offset, d.txid, body, bump_index, spend),
+                None if self.old
+                    && !self.live.contains_key(&d.txid)
+                    && !self.spent.contains(&d.txid) =>
+                {
+                    self.by_id.insert(d.txid);
+                    self.wake(&d.txid);
+                }
+                None => {}
+            }
+            while self.before_genesis.is_none() {
+                let Some((_, next)) = self.released.pop_first() else {
+                    break;
+                };
                 if let Some(held) = self.held.remove(&next) {
                     self.place(held.offset, next, held.body, false, spend);
                 }
             }
+            if self.before_genesis.is_some() {
+                return Some(d.at);
+            }
         }
+        None
+    }
+
+    /// The first input of `body` whose coin the payment proves before
+    /// Genesis, with its cause: at the height the verifier reads for the
+    /// coin, whether or not its root was asked.
+    fn spends_before_genesis(&self, body: &TxBody) -> Option<(u32, u64, NotJudgedCause)> {
+        body.inputs.iter().enumerate().find_map(|(vin, input)| {
+            let coin = self.live.get(&input.prev)?.creator;
+            let coin_era::Creator::Proven(_) = coin else {
+                return None;
+            };
+            let height = u32::try_from(*self.proofs.get(&input.prev)?).ok()?;
+            let cause = node_word::before_genesis(height, &self.chain)?;
+            Some((vin as u32, input.at, cause))
+        })
+    }
+
+    /// The payment's answer where its walk stopped at the spend of a coin
+    /// proven before Genesis ([`BeforeGenesis`]).
+    fn not_judged_before_genesis(&self) -> Option<AtRestError> {
+        let b = self.before_genesis.as_ref()?;
+        let n = node_word::NotJudged::of(&b.cause);
+        Some(AtRestError::NotJudged {
+            offset: b.offset,
+            txid: display_hex(&b.txid),
+            input: Some(b.vin),
+            cause: n.detail,
+            word: n.cause,
+        })
+    }
+
+    /// That answer in place of `verdict`, where the verifier came to it past
+    /// that spend: at the same transaction, by a script or a budget at that
+    /// input or a later one, by the sum of its amounts, or by a form no input
+    /// decides; or at a transaction the same entry released after it, which
+    /// the walk still holds. `None`: the verifier's own answer came first.
+    fn held_before_genesis(&self, verdict: &Verdict) -> Option<AtRestError> {
+        let b = self.before_genesis.as_ref()?;
+        if b.entry.is_some() {
+            return None;
+        }
+        let at = match verdict {
+            Verdict::Valid { .. } => return self.not_judged_before_genesis(),
+            Verdict::SpendRefused { txid, .. }
+            | Verdict::NotJudged { txid, .. }
+            | Verdict::Unverifiable { txid, .. } => txid,
+            _ => return None,
+        };
+        let past = if *at == b.txid {
+            match verdict {
+                Verdict::SpendRefused {
+                    input: Some(vin),
+                    why: SpendRefusal::Script(_) | SpendRefusal::Resource(_),
+                    ..
+                } => *vin >= b.vin,
+                Verdict::SpendRefused {
+                    why: SpendRefusal::CreatesValue,
+                    ..
+                }
+                | Verdict::NotJudged {
+                    cause: NotJudgedCause::Confiscation,
+                    ..
+                } => true,
+                Verdict::NotJudged { input, cause, .. } => {
+                    *input > b.vin
+                        || (*input == b.vin
+                            && matches!(
+                                cause,
+                                NotJudgedCause::WorkBudgetExceeded { .. }
+                                    | NotJudgedCause::TransactionWorkBudgetExceeded { .. }
+                            ))
+                }
+                _ => false,
+            }
+        } else {
+            self.held.contains_key(at)
+                && self.unplaced.is_none_or(|(_, unplaced, _)| unplaced != *at)
+        };
+        past.then(|| self.not_judged_before_genesis()).flatten()
     }
 
     /// The height of the first BUMP that carries `txid`, the library's coin
@@ -1110,6 +1272,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         let claim = self.claim(&txid, bump_index);
         if claim == Claim::False {
             self.watching = false;
+            self.false_claim = true;
             return;
         }
         if self.live.contains_key(&txid) || self.spent.contains(&txid) {
@@ -1126,7 +1289,10 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         if claim == Claim::Unproven {
             let mut creators: HashSet<Hash32> = HashSet::new();
             for input in &body.inputs {
-                if !self.live.contains_key(&input.prev) && creators.insert(input.prev) {
+                if !self.live.contains_key(&input.prev)
+                    && !self.by_id.contains(&input.prev)
+                    && creators.insert(input.prev)
+                {
                     self.wakes.entry(input.prev).or_default().push(txid);
                 }
             }
@@ -1144,6 +1310,19 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             }
         }
         self.place(offset, txid, body, claim == Claim::Proven, spend);
+    }
+
+    /// `creator` is waited on no more: release each transaction that waits on
+    /// nothing else.
+    fn wake(&mut self, creator: &Hash32) {
+        for w in self.wakes.remove(creator).unwrap_or_default() {
+            if let Some(held) = self.held.get_mut(&w) {
+                held.missing -= 1;
+                if held.missing == 0 {
+                    self.released.insert((held.offset, w));
+                }
+            }
+        }
     }
 
     /// Place one transaction: one its entry proves (`proven`), as it is
@@ -1172,6 +1351,15 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                 );
                 return;
             }
+            if let Some((vin, offset, cause)) = self.spends_before_genesis(&body) {
+                self.before_genesis = Some(BeforeGenesis {
+                    txid,
+                    vin,
+                    offset,
+                    cause,
+                    entry: None,
+                });
+            }
             let mut unsettled = Vec::new();
             for (vin, input) in body.inputs.iter().enumerate() {
                 let Some(coin @ coin_era::Creator::Unproven { .. }) =
@@ -1190,7 +1378,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     });
                 }
             }
-            if !unsettled.is_empty() {
+            if !unsettled.is_empty() && self.watching {
                 self.walked.push(Walked {
                     txid,
                     raw: body.raw.clone().into_boxed_slice(),
@@ -1227,7 +1415,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     }
                 }
                 if live.left == 0 {
-                    if live.again {
+                    if live.again || self.old {
                         self.spent.insert(input.prev);
                     }
                     self.live.remove(&input.prev);
@@ -1240,18 +1428,12 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
         // live: a creator gone from the live set is never placed again.
         let again = self.proofs.contains_key(&txid)
             || body.inputs.iter().all(|i| self.live.contains_key(&i.prev));
-        if let Some(waiting) = self.wakes.remove(&txid) {
-            for w in waiting {
-                if let Some(held) = self.held.get_mut(&w) {
-                    held.missing -= 1;
-                    if held.missing == 0 {
-                        self.released.insert((held.offset, w));
-                    }
-                }
-            }
-        }
+        self.wake(&txid);
         let n = body.outputs.len();
         if n == 0 {
+            if self.old {
+                self.spent.insert(txid);
+            }
             return;
         }
         let several = matches!(creator, coin_era::Creator::Unproven { .. })
@@ -1694,12 +1876,22 @@ fn other_readings(
 
 impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H> {
     async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // The walk stopped at a coin proven before Genesis: the entry that has
+        // its spend run is handed on, and once the verifier has read it
+        // without a refusal the payment has its answer.
+        if let Some(b) = &mut self.before_genesis {
+            if let Some(entry) = b.entry.take() {
+                return Ok(Some(entry));
+            }
+            self.stopped = self.not_judged_before_genesis();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
+        }
         // The verifier asks for more: it has read the chunks handed on
         // without a refusal. The transactions placed two chunks back have
         // their other readings now.
         let ready = std::mem::replace(&mut self.ready, std::mem::take(&mut self.walked));
         self.read_walked(ready);
-        let chunk = self.inner.next_chunk().await?;
+        let mut chunk = self.inner.next_chunk().await?;
         self.ended |= chunk.is_none();
         if let Some(chunk) = &chunk {
             self.read += chunk.len() as u64;
@@ -1714,9 +1906,19 @@ impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H>
             self.stopped = Some(e);
             return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
         }
-        if !self.decoded.is_empty() || self.ended || !self.watching {
+        if self.decoded.iter().any(|d| d.tx.is_some()) || self.ended || !self.watching {
             self.take_tip().await;
-            self.place_decoded();
+            if let (Some(at), Some(chunk), Some(b)) =
+                (self.place_decoded(), &mut chunk, &mut self.before_genesis)
+            {
+                chunk.truncate(at.end);
+                let entry = chunk.split_off(at.start);
+                if chunk.is_empty() {
+                    *chunk = entry;
+                } else {
+                    b.entry = Some(entry);
+                }
+            }
         }
         Ok(chunk)
     }
@@ -1765,10 +1967,12 @@ impl ChainTracker for WhileStreaming {
 /// a lock time the tip has not passed is [`AtRestError::NotFinal`], a
 /// coinbase not matured [`AtRestError::ImmatureCoinbase`]; a check only a
 /// mining tip answers, with none given, is [`AtRestError::Unverifiable`].
-/// None is an acceptance. Every judgment reads through [`read_at_rest`],
+/// None is an acceptance. A payment that spends a coin proven before Genesis
+/// is not judged, by this server's own rule ([`Tee::held_before_genesis`]).
+/// Every judgment reads through [`read_at_rest`],
 /// which holds each coin's era beside it.
-async fn judge_with<S: AsyncByteSource>(
-    source: &mut S,
+async fn judge_with<S: AsyncByteSource, H: HeaderService>(
+    source: &mut Tee<'_, '_, S, H>,
     word: &NodeWord,
     tracker: &WhileStreaming,
 ) -> Result<Vec<(u64, Hash32)>, AtRestError> {
@@ -1779,6 +1983,9 @@ async fn judge_with<S: AsyncByteSource>(
         // An error this build does not name is no verdict on the bytes.
         Err(e) => return Err(AtRestError::Source(e.to_string())),
     };
+    if let Some(held) = source.held_before_genesis(&verdict) {
+        return Err(held);
+    }
     match verdict {
         Verdict::Valid {
             subject: Some(_),
