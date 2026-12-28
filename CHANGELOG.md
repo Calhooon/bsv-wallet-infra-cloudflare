@@ -4,6 +4,27 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.13, 2026-12-27: a received payment is stored when a node holds it
+
+- A received payment is written to the store when a node holds it, on a mined
+  word, or on a checked proof, and not before: until then the server keeps
+  nothing of it.
+- A payment that is not judged yet, or that the network refuses, is answered
+  as before; the answer says whether the server handed the payment to the
+  broadcaster (`data.handedToBroadcaster`). The same payment is presented
+  again; when a node holds it, it is credited as a first presentation.
+- A node's word is taken for the payment's own transaction: an answer that
+  names another transaction is no word for the payment.
+- The first broadcaster's word is taken for the transaction the send is for: an
+  answer on another transaction of the bundle is no word for it.
+- Already-known words in a broadcaster's answer are a take only where its
+  status does not say otherwise; where it does, the second source is asked.
+- The monitor sends no payment that was never credited.
+- A payment a node holds is credited as before; a credited payment presented
+  again is merged as before.
+- The messages of `ERR_NOT_JUDGED` and `ERR_TX_REFUSED` for such a payment say
+  that nothing of it is kept here until a node holds it.
+
 ## 0.8.12, 2026-12-27: the store has a ceiling; a result's size is read whole
 
 - **The store has a ceiling**, a setting of the deployment: when the database

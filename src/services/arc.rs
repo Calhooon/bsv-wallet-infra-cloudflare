@@ -241,7 +241,17 @@ enum BroadcastResponseError {
     TryNext(String),
 }
 
+/// ARC's answer read as a word on the transaction `subject`, the one the
+/// caller's decision is about. ARC submits each transaction of a BEEF that has
+/// no proof and answers once, so an answer is a word on the transaction it
+/// names and on no other: one that names another is no answer for `subject`,
+/// neither a take nor a refusal, and the next source is asked. A take that
+/// names none is no answer either; a refusal that names none refuses the post,
+/// and `subject` with it. "Already known" words are a take only where the
+/// status beside them does not say otherwise: it is absent, or says itself that
+/// a node holds the transaction. Beside any other they are no word.
 fn process_broadcast_response(
+    subject: &str,
     status: u16,
     text: &str,
 ) -> std::result::Result<BroadcastResult, BroadcastResponseError> {
@@ -266,10 +276,41 @@ fn process_broadcast_response(
             text.chars().take(200).collect::<String>()
         ))
     };
-    let taken = || BroadcastResult {
-        txid: String::new(),
-        tx_status: "SEEN_ON_NETWORK".to_string(),
-        seen_on_network: true,
+    let named = answer
+        .as_ref()
+        .and_then(|a| a.get("txid"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|named| !named.is_empty());
+    if named.is_some_and(|named| !named.eq_ignore_ascii_case(subject)) {
+        return Err(BroadcastResponseError::TryNext(format!(
+            "ARC {status} : the answer names another transaction"
+        )));
+    }
+    let taken = |tx_status: String| match named {
+        Some(_) => Ok(BroadcastResult {
+            txid: subject.to_string(),
+            tx_status,
+            seen_on_network: true,
+        }),
+        None => Err(BroadcastResponseError::TryNext(format!(
+            "ARC {status} : the answer names no transaction"
+        ))),
+    };
+
+    let already_known = || {
+        let says_otherwise = match answer.as_ref().and_then(|a| a.get("txStatus")) {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::String(s)) => {
+                !s.is_empty() && !super::node_holds(&s.to_uppercase())
+            }
+            Some(_) => true,
+        };
+        if says_otherwise {
+            return Err(BroadcastResponseError::TryNext(format!(
+                "ARC {status} : already known, beside a status that says otherwise"
+            )));
+        }
+        taken("SEEN_ON_NETWORK".to_string())
     };
 
     if !(200..300).contains(&status) {
@@ -290,7 +331,7 @@ fn process_broadcast_response(
             return Err(BroadcastResponseError::DoubleSpend(said));
         }
         if is_already_known(&own_words) {
-            return Ok(taken());
+            return already_known();
         }
         if matches!(code, 461..=463) || is_invalid_tx_body(&own_words) {
             return Err(BroadcastResponseError::InvalidTx(said));
@@ -311,7 +352,7 @@ fn process_broadcast_response(
         && !is_double_spend_body(&own_words)
         && is_already_known(&own_words)
     {
-        return Ok(taken());
+        return already_known();
     }
 
     match classification {
@@ -323,11 +364,7 @@ fn process_broadcast_response(
             "ARC tx rejected: {}",
             tx_status_str
         ))),
-        TxStatusClass::SeenOnNetwork => Ok(BroadcastResult {
-            txid: resp.txid.unwrap_or_default(),
-            tx_status: tx_status_str,
-            seen_on_network: true,
-        }),
+        TxStatusClass::SeenOnNetwork => taken(tx_status_str),
         // ARC only reaches here after X-WaitFor: SEEN_ON_NETWORK + X-MaxTimeout: 15.
         // If the tx is still merely Accepted (QUEUED / ANNOUNCED / RECEIVED / etc.)
         // after that window, it hasn't actually propagated — telling the caller
@@ -405,8 +442,9 @@ fn process_proof_response(
 async fn arc_broadcast_with_failover(
     provider: &ArcProvider,
     json_body: &str,
+    txid: &str,
 ) -> std::result::Result<BroadcastResult, BroadcastError> {
-    arc_race(|base_url| {
+    arc_race(txid, |base_url| {
         provider.post_tx(
             base_url,
             wasm_bindgen::JsValue::from_str(json_body),
@@ -416,8 +454,12 @@ async fn arc_broadcast_with_failover(
     .await
 }
 
-/// The race over [`ARC_ENDPOINTS`], each asked by `post`.
-async fn arc_race<F, Fut>(post: F) -> std::result::Result<BroadcastResult, BroadcastError>
+/// The race over [`ARC_ENDPOINTS`], each asked by `post`; each answer is read
+/// as a word on the transaction `txid`.
+async fn arc_race<F, Fut>(
+    txid: &str,
+    post: F,
+) -> std::result::Result<BroadcastResult, BroadcastError>
 where
     F: Fn(&'static str) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<(u16, String), String>>,
@@ -447,7 +489,7 @@ where
                     status,
                     post_ms
                 );
-                match process_broadcast_response(status, &text) {
+                match process_broadcast_response(txid, status, &text) {
                     Ok(result) => {
                         worker::console_log!(
                             "BENCH arc.race_winner[{}]: {:.0} ms (race total)",
@@ -489,19 +531,21 @@ impl BroadcastService for ArcProvider {
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         let body = serde_json::json!({ "rawTx": raw_hex }).to_string();
-        arc_broadcast_with_failover(self, &body).await
+        arc_broadcast_with_failover(self, &body, txid).await
     }
 
     async fn broadcast_beef(
         &self,
         beef_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         let (body, content_type) = arc_beef_request(beef_hex)?;
         worker::console_log!("BENCH broadcast.arc[beef-bytes,bytes={}]", body.len());
         let body = &body;
-        arc_race(|base_url| async move {
+        arc_race(txid, |base_url| async move {
             let bytes = js_sys::Uint8Array::from(body.as_slice());
             self.post_tx(base_url, bytes.into(), content_type).await
         })
@@ -543,9 +587,10 @@ impl crate::broadcast_at_rest::StreamBroadcast<wasm_bindgen::JsValue> for ArcPro
         stored: &S,
         offset: u64,
         length: u64,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         worker::console_log!("BENCH broadcast.arc[beef-stream,bytes={}]", length);
-        arc_race(|base_url| async move {
+        arc_race(txid, |base_url| async move {
             let body = stored.body_from(offset).await?;
             self.post_tx(base_url, body, "application/octet-stream")
                 .await
@@ -627,7 +672,7 @@ mod tests {
             let body = format!(r#"{{"txid":"abc123","txStatus":"{status}"}}"#);
             assert!(
                 matches!(
-                    process_broadcast_response(200, &body),
+                    process_broadcast_response("abc123", 200, &body),
                     Err(BroadcastResponseError::TryNext(_))
                 ),
                 "{status}"
@@ -651,7 +696,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    process_broadcast_response(http, body),
+                    process_broadcast_response("abc123", http, body),
                     Err(BroadcastResponseError::DoubleSpend(_))
                 ),
                 "{body}"
@@ -718,7 +763,7 @@ mod tests {
     #[test]
     fn test_broadcast_success_seen_on_network() {
         let body = r#"{"txid":"abc123","txStatus":"SEEN_ON_NETWORK"}"#;
-        let result = process_broadcast_response(200, body).unwrap();
+        let result = process_broadcast_response("abc123", 200, body).unwrap();
         assert!(result.seen_on_network);
     }
 
@@ -726,7 +771,7 @@ mod tests {
     fn test_broadcast_double_spend_status() {
         let body = r#"{"txid":"abc123","txStatus":"DOUBLE_SPEND_ATTEMPTED"}"#;
         assert!(matches!(
-            process_broadcast_response(200, body),
+            process_broadcast_response("abc123", 200, body),
             Err(BroadcastResponseError::DoubleSpend(_))
         ));
     }
@@ -735,7 +780,7 @@ mod tests {
     fn test_broadcast_http_466_double_spend() {
         let body = r#"{"status":466,"title":"Conflicting tx found","txid":"abc123"}"#;
         assert!(matches!(
-            process_broadcast_response(466, body),
+            process_broadcast_response("abc123", 466, body),
             Err(BroadcastResponseError::DoubleSpend(_))
         ));
     }
@@ -744,7 +789,7 @@ mod tests {
     fn test_broadcast_rejected_status() {
         let body = r#"{"txid":"abc123","txStatus":"REJECTED"}"#;
         assert!(matches!(
-            process_broadcast_response(200, body),
+            process_broadcast_response("abc123", 200, body),
             Err(BroadcastResponseError::InvalidTx(_))
         ));
     }
@@ -753,7 +798,7 @@ mod tests {
     fn test_broadcast_http_462_invalid_tx() {
         let body = r#"{"status":462,"title":"Invalid inputs","extraInfo":"script error"}"#;
         assert!(matches!(
-            process_broadcast_response(462, body),
+            process_broadcast_response("abc123", 462, body),
             Err(BroadcastResponseError::InvalidTx(_))
         ));
     }
@@ -761,7 +806,7 @@ mod tests {
     #[test]
     fn test_broadcast_http_500_try_next() {
         assert!(matches!(
-            process_broadcast_response(500, "server error"),
+            process_broadcast_response("abc123", 500, "server error"),
             Err(BroadcastResponseError::TryNext(_))
         ));
     }
@@ -769,16 +814,15 @@ mod tests {
     #[test]
     fn test_broadcast_http_400_generic_try_next() {
         assert!(matches!(
-            process_broadcast_response(400, "bad request"),
+            process_broadcast_response("abc123", 400, "bad request"),
             Err(BroadcastResponseError::TryNext(_))
         ));
     }
 
     #[test]
     fn test_broadcast_already_known_in_an_arc_answer() {
-        let body =
-            r#"{"status":461,"title":"Malformed transaction","extraInfo":"txn-already-known"}"#;
-        let result = process_broadcast_response(461, body).unwrap();
+        let body = r#"{"status":461,"title":"Malformed transaction","txid":"abc123","extraInfo":"txn-already-known"}"#;
+        let result = process_broadcast_response("abc123", 461, body).unwrap();
         assert!(result.seen_on_network);
     }
 
@@ -799,7 +843,7 @@ mod tests {
             for body in [words, json_page, "", "<html>double spend</html>"] {
                 assert!(
                     matches!(
-                        process_broadcast_response(status, body),
+                        process_broadcast_response("abc123", status, body),
                         Err(BroadcastResponseError::TryNext(_))
                     ),
                     "{status} {body}"
@@ -808,7 +852,7 @@ mod tests {
         }
         // A 2xx whose words alone say "already known" is not a take.
         assert!(matches!(
-            process_broadcast_response(200, "txn-already-known"),
+            process_broadcast_response("abc123", 200, "txn-already-known"),
             Err(BroadcastResponseError::TryNext(_))
         ));
     }
@@ -819,17 +863,17 @@ mod tests {
         let double =
             r#"{"status":461,"title":"Malformed transaction","extraInfo":"txn-mempool-conflict"}"#;
         assert!(matches!(
-            process_broadcast_response(461, double),
+            process_broadcast_response("abc123", 461, double),
             Err(BroadcastResponseError::DoubleSpend(_))
         ));
         let invalid = r#"{"status":463,"title":"Malformed transaction","detail":"mandatory-script-verify-flag-failed"}"#;
         assert!(matches!(
-            process_broadcast_response(463, invalid),
+            process_broadcast_response("abc123", 463, invalid),
             Err(BroadcastResponseError::InvalidTx(_))
         ));
         let fee = r#"{"status":465,"title":"Fee too low","detail":"fee too low"}"#;
         assert!(matches!(
-            process_broadcast_response(465, fee),
+            process_broadcast_response("abc123", 465, fee),
             Err(BroadcastResponseError::TryNext(_))
         ));
     }
@@ -841,9 +885,156 @@ mod tests {
         // when ARC returned a QUEUED-like status without tx_status set. Now we
         // require an explicit SEEN_ON_NETWORK / MINED to call it a success.
         assert!(matches!(
-            process_broadcast_response(200, r#"{}"#),
+            process_broadcast_response("abc123", 200, r#"{}"#),
             Err(BroadcastResponseError::TryNext(_))
         ));
+    }
+
+    /// A node's word is taken for the payment's own transaction: the answer
+    /// names it.
+    #[test]
+    fn a_nodes_word_is_taken_for_the_transaction_the_answer_names() {
+        for status in crate::services::NODE_HELD_STATUSES {
+            let read = |names: &str| {
+                let body = format!(r#"{{{names}"txStatus":"{status}"}}"#);
+                process_broadcast_response("abc123", 200, &body)
+            };
+            for own in [r#""txid":"abc123","#, r#""txid":"ABC123","#] {
+                let word = read(own).unwrap();
+                assert!(word.seen_on_network, "{status}");
+                assert_eq!(word.txid, "abc123");
+                assert_eq!(&word.tx_status, status);
+            }
+            for other in [
+                r#""txid":"def456","#,
+                r#""txid":"","#,
+                r#""txid":null,"#,
+                "",
+            ] {
+                assert!(
+                    matches!(read(other), Err(BroadcastResponseError::TryNext(_))),
+                    "{status} {other}"
+                );
+            }
+        }
+    }
+
+    /// "Already known" is a word for the transaction the answer names, and no
+    /// word where it names none.
+    #[test]
+    fn an_already_known_answer_is_a_word_for_the_transaction_it_names() {
+        for (http, code) in [(200, ""), (461, r#""status":461,"#)] {
+            let read = |names: &str| {
+                let body = format!(r#"{{{code}{names}"extraInfo":"txn-already-known"}}"#);
+                process_broadcast_response("abc123", http, &body)
+            };
+            assert!(read(r#""txid":"abc123","#).unwrap().seen_on_network);
+            for other in [r#""txid":"def456","#, r#""txid":"","#, ""] {
+                assert!(
+                    matches!(read(other), Err(BroadcastResponseError::TryNext(_))),
+                    "{http} {other}"
+                );
+            }
+        }
+    }
+
+    /// ARC's orphan word is no node's word: neither a take nor a refusal.
+    #[test]
+    fn the_orphan_word_alone_is_no_word() {
+        let body = r#"{"txid":"abc123","txStatus":"SEEN_IN_ORPHAN_MEMPOOL"}"#;
+        assert!(matches!(
+            process_broadcast_response("abc123", 200, body),
+            Err(BroadcastResponseError::TryNext(_))
+        ));
+    }
+
+    /// "Already known" words are a take only where the status does not say
+    /// otherwise: absent, or a node's word itself. Beside any other they are
+    /// neither a take nor a refusal, and the second source is asked.
+    #[test]
+    fn already_known_words_are_a_take_only_where_the_status_does_not_say_otherwise() {
+        for (http, code) in [(200, ""), (461, r#""status":461,"#)] {
+            for words in ["txn-already-known", "already in mempool"] {
+                for field in ["title", "detail", "extraInfo"] {
+                    let read = |status: &str| {
+                        let body =
+                            format!(r#"{{{code}{status}"txid":"abc123","{field}":"{words}"}}"#);
+                        process_broadcast_response("abc123", http, &body)
+                    };
+                    let beside = |status: &str| read(&format!(r#""txStatus":"{status}","#));
+                    for word in [read(""), read(r#""txStatus":null,"#), beside("")]
+                        .into_iter()
+                        .chain(
+                            crate::services::NODE_HELD_STATUSES
+                                .iter()
+                                .map(|s| beside(s)),
+                        )
+                    {
+                        assert!(word.unwrap().seen_on_network, "{http} {field} {words}");
+                    }
+                    for status in ACCEPTED_STATUSES.iter().chain(&[
+                        "SEEN_IN_ORPHAN_MEMPOOL",
+                        "REJECTED",
+                        "A_WORD_NOT_LISTED",
+                    ]) {
+                        assert!(
+                            matches!(beside(status), Err(BroadcastResponseError::TryNext(_))),
+                            "{http} {field} {words} {status}"
+                        );
+                    }
+                    // A status that is no word at all says no node holds it.
+                    assert!(
+                        matches!(
+                            read(r#""txStatus":7,"#),
+                            Err(BroadcastResponseError::TryNext(_))
+                        ),
+                        "{http} {field} {words}"
+                    );
+                }
+            }
+        }
+        assert!(matches!(
+            process_broadcast_response(
+                "abc123",
+                200,
+                r#"{"txid":"abc123","txStatus":"DOUBLE_SPEND_ATTEMPTED","extraInfo":"txn-already-known"}"#
+            ),
+            Err(BroadcastResponseError::DoubleSpend(_))
+        ));
+    }
+
+    /// A refusal that names another transaction is no refusal of the payment;
+    /// one that names the payment, or none (the whole post), is.
+    #[test]
+    fn a_refusal_that_names_another_transaction_is_no_word_for_the_payment() {
+        for (http, words, double) in [
+            (200, r#""txStatus":"DOUBLE_SPEND_ATTEMPTED""#, true),
+            (200, r#""txStatus":"REJECTED""#, false),
+            (466, r#""status":466,"title":"Conflicting tx found""#, true),
+            (
+                461,
+                r#""status":461,"title":"Malformed transaction""#,
+                false,
+            ),
+        ] {
+            let read = |names: &str| {
+                process_broadcast_response("abc123", http, &format!("{{{names}{words}}}"))
+            };
+            assert!(
+                matches!(
+                    read(r#""txid":"def456","#),
+                    Err(BroadcastResponseError::TryNext(_))
+                ),
+                "{words}"
+            );
+            for own in [r#""txid":"abc123","#, ""] {
+                match read(own) {
+                    Err(BroadcastResponseError::DoubleSpend(_)) => assert!(double, "{words}"),
+                    Err(BroadcastResponseError::InvalidTx(_)) => assert!(!double, "{words}"),
+                    _ => panic!("not a refusal: {own}{words}"),
+                }
+            }
+        }
     }
 
     #[test]

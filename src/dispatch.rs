@@ -80,7 +80,11 @@ pub(crate) fn text_args<'a>(method: &str, params: &'a Value) -> &'a Value {
 ///
 /// Every answer, success or refusal, is written by [`answer`] or
 /// [`error_text`], from the method's typed result straight to the text.
-pub async fn dispatch<B: crate::services::BroadcastService + crate::services::ProofService>(
+pub async fn dispatch<
+    B: crate::services::BroadcastService
+        + crate::services::ProofService
+        + crate::broadcast_at_rest::StreamBroadcast<wasm_bindgen::JsValue>,
+>(
     storage: &mut StorageD1<'_, B>,
     method: &str,
     params: Value,
@@ -481,7 +485,9 @@ async fn handle_find_or_insert_user<
 }
 
 async fn handle_internalize_action<
-    B: crate::services::BroadcastService + crate::services::ProofService,
+    B: crate::services::BroadcastService
+        + crate::services::ProofService
+        + crate::broadcast_at_rest::StreamBroadcast<wasm_bindgen::JsValue>,
 >(
     storage: &StorageD1<'_, B>,
     params: Value,

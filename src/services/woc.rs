@@ -207,6 +207,7 @@ impl BroadcastService for WocProvider {
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
+        _txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         let url = format!("{}/tx/raw", WOC_BASE);
         let body = serde_json::json!({ "txhex": raw_hex }).to_string();
@@ -266,6 +267,7 @@ impl BroadcastService for WocProvider {
     async fn broadcast_beef(
         &self,
         _beef_hex: &str,
+        _txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         Err(BroadcastError::ServiceError(
             "WoC does not support BEEF broadcast -- extract raw tx first".to_string(),

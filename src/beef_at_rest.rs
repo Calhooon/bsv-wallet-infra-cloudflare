@@ -48,6 +48,7 @@ use bsv_sdk::wallet::InternalizeActionArgs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::broadcast_at_rest::R2Stored;
 use crate::coin_era;
 use crate::error::Error;
 use crate::node_word::{self, NodeWord};
@@ -2137,6 +2138,51 @@ fn custom_metadata(object: &worker::Object) -> Result<HashMap<String, String>, E
         .map_err(|e| Error::InternalError(format!("beefAtRest: the object's metadata: {e}")))
 }
 
+/// Hold the head of the object a reference names to its bucket, `caller`, its
+/// etag and its size. A head carries no body.
+async fn hold_head(store: &AtRestBucket<'_>, r: &BeefAtRest, caller: &str) -> Result<(), Error> {
+    if r.bucket != store.name {
+        return Err(Error::ValidationError(format!(
+            "beefAtRest: bucket {} is not bound here (this Worker reads {})",
+            r.bucket, store.name
+        )));
+    }
+    let head = store
+        .bucket
+        .head(&r.r2_key)
+        .await
+        .map_err(|e| Error::InternalError(format!("beefAtRest: R2 head failed: {e}")))?
+        .ok_or_else(|| no_object(r))?;
+    hold_to(
+        r,
+        &head.etag(),
+        head.size(),
+        &custom_metadata(&head)?,
+        caller,
+    )
+}
+
+fn no_object(r: &BeefAtRest) -> Error {
+    Error::ValidationError(format!("beefAtRest: no object at {}", r.r2_key))
+}
+
+/// The object a reference names for `caller`, its head held as [`open`] holds
+/// it, to be posted as it rests (`crate::broadcast_at_rest`): none of its
+/// bytes is read here.
+pub async fn stored<'a>(
+    store: &AtRestBucket<'a>,
+    r: &BeefAtRest,
+    caller: &str,
+) -> Result<R2Stored<'a>, Error> {
+    hold_head(store, r, caller).await?;
+    Ok(R2Stored::of_upload(
+        store.bucket,
+        r.r2_key.clone(),
+        bare(&r.etag).to_string(),
+        r.size,
+    ))
+}
+
 /// The object a reference names for `caller`, held to its bucket, the caller
 /// it names, its etag and its size, with its body. The head is read first
 /// and carries no body: an object for another caller is refused before its
@@ -2148,26 +2194,7 @@ pub async fn open(
     r: &BeefAtRest,
     caller: &str,
 ) -> Result<worker::Object, Error> {
-    if r.bucket != store.name {
-        return Err(Error::ValidationError(format!(
-            "beefAtRest: bucket {} is not bound here (this Worker reads {})",
-            r.bucket, store.name
-        )));
-    }
-    let no_object = || Error::ValidationError(format!("beefAtRest: no object at {}", r.r2_key));
-    let head = store
-        .bucket
-        .head(&r.r2_key)
-        .await
-        .map_err(|e| Error::InternalError(format!("beefAtRest: R2 head failed: {e}")))?
-        .ok_or_else(no_object)?;
-    hold_to(
-        r,
-        &head.etag(),
-        head.size(),
-        &custom_metadata(&head)?,
-        caller,
-    )?;
+    hold_head(store, r, caller).await?;
     let object = store
         .bucket
         .get(&r.r2_key)
@@ -2180,7 +2207,7 @@ pub async fn open(
         .execute()
         .await
         .map_err(|e| Error::InternalError(format!("beefAtRest: R2 get failed: {e}")))?
-        .ok_or_else(no_object)?;
+        .ok_or_else(|| no_object(r))?;
     hold_to(
         r,
         &object.etag(),

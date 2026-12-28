@@ -106,7 +106,9 @@ impl SelectedProvider {
 
 /// Fold an Arcade failure into the fallback decision (shared by both broadcast methods).
 /// Returns `Ok(msg)` when the ARC/WoC fallback should run (outage), `Err` otherwise.
-fn fallback_or_error(failure: ArcadeFailure) -> std::result::Result<String, BroadcastError> {
+pub(super) fn fallback_or_error(
+    failure: ArcadeFailure,
+) -> std::result::Result<String, BroadcastError> {
     match failure {
         ArcadeFailure::Outage(msg) => Ok(msg),
         // A reject is definitive — never retried on another provider.
@@ -124,11 +126,12 @@ impl BroadcastService for SelectedProvider {
     async fn broadcast_raw_tx(
         &self,
         raw_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         match self {
-            SelectedProvider::Arc(m) => m.broadcast_raw_tx(raw_hex).await,
+            SelectedProvider::Arc(m) => m.broadcast_raw_tx(raw_hex, txid).await,
             SelectedProvider::Arcade { arcade, fallback } => {
-                match arcade.broadcast_raw_tx_arcade(raw_hex).await {
+                match arcade.broadcast_raw_tx_arcade(raw_hex, txid).await {
                     Ok(r) => Ok(r),
                     Err(failure) => {
                         let outage = fallback_or_error(failure)?;
@@ -136,7 +139,7 @@ impl BroadcastService for SelectedProvider {
                             "ARCADE OUTAGE (raw path) — falling back to ARC/WoC: {}",
                             outage
                         );
-                        fallback.broadcast_raw_tx(raw_hex).await
+                        fallback.broadcast_raw_tx(raw_hex, txid).await
                     }
                 }
             }
@@ -146,11 +149,12 @@ impl BroadcastService for SelectedProvider {
     async fn broadcast_beef(
         &self,
         beef_hex: &str,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         match self {
-            SelectedProvider::Arc(m) => m.broadcast_beef(beef_hex).await,
+            SelectedProvider::Arc(m) => m.broadcast_beef(beef_hex, txid).await,
             SelectedProvider::Arcade { arcade, fallback } => {
-                match arcade.broadcast_beef_arcade(beef_hex).await {
+                match arcade.broadcast_beef_arcade(beef_hex, txid).await {
                     Ok(r) => Ok(r),
                     Err(failure) => {
                         let outage = fallback_or_error(failure)?;
@@ -158,7 +162,7 @@ impl BroadcastService for SelectedProvider {
                             "ARCADE OUTAGE (beef path) — falling back to ARC/WoC: {}",
                             outage
                         );
-                        fallback.broadcast_beef(beef_hex).await
+                        fallback.broadcast_beef(beef_hex, txid).await
                     }
                 }
             }
@@ -179,9 +183,10 @@ impl crate::broadcast_at_rest::StreamBroadcast<wasm_bindgen::JsValue> for Select
         stored: &S,
         offset: u64,
         length: u64,
+        txid: &str,
     ) -> std::result::Result<BroadcastResult, BroadcastError> {
         self.multi()
-            .broadcast_beef_body(stored, offset, length)
+            .broadcast_beef_body(stored, offset, length, txid)
             .await
     }
 }
