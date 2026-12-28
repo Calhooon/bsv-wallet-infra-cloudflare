@@ -536,7 +536,7 @@ try {
   {
     door = await boot()
     served = tipAt(980000)
-    const weighed = Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x60, 0x82, 0x3b]), Buffer.from([0x80]),
+    const weighed = Buffer.concat([Buffer.from([0x51, 0x03]), Buffer.from([0x9c, 0x08, 0x3d]), Buffer.from([0x80]),
       Buffer.concat(Array.from({ length: 40 }, () => Buffer.from([0x76, 0xa8, 0x75]))), Buffer.from([0x75, 0x51])])
     const again = repeat => {
       const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE], [1000, OP_TRUE]]), height: 700000 + (++marker % 1000) }
