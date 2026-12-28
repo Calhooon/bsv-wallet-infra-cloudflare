@@ -938,7 +938,14 @@ print(json.dumps(statements))
     let k = 0
     for (const [label, answer, expected] of [
       ...['SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'MINED', 'IMMUTABLE'].map(w => [w, seen(w), 'credited']),
-      ['a transaction already known', { body: { txid: '', txStatus: 'RECEIVED', extraInfo: 'txn-already-known' } }, 'credited'],
+      // Already known words are a take only where the status does not say otherwise.
+      ['a transaction already known', { body: { txid: '', extraInfo: 'txn-already-known' } }, 'credited'],
+      ['a transaction already known, seen', { body: { txid: '', txStatus: 'SEEN_ON_NETWORK', extraInfo: 'txn-already-known' } }, 'credited'],
+      ['its orphan word', seen('SEEN_IN_ORPHAN_MEMPOOL'), 'not judged'],
+      ...['RECEIVED', 'SEEN_IN_ORPHAN_MEMPOOL', 'REJECTED'].flatMap(w => {
+        const said = { body: { txid: '', txStatus: w, extraInfo: 'txn-already-known' } }
+        return [[`already known beside ${w}`, said, 'not judged'], [`already known beside ${w}, the second source then knowing it`, { ...said, known: true }, 'credited']]
+      }),
       ['no node\'s word, the second source then knowing it', { ...seen('STORED'), known: true }, 'credited'],
       ['its inputs missing, the second source then knowing it', { ...refusal(461, 'Missing inputs'), known: true }, 'credited'],
       ...['RECEIVED', 'STORED', 'ANNOUNCED_TO_NETWORK', 'ACCEPTED_BY_NETWORK'].map(w => [w, seen(w), 'not judged']),
@@ -965,6 +972,10 @@ print(json.dumps(statements))
       try {
         const r = await presentAtRest(reference, `at rest, ${label}`)
         assert.equal(posts.length, 1, label)
+        if (label.startsWith('already known beside')) {
+          const after = out.slice(out.findLastIndex(u => u.startsWith('arc.') && u.endsWith('/v1/tx')) + 1)
+          assert.equal(after.filter(u => u.endsWith('/txs/status')).length, 1, `${label}: the second source is asked once`)
+        }
         if (expected === 'credited') first(r, txid)
         else {
           if (expected.startsWith('credited') || expected === 'not judged') notJudged(r, txid)

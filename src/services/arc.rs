@@ -247,7 +247,9 @@ enum BroadcastResponseError {
 /// names and on no other: one that names another is no answer for `subject`,
 /// neither a take nor a refusal, and the next source is asked. A take that
 /// names none is no answer either; a refusal that names none refuses the post,
-/// and `subject` with it.
+/// and `subject` with it. "Already known" words are a take only where the
+/// status beside them does not say otherwise: it is absent, or says itself that
+/// a node holds the transaction. Beside any other they are no word.
 fn process_broadcast_response(
     subject: &str,
     status: u16,
@@ -295,6 +297,22 @@ fn process_broadcast_response(
         ))),
     };
 
+    let already_known = || {
+        let says_otherwise = match answer.as_ref().and_then(|a| a.get("txStatus")) {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::String(s)) => {
+                !s.is_empty() && !super::node_holds(&s.to_uppercase())
+            }
+            Some(_) => true,
+        };
+        if says_otherwise {
+            return Err(BroadcastResponseError::TryNext(format!(
+                "ARC {status} : already known, beside a status that says otherwise"
+            )));
+        }
+        taken("SEEN_ON_NETWORK".to_string())
+    };
+
     if !(200..300).contains(&status) {
         let Some(code) = answer
             .as_ref()
@@ -313,7 +331,7 @@ fn process_broadcast_response(
             return Err(BroadcastResponseError::DoubleSpend(said));
         }
         if is_already_known(&own_words) {
-            return taken("SEEN_ON_NETWORK".to_string());
+            return already_known();
         }
         if matches!(code, 461..=463) || is_invalid_tx_body(&own_words) {
             return Err(BroadcastResponseError::InvalidTx(said));
@@ -334,7 +352,7 @@ fn process_broadcast_response(
         && !is_double_spend_body(&own_words)
         && is_already_known(&own_words)
     {
-        return taken("SEEN_ON_NETWORK".to_string());
+        return already_known();
     }
 
     match classification {
@@ -918,6 +936,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// ARC's orphan word is no node's word: neither a take nor a refusal.
+    #[test]
+    fn the_orphan_word_alone_is_no_word() {
+        let body = r#"{"txid":"abc123","txStatus":"SEEN_IN_ORPHAN_MEMPOOL"}"#;
+        assert!(matches!(
+            process_broadcast_response("abc123", 200, body),
+            Err(BroadcastResponseError::TryNext(_))
+        ));
+    }
+
+    /// "Already known" words are a take only where the status does not say
+    /// otherwise: absent, or a node's word itself. Beside any other they are
+    /// neither a take nor a refusal, and the second source is asked.
+    #[test]
+    fn already_known_words_are_a_take_only_where_the_status_does_not_say_otherwise() {
+        for (http, code) in [(200, ""), (461, r#""status":461,"#)] {
+            for words in ["txn-already-known", "already in mempool"] {
+                for field in ["title", "detail", "extraInfo"] {
+                    let read = |status: &str| {
+                        let body =
+                            format!(r#"{{{code}{status}"txid":"abc123","{field}":"{words}"}}"#);
+                        process_broadcast_response("abc123", http, &body)
+                    };
+                    let beside = |status: &str| read(&format!(r#""txStatus":"{status}","#));
+                    for word in [read(""), read(r#""txStatus":null,"#), beside("")]
+                        .into_iter()
+                        .chain(
+                            crate::services::NODE_HELD_STATUSES
+                                .iter()
+                                .map(|s| beside(s)),
+                        )
+                    {
+                        assert!(word.unwrap().seen_on_network, "{http} {field} {words}");
+                    }
+                    for status in ACCEPTED_STATUSES.iter().chain(&[
+                        "SEEN_IN_ORPHAN_MEMPOOL",
+                        "REJECTED",
+                        "A_WORD_NOT_LISTED",
+                    ]) {
+                        assert!(
+                            matches!(beside(status), Err(BroadcastResponseError::TryNext(_))),
+                            "{http} {field} {words} {status}"
+                        );
+                    }
+                    // A status that is no word at all says no node holds it.
+                    assert!(
+                        matches!(
+                            read(r#""txStatus":7,"#),
+                            Err(BroadcastResponseError::TryNext(_))
+                        ),
+                        "{http} {field} {words}"
+                    );
+                }
+            }
+        }
+        assert!(matches!(
+            process_broadcast_response(
+                "abc123",
+                200,
+                r#"{"txid":"abc123","txStatus":"DOUBLE_SPEND_ATTEMPTED","extraInfo":"txn-already-known"}"#
+            ),
+            Err(BroadcastResponseError::DoubleSpend(_))
+        ));
     }
 
     /// A refusal that names another transaction is no refusal of the payment;
