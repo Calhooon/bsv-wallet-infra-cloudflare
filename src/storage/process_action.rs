@@ -438,13 +438,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         };
         let held_weights = self.held_weights(user_id, companions).await?;
         let weight_of = |txid: &String| held_weights.get(txid).copied().unwrap_or(0);
-        self.admit_heavy(
-            companions
-                .iter()
-                .map(weight_of)
-                .fold(own_weight, u64::saturating_add),
-        )
-        .await?;
+        let weight = companions
+            .iter()
+            .map(weight_of)
+            .fold(own_weight, u64::saturating_add);
+        // A call refused before any script runs is not counted: one the count
+        // would ask for has its outputs checked here first, as step 8 does.
+        if crate::door::rate::heavy_binding(weight).is_some() {
+            self.signed_output_rows(tx_id, raw_tx, &output_scripts)
+                .await?;
+        }
+        self.admit_heavy(weight).await?;
         let judged = match &bundle {
             Some(bundle) => Some(self.judge_bundle(bundle).await),
             None => None,
@@ -474,36 +478,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // =====================================================================
         // Step 8: Load output records for this transaction
         // =====================================================================
-        let output_rows: Vec<OutputForProcessRow> = Query::new(
-            "SELECT output_id, vout, change, custom_instructions, \
-             hex(locking_script) AS locking_script, locking_script IS NULL AS script_absent, \
-             script_length FROM outputs WHERE transaction_id = ? ORDER BY vout",
-        )
-        .bind(tx_id)
-        .fetch_all(self.db)
-        .await?;
-
         // Every stored output against the signed transaction, before anything
         // is written: a script stored at creation must be the one signed.
-        let blobs = crate::r2::BlobStore::new(self.blobs);
-        for row in &output_rows {
-            let output_id = row.output_id.map(|v| v as i64).unwrap_or(0);
-            let vout = row.vout.map(|v| v as usize).unwrap_or(0);
-            let stored = match stored_script_at(row.script_absent, row.script_length) {
-                StoredScriptAt::Row => Some(
-                    hex::decode(row.locking_script.as_deref().unwrap_or_default())
-                        .map_err(|e| Error::DatabaseError(e.to_string()))?,
-                ),
-                StoredScriptAt::Bucket => Some(script_from_bucket(
-                    output_id,
-                    blobs
-                        .get("outputs", output_id, "locking_script", None)
-                        .await?,
-                )?),
-                StoredScriptAt::Nowhere => None,
-            };
-            check_signed_output(raw_tx, &output_scripts, vout, stored.as_deref())?;
-        }
+        let output_rows = self
+            .signed_output_rows(tx_id, raw_tx, &output_scripts)
+            .await?;
 
         bench.lap("setup");
 
@@ -944,6 +923,44 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             }),
             log: None,
         })
+    }
+
+    /// The output rows of the action `tx_id`, each held to the signed
+    /// transaction ([`check_signed_output`]). Reads only.
+    async fn signed_output_rows(
+        &self,
+        tx_id: i64,
+        raw_tx: &[u8],
+        output_scripts: &[ScriptInfo],
+    ) -> Result<Vec<OutputForProcessRow>> {
+        let output_rows: Vec<OutputForProcessRow> = Query::new(
+            "SELECT output_id, vout, change, custom_instructions, \
+             hex(locking_script) AS locking_script, locking_script IS NULL AS script_absent, \
+             script_length FROM outputs WHERE transaction_id = ? ORDER BY vout",
+        )
+        .bind(tx_id)
+        .fetch_all(self.db)
+        .await?;
+        let blobs = crate::r2::BlobStore::new(self.blobs);
+        for row in &output_rows {
+            let output_id = row.output_id.map(|v| v as i64).unwrap_or(0);
+            let vout = row.vout.map(|v| v as usize).unwrap_or(0);
+            let stored = match stored_script_at(row.script_absent, row.script_length) {
+                StoredScriptAt::Row => Some(
+                    hex::decode(row.locking_script.as_deref().unwrap_or_default())
+                        .map_err(|e| Error::DatabaseError(e.to_string()))?,
+                ),
+                StoredScriptAt::Bucket => Some(script_from_bucket(
+                    output_id,
+                    blobs
+                        .get("outputs", output_id, "locking_script", None)
+                        .await?,
+                )?),
+                StoredScriptAt::Nowhere => None,
+            };
+            check_signed_output(raw_tx, output_scripts, vout, stored.as_deref())?;
+        }
+        Ok(output_rows)
     }
 
     /// The judgment of the caller's held transaction `txid` as a `sendWith`

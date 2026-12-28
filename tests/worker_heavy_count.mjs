@@ -307,6 +307,36 @@ try {
     judged(await process(me, local, { isNoSend: true }))
   })
 
+  await check('a processAction refused by its output check is not counted', async () => {
+    const me = callerAt(base, '198.51.100.15')
+    const user = await userOf(me)
+    // Output 0 as the action was created: its script is `script`; the signed one is OP_1.
+    const created = async (a, script) => {
+      await exec("INSERT INTO outputs (user_id, transaction_id, vout, satoshis, provided_by, purpose, type, locking_script, script_length) VALUES (?, ?, 0, 1000, 'you', '', 'custom', ?, 1)", user, await idOf(a.reference), Buffer.from([script]))
+      return a
+    }
+    const local = await created(await action(user, MEDIUM_MAX, false), 0x52), whole = await created(await action(user, MEDIUM_MAX, true), 0x52)
+    const small = await created(await action(user, 1, true), 0x52), held = await companion(user, MEDIUM_MAX, false)
+    const passes = await created(await action(user, MEDIUM_MAX, false), 0x51), next = await created(await action(user, MEDIUM_MAX, false), 0x51)
+    const refused = async (a, more) => {
+      const before = await state(), sent = posts.length
+      const r = await process(me, a, more)
+      assert.equal(r.status, 200, JSON.stringify(r.body).slice(0, 400))
+      assert.equal(r.body.error?.code, -32602, JSON.stringify(r.body).slice(0, 400))
+      assert.ok(r.body.error.message.includes('rawTx output locking script for vout 0 not equal to expected output script.'), r.body.error.message)
+      assert.deepEqual(await state(), before)
+      assert.equal(posts.length, sent, 'something was sent')
+    }
+    await windowWith(8000)
+    await refused(local, { isNoSend: true })
+    await refused(local, { isDelayed: true })
+    await refused(local)
+    await refused(whole)
+    await refused(small, { isSendWith: true, sendWith: [held] })
+    judged(await process(me, passes, { isNoSend: true }))
+    await waitsAndWritesNothing(me, '198.51.100.15', LARGE, () => process(me, next, { isNoSend: true }))
+  })
+
   await check('sendWith is weighed whole: every companion with its input BEEF, and a name as often as it is named', async () => {
     const me = callerAt(base, '198.51.100.11')
     const user = await userOf(me)
