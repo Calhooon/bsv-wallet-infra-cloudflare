@@ -7,8 +7,8 @@ identity authentication.
 ## Version and architecture
 
 The crate is `bsv-wallet-infra-cloudflare` 0.8.11 in [Cargo.toml](Cargo.toml),
-with **bsv-rs 0.9.15** (the caret) and **bsv-middleware-cloudflare =0.8.1**
-(core 0.5.0). Its library keeps the identifier `rust_wallet_infra`. A version
+with **bsv-rs 0.12.0** (the caret) and **bsv-middleware-cloudflare 0.8.5**
+(core 0.5.4), both at one commit. Its library keeps the identifier `rust_wallet_infra`. A version
 is released when its tag is pushed (see Releases below).
 
 [src/lib.rs](src/lib.rs) handles HTTP and authentication,
