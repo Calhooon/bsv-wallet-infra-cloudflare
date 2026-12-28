@@ -11,6 +11,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - A payment that spends a coin proven before Genesis is not judged
   (`ERR_NOT_JUDGED`, cause `beforeGenesis`), as before: inline and at rest,
   before an action is sent, and in a posted status.
+- A confiscation transaction spent before its time, 1,000 blocks, is refused
+  (`ERR_SPEND_REFUSED`): inline and at rest, and an action that spends one is
+  not sent. With no chain tip held, a payment that spends one is not judged
+  (`needsTip`). A payment that carries a confiscation transaction it does not
+  prove is not judged (`other`).
 
 ## 0.8.11+p3, 2026-12-28
 

@@ -2081,6 +2081,7 @@ async fn judge_with<S: AsyncByteSource, H: HeaderService>(
                 | SpendRefusal::OutputNotAvailable { .. }
                 | SpendRefusal::CreatesValue
                 | SpendRefusal::InputValueOutOfRange
+                | SpendRefusal::PrematureConfiscation { .. }
                 | SpendRefusal::P2shOutput { .. }),
         } => Err(AtRestError::SpendRefused {
             offset,
@@ -2093,6 +2094,9 @@ async fn judge_with<S: AsyncByteSource, H: HeaderService>(
             },
             why: match why {
                 SpendRefusal::InputValueOutOfRange => INPUT_VALUE_TEXT.to_string(),
+                SpendRefusal::PrematureConfiscation { height } => format!(
+                    "a confiscation transaction of height {height} not matured for the next block"
+                ),
                 why => format!("{why:?}"),
             },
         }),

@@ -736,9 +736,15 @@ try {
     const coinbase = height => { const c = { raw: tx([[Buffer.alloc(32), 0xffffffff, Buffer.from([3, 1, 2, ++marker % 256])]], [[1000, OP_TRUE]]), height }; return [c, subjectOf(c.raw)] }
     // OP_1 <8,000,000> OP_NUM2BIN OP_DROP OP_1: one element past the memory budget.
     const wide = Buffer.from([0x51, 0x03, 0x00, 0x12, 0x7a, 0x80, 0x75, 0x51])
+    // The second output of a confiscation transaction, spent before it is 1,000 blocks deep.
+    const early = () => {
+      const c = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[0, Buffer.from('006a0463667478', 'hex')], [1000, OP_TRUE]]), height: 979500 + (++marker % 256) }
+      return [c, { raw: tx([[hash(c.raw), 1, Buffer.alloc(0)]], [[900, OP_TRUE]]) }]
+    }
     const twice = Buffer.concat([Buffer.from([0x51, 0x03, 0x60, 0x82, 0x3b, 0x80]), ...Array.from({ length: 300 }, () => Buffer.from([0x76, 0xa8, 0x75])), Buffer.from([0x75, 0x51])])
     const cases = [
       ['ERR_SPEND_REFUSED', () => over(Buffer.from([0x00]))],
+      ['ERR_SPEND_REFUSED', early],
       ['ERR_NOT_FINAL', () => ordinary(960000, 980001, 0xfffffffe)],
       ['ERR_IMMATURE_COINBASE', () => coinbase(979950)],
       ['ERR_NOT_JUDGED beforeGenesis', () => chainOver([600001], OP_TRUE)],
