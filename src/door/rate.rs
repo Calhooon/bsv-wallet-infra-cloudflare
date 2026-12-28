@@ -214,12 +214,14 @@ pub fn binding_state(env: &worker::Env, binding: &str) -> &'static str {
     }
 }
 
-/// The two limits as `GET /` reports them, each `bound` or `absent`, so a
+/// The four limits as `GET /` reports them, each `bound` or `absent`, so a
 /// Worker deployed without a binding (and so not limited) shows it.
 pub fn surface(env: &worker::Env) -> serde_json::Value {
     serde_json::json!({
         IP_BINDING: binding_state(env, IP_BINDING),
         IDENTITY_BINDING: binding_state(env, IDENTITY_BINDING),
+        MEDIUM_BINDING: binding_state(env, MEDIUM_BINDING),
+        LARGE_BINDING: binding_state(env, LARGE_BINDING),
     })
 }
 

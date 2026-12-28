@@ -15,7 +15,9 @@
       "max_payment_bytes": 614400,
       "rate_limits": {
         "RATE_LIMIT_IDENTITY": "absent",
-        "RATE_LIMIT_IP": "absent"
+        "RATE_LIMIT_IP": "absent",
+        "RATE_LIMIT_LARGE": "absent",
+        "RATE_LIMIT_MEDIUM": "absent"
       },
       "service": "wallet-infra",
       "status": "ok"

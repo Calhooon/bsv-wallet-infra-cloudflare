@@ -202,6 +202,11 @@ try {
     return txid
   }
 
+  await check('GET / names four limits, each bound or absent', async () => {
+    const { rate_limits } = await (await fetch(new URL('/', base))).json()
+    assert.deepEqual(rate_limits, { RATE_LIMIT_IP: 'absent', RATE_LIMIT_IDENTITY: 'absent', RATE_LIMIT_MEDIUM: 'bound', RATE_LIMIT_LARGE: 'bound' })
+  })
+
   await check('a call of 16,384 bytes or less is never counted: more in a row than either limit, all judged', async () => {
     const me = callerAt(base, '198.51.100.1')
     await windowWith(8000)

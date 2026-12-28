@@ -185,14 +185,14 @@ print(json.dumps(statements))
     const root = await fetch(new URL('/', base))
     assert.equal(root.status, 200)
     const rootBody = await root.json()
-    assert.deepEqual(rootBody, { status: 'ok', service: 'wallet-infra', broadcaster: 'arc', rate_limits: { RATE_LIMIT_IP: 'bound', RATE_LIMIT_IDENTITY: 'bound' }, max_payment_bytes: 614400 })
+    assert.deepEqual(rootBody, { status: 'ok', service: 'wallet-infra', broadcaster: 'arc', rate_limits: { RATE_LIMIT_IP: 'bound', RATE_LIMIT_IDENTITY: 'bound', RATE_LIMIT_MEDIUM: 'absent', RATE_LIMIT_LARGE: 'absent' }, max_payment_bytes: 614400 })
     say(`GET /: ${JSON.stringify(rootBody)}`)
     const { ratelimits, ...unbound } = options
     const bare = new Miniflare(unbound)
     try {
       const answer = await fetch(new URL('/', await bare.ready))
       assert.equal(answer.status, 200)
-      assert.deepEqual((await answer.json()).rate_limits, { RATE_LIMIT_IP: 'absent', RATE_LIMIT_IDENTITY: 'absent' })
+      assert.deepEqual((await answer.json()).rate_limits, { RATE_LIMIT_IP: 'absent', RATE_LIMIT_IDENTITY: 'absent', RATE_LIMIT_MEDIUM: 'absent', RATE_LIMIT_LARGE: 'absent' })
     } finally {
       await bare.dispose()
     }
