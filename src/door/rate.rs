@@ -39,10 +39,12 @@ pub const MEDIUM_MAX_BYTES: u64 = 102_400;
 
 /// The binding that counts a call weighing `bytes`; `None`: not counted.
 pub fn heavy_binding(bytes: u64) -> Option<&'static str> {
-    match bytes {
-        0..=UNCOUNTED_MAX_BYTES => None,
-        ..=MEDIUM_MAX_BYTES => Some(MEDIUM_BINDING),
-        _ => Some(LARGE_BINDING),
+    if bytes <= UNCOUNTED_MAX_BYTES {
+        None
+    } else if bytes <= MEDIUM_MAX_BYTES {
+        Some(MEDIUM_BINDING)
+    } else {
+        Some(LARGE_BINDING)
     }
 }
 
