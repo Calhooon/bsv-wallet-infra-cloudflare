@@ -77,6 +77,16 @@ impl<'a> BlobStore<'a> {
         }
     }
 
+    /// The length of a blob kept in R2, by its head; `None`: no blob there.
+    pub async fn size(&self, table: &str, id: i64, column: &str) -> Result<Option<u64>> {
+        let head = self
+            .bucket
+            .head(r2_key(table, id, column))
+            .await
+            .map_err(|e| Error::InternalError(format!("R2 head failed: {}", e)))?;
+        Ok(head.map(|object| object.size()))
+    }
+
     /// Delete a blob from R2 (cleanup).
     pub async fn delete(&self, table: &str, id: i64, column: &str) -> Result<()> {
         let key = format!("{}/{}/{}", table, id, column);

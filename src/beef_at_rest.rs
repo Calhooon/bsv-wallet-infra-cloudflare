@@ -2148,26 +2148,50 @@ pub async fn open(
     r: &BeefAtRest,
     caller: &str,
 ) -> Result<worker::Object, Error> {
+    hold_head(store, r, caller).await?;
+    open_held(store, r, caller).await
+}
+
+/// No object at the reference's key.
+fn no_object(r: &BeefAtRest) -> Error {
+    Error::ValidationError(format!("beefAtRest: no object at {}", r.r2_key))
+}
+
+/// The first half of [`open`]: the object's head, held to the reference and
+/// the caller. No byte of the body is asked for.
+pub async fn hold_head(
+    store: &AtRestBucket<'_>,
+    r: &BeefAtRest,
+    caller: &str,
+) -> Result<(), Error> {
     if r.bucket != store.name {
         return Err(Error::ValidationError(format!(
             "beefAtRest: bucket {} is not bound here (this Worker reads {})",
             r.bucket, store.name
         )));
     }
-    let no_object = || Error::ValidationError(format!("beefAtRest: no object at {}", r.r2_key));
     let head = store
         .bucket
         .head(&r.r2_key)
         .await
         .map_err(|e| Error::InternalError(format!("beefAtRest: R2 head failed: {e}")))?
-        .ok_or_else(no_object)?;
+        .ok_or_else(|| no_object(r))?;
     hold_to(
         r,
         &head.etag(),
         head.size(),
         &custom_metadata(&head)?,
         caller,
-    )?;
+    )
+}
+
+/// The second half of [`open`]: the object with its body, once its head was
+/// held ([`hold_head`]).
+pub async fn open_held(
+    store: &AtRestBucket<'_>,
+    r: &BeefAtRest,
+    caller: &str,
+) -> Result<worker::Object, Error> {
     let object = store
         .bucket
         .get(&r.r2_key)
@@ -2180,7 +2204,7 @@ pub async fn open(
         .execute()
         .await
         .map_err(|e| Error::InternalError(format!("beefAtRest: R2 get failed: {e}")))?
-        .ok_or_else(no_object)?;
+        .ok_or_else(|| no_object(r))?;
     hold_to(
         r,
         &object.etag(),

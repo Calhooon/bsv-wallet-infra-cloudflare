@@ -5,6 +5,7 @@ use bsv_sdk::transaction::{InputRefusal, SpendingTransaction, TransactionOutput}
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use super::StorageD1;
 use crate::coin_era::COIN_ERA_UNSETTLED;
@@ -161,26 +162,46 @@ pub async fn judgment_before_send(
     raw_tx: &[u8],
     word: &NodeWord,
 ) -> Option<SendJudgment> {
-    use crate::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
-    let (bytes, highest) = bsv_sdk::transaction::Beef::from_binary(input_beef)
+    let bundle = bundle_to_send(input_beef, raw_tx)?;
+    Some(judge_bundle(&bundle, word).await)
+}
+
+/// The BEEF [`judgment_before_send`] judges, and the highest height it proves.
+pub(super) struct SendBundle {
+    bytes: Vec<u8>,
+    highest: Option<u32>,
+}
+
+/// The stored input BEEF with the signed transaction merged, cut to the
+/// transaction and its ancestors; `None` when the two do not make one BEEF.
+pub(super) fn bundle_to_send(input_beef: &[u8], raw_tx: &[u8]) -> Option<SendBundle> {
+    bsv_sdk::transaction::Beef::from_binary(input_beef)
         .and_then(|mut beef| {
             // Every proof the bundle carries, read before the cut, which
             // keeps only those an entry it keeps names.
             let highest = beef.bumps().iter().map(|b| b.block_height).max();
             let txid = beef.merge_raw_tx(raw_tx.to_vec(), None)?.txid();
-            Ok((beef.to_binary_atomic(txid)?, highest))
+            Ok(SendBundle {
+                bytes: beef.to_binary_atomic(txid)?,
+                highest,
+            })
         })
-        .ok()?;
-    let mut source = SliceSource(&bytes);
+        .ok()
+}
+
+async fn judge_bundle(bundle: &SendBundle, word: &NodeWord) -> SendJudgment {
+    use crate::beef_at_rest::{read_at_rest, AtRestError, Roots, SliceSource, TipFrom};
+    let SendBundle { bytes, highest } = bundle;
+    let mut source = SliceSource(bytes);
     let judged = read_at_rest(
         &mut source,
         Some(&OwnProofs),
         bytes.len() as u64,
         Roots::Checked,
-        TipFrom::Held(crate::node_word::no_older_than(word.tip(), highest)),
+        TipFrom::Held(crate::node_word::no_older_than(word.tip(), *highest)),
     )
     .await;
-    Some(match judged {
+    match judged {
         Ok(_) => SendJudgment::Taken,
         Err(
             e @ (AtRestError::SpendRefused { .. }
@@ -191,7 +212,7 @@ pub async fn judgment_before_send(
             SendJudgment::Refused(e.into_error(message))
         }
         Err(e) => SendJudgment::NotJudged(e.verdict_words()),
-    })
+    }
 }
 
 /// The signer's own bundle: every root it carries is taken as carried, as
@@ -370,11 +391,15 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
     /// the caller's own stored parent. Only locally stored parents are read,
     /// never a network index or explorer. A parent's proven height is its
     /// txid's stored proof (`proven_txs`); with none the coin's era is not
-    /// known and it is not judged ([`script_refusal`]).
+    /// known and it is not judged ([`script_refusal`]). `weighed` is what
+    /// [`local_script_weight`](Self::local_script_weight) answered for `raw`
+    /// in this call: scripts of more bytes, of a parent stored since, are not
+    /// run, and are no verdict, as the parent's bytes missing are none.
     pub(super) async fn local_script_refusal(
         &self,
         user_id: i64,
         raw: &[u8],
+        weighed: u64,
     ) -> Result<Option<ScriptRefusal>> {
         let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
             return Ok(None);
@@ -418,8 +443,108 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
                 proven_height: row.height.and_then(|h| u32::try_from(h as i64).ok()),
             });
         }
+        let run: usize = coins
+            .iter()
+            .map(|c| c.output.locking_script.to_binary().len())
+            .sum();
+        if (raw.len() + run) as u64 > weighed {
+            return Ok(None);
+        }
         let word = NodeWord::of_this_server(self.header_provider).await;
         Ok(script_refusal(&word, raw, &coins))
+    }
+
+    /// An upper bound of the scripts' bytes that
+    /// [`local_script_refusal`](Self::local_script_refusal) can run for `raw`:
+    /// its own length and each stored parent's, once however many of the
+    /// parent's outputs it spends (and once more for each time one output is
+    /// named again). Lengths alone are read. 0: a parent's bytes are not
+    /// held, so no script is run.
+    pub(super) async fn local_script_weight(&self, user_id: i64, raw: &[u8]) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Parent {
+            txid: String,
+            transaction_id: f64,
+            bytes: Option<f64>,
+        }
+        let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
+            return Ok(0);
+        };
+        let mut named: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
+        for input in tx.inputs() {
+            let Some(txid) = input.source_txid.map(|t| t.to_string()) else {
+                return Ok(0);
+            };
+            *named
+                .entry(txid)
+                .or_default()
+                .entry(input.source_output_index)
+                .or_default() += 1;
+        }
+        drop(tx);
+        let txids: Vec<String> = named.keys().cloned().collect();
+        let mut parents: BTreeMap<String, Parent> = BTreeMap::new();
+        for some in crate::d1::chunks::bind_chunks(&txids, 1) {
+            let mut query = Query::new(format!(
+                "SELECT txid, transaction_id, length(CAST(raw_tx AS BLOB)) AS bytes FROM transactions \
+                 WHERE user_id = ? AND txid IN ({}) ORDER BY transaction_id",
+                crate::d1::chunks::placeholders(some.len())
+            ))
+            .bind(user_id);
+            for txid in some {
+                query = query.bind(txid.as_str());
+            }
+            // The first row of a txid is the one the check reads.
+            for row in query.fetch_all::<Parent>(self.db).await? {
+                parents.entry(row.txid.clone()).or_insert(row);
+            }
+        }
+        let mut weight = raw.len() as u64;
+        for (txid, outputs) in &named {
+            let Some(parent) = parents.get(txid) else {
+                return Ok(0);
+            };
+            let bytes = self
+                .stored_len(
+                    parent.bytes,
+                    "transactions",
+                    parent.transaction_id as i64,
+                    "raw_tx",
+                )
+                .await?;
+            let Some(bytes) = bytes else { return Ok(0) };
+            let times = outputs.values().copied().max().unwrap_or(1);
+            weight = weight.saturating_add(bytes.saturating_mul(times));
+        }
+        Ok(weight)
+    }
+
+    /// The length of a stored blob: `in_row` where its column holds it, else
+    /// the bucket object's own; `None`: neither holds it.
+    pub(super) async fn stored_len(
+        &self,
+        in_row: Option<f64>,
+        table: &str,
+        id: i64,
+        column: &str,
+    ) -> Result<Option<u64>> {
+        match in_row {
+            Some(n) if n > 0.0 => Ok(Some(n as u64)),
+            _ => {
+                crate::r2::BlobStore::new(self.blobs)
+                    .size(table, id, column)
+                    .await
+            }
+        }
+    }
+
+    /// The judgment of a bundle in hand, under this server's word.
+    pub(super) async fn judge_bundle(&self, bundle: &SendBundle) -> SendJudgment {
+        judge_bundle(
+            bundle,
+            &NodeWord::of_this_server(self.header_provider).await,
+        )
+        .await
     }
 
     /// [`judgment_before_send`] under this server's word.

@@ -682,10 +682,15 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
         _ => None,
     };
 
+    // The count, by the caller's address, of the calls that can have large
+    // scripts run (`door::rate::HeavyCount`).
+    let heavy_count = door::rate::HeavyCount::new(&env, &ip_key);
+
     let mut storage = StorageD1::new(&db, &blobs, &provider)
         .with_beef_verification(beef_mode, &header_provider)
         .with_internalize_zero_conf(internalize_zero_conf)
-        .with_payment_budget(budget);
+        .with_payment_budget(budget)
+        .with_heavy_count(&heavy_count);
     if let Some(at_rest) = at_rest.as_ref() {
         storage = storage.with_beef_at_rest(at_rest);
     }
@@ -703,6 +708,14 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
         Some(&auth),
     )
     .await;
+
+    // Over that count: the signed 429, a wait.
+    if let Some(binding) = heavy_count.waiting() {
+        let headers = door::rate::limited_headers(binding, &ip_key);
+        let wait = door::rate::wait();
+        return sign_json_response(&wait.body, wait.status, &headers, &session)
+            .map_err(|e| Error::from(e.to_string()));
+    }
 
     // Return signed JSON-RPC response, within the response bound (#22): 413 -32005 beyond 8 MiB.
     let (status, text) = door::bounds::bound_response(result, &rpc_id);

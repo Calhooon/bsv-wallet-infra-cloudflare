@@ -91,6 +91,32 @@ type = "ratelimit"
 namespace_id = "<your-ratelimit-namespace-id-identity>"
 simple = { limit = 1000, period = 60 }
 
+# How often one address may have this server run LARGE SCRIPTS.
+# Counted: a call that can have it run more than 16,384 bytes of scripts, weighed before its
+#   first script and its first write: a payment's bytes (inline or at rest); processAction's
+#   signed transaction with its stored ancestry, and each sendWith companion with its own; for
+#   updateTransactionStatusAfterBroadcast the stored transaction and the stored parents it
+#   spends. A call of 16,384 bytes or less is never counted.
+# Per whom: the caller's address (an IPv6 by its /56), never the identity. Callers behind one
+#   address share its count, and calls from Workers on another zone arrive under the
+#   platform's one shared address.
+# Window: 60 seconds, per location. MEDIUM: at most 102,400 bytes, 30 a window. LARGE: more,
+#   1 a window. The two are separate.
+# Floor: the first large call of a window is always judged, up to the largest payment.
+# Over a count: 429 ERR_RATE_LIMITED, Retry-After: 60, present the same payment again; no
+#   verdict, nothing written, nothing added to the count. Unbound, the calls are not counted.
+[[unsafe.bindings]]
+name = "RATE_LIMIT_MEDIUM"
+type = "ratelimit"
+namespace_id = "<your-ratelimit-namespace-id-medium>"
+simple = { limit = 30, period = 60 }
+
+[[unsafe.bindings]]
+name = "RATE_LIMIT_LARGE"
+type = "ratelimit"
+namespace_id = "<your-ratelimit-namespace-id-large>"
+simple = { limit = 1, period = 60 }
+
 [triggers]
 # 2026-04-15: reverted */2 → */5 after WoC blanket-429'd us. The */2 cadence
 # combined with 5 retries and LIMIT 1000 hammered WoC into rate-limiting.

@@ -10,6 +10,9 @@
 //! is not limited (the operator's choice; `GET /` names each binding `bound`
 //! or `absent`); a limiter that faults admits the request and logs, so an
 //! outage of the counter is never an outage of the door.
+//!
+//! Two more count, by the caller's address alone, the calls whose scripts are
+//! large ([`HeavyCount`]): `RATE_LIMIT_MEDIUM` and `RATE_LIMIT_LARGE`.
 
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -20,6 +23,76 @@ pub const IP_BINDING: &str = "RATE_LIMIT_IP";
 
 /// The binding counting requests per identity after auth (1,000 a minute).
 pub const IDENTITY_BINDING: &str = "RATE_LIMIT_IDENTITY";
+
+/// The binding counting the calls of the medium class per address (30 a minute).
+pub const MEDIUM_BINDING: &str = "RATE_LIMIT_MEDIUM";
+
+/// The binding counting the calls of the large class per address (1 a minute).
+pub const LARGE_BINDING: &str = "RATE_LIMIT_LARGE";
+
+/// The most bytes of scripts a call may have this server run and never be
+/// counted: 16,384.
+pub const UNCOUNTED_MAX_BYTES: u64 = 16_384;
+
+/// The most bytes of the medium class, 102,400; more is the large class.
+pub const MEDIUM_MAX_BYTES: u64 = 102_400;
+
+/// The binding that counts a call weighing `bytes`; `None`: not counted.
+pub fn heavy_binding(bytes: u64) -> Option<&'static str> {
+    match bytes {
+        0..=UNCOUNTED_MAX_BYTES => None,
+        ..=MEDIUM_MAX_BYTES => Some(MEDIUM_BINDING),
+        _ => Some(LARGE_BINDING),
+    }
+}
+
+/// The description of the answer over either count: a wait, never a verdict.
+pub const WAIT_TEXT: &str = "Not judged yet: wait 60 seconds and present the same payment again. This is no verdict on the payment; do not pay again.";
+
+/// The 429 over either count.
+pub fn wait() -> Refusal {
+    Refusal::plain(429, "ERR_RATE_LIMITED", WAIT_TEXT)
+}
+
+/// One request's count of the scripts it can have this server run, by the
+/// caller's address ([`ip_key`]).
+pub struct HeavyCount<'a> {
+    env: &'a worker::Env,
+    ip_key: &'a str,
+    waiting: std::sync::OnceLock<&'static str>,
+}
+
+impl<'a> HeavyCount<'a> {
+    pub fn new(env: &'a worker::Env, ip_key: &'a str) -> Self {
+        Self {
+            env,
+            ip_key,
+            waiting: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Count a call weighing `bytes` in its class. Over the count the call
+    /// ends here, and [`waiting`](Self::waiting) names the binding.
+    pub async fn admit(&self, bytes: u64) -> crate::error::Result<()> {
+        let Some(binding) = heavy_binding(bytes) else {
+            return Ok(());
+        };
+        if admit(self.env, binding, self.ip_key.to_string()).await {
+            return Ok(());
+        }
+        let _ = self.waiting.set(binding);
+        Err(crate::error::Error::Refused {
+            message: WAIT_TEXT.to_string(),
+            data: serde_json::json!({ "code": "ERR_RATE_LIMITED" }),
+        })
+    }
+
+    /// The binding whose count this request met, when it was not admitted:
+    /// the request is answered [`wait`].
+    pub fn waiting(&self) -> Option<&'static str> {
+        self.waiting.get().copied()
+    }
+}
 
 /// The pre-auth limit skips the reads (`StorageServer.ts:482`).
 pub fn pre_auth_skips(method: &worker::Method) -> bool {
@@ -65,14 +138,15 @@ pub fn limited() -> Refusal {
     )
 }
 
-/// The limit and window the reference sets on a binding (`StorageServer.ts:480,
-/// 542`), for the draft-8 headers; the binding counts by `wrangler.toml`'s
+/// The limit and window of a binding (the reference's for the first two,
+/// `StorageServer.ts:480, 542`), for the draft-8 headers; the binding counts by `wrangler.toml`'s
 /// `simple` and reports neither number.
 pub fn reference_limit(binding: &str) -> (u32, u32) {
-    if binding == IP_BINDING {
-        (300, 60)
-    } else {
-        (1_000, 60)
+    match binding {
+        IP_BINDING => (300, 60),
+        MEDIUM_BINDING => (30, 60),
+        LARGE_BINDING => (1, 60),
+        _ => (1_000, 60),
     }
 }
 
@@ -101,14 +175,15 @@ fn policy_name(limit: u32, window_secs: u32) -> String {
 /// time, so `t` and `Retry-After` are the whole window, as
 /// `express-rate-limit` sends when it has none. The partition key is its
 /// `pk`: the base64 of the leading 12 hex digits of the key's SHA-256, the
-/// key being the bare address before auth (the reference's default key).
+/// key being the bare address where the address is counted (the reference's
+/// default key).
 pub fn limited_headers(binding: &str, key: &str) -> Vec<(String, String)> {
     let (limit, window) = reference_limit(binding);
     let name = policy_name(limit, window);
-    let partition = if binding == IP_BINDING {
-        key.strip_prefix("ip:").unwrap_or(key)
-    } else {
+    let partition = if binding == IDENTITY_BINDING {
         key
+    } else {
+        key.strip_prefix("ip:").unwrap_or(key)
     };
     let digest = hex::encode(bsv_sdk::primitives::sha256(partition.as_bytes()));
     let pk = base64::Engine::encode(
@@ -216,6 +291,30 @@ mod tests {
         assert_eq!(policy_name(30, 30), "30-in-30sec");
         assert_eq!(policy_name(5, 7_200), "5-in-2hrs");
         assert_eq!(policy_name(5, 86_400), "5-in-1day");
+    }
+
+    #[test]
+    fn a_call_is_counted_by_its_bytes_in_one_of_two_classes() {
+        assert_eq!(heavy_binding(0), None);
+        assert_eq!(heavy_binding(16_384), None);
+        assert_eq!(heavy_binding(16_385), Some(MEDIUM_BINDING));
+        assert_eq!(heavy_binding(102_400), Some(MEDIUM_BINDING));
+        assert_eq!(heavy_binding(102_401), Some(LARGE_BINDING));
+        assert_eq!(heavy_binding(u64::MAX), Some(LARGE_BINDING));
+    }
+
+    #[test]
+    fn the_wait_is_a_429_with_its_class_headers_and_no_verdict() {
+        let r = wait();
+        assert_eq!(r.status, 429);
+        assert_eq!(r.body["code"], "ERR_RATE_LIMITED");
+        assert_eq!(r.body["description"], "Not judged yet: wait 60 seconds and present the same payment again. This is no verdict on the payment; do not pay again.");
+        for (binding, name) in [(MEDIUM_BINDING, "30-in-1min"), (LARGE_BINDING, "1-in-1min")] {
+            let headers = limited_headers(binding, "ip:203.0.113.7");
+            assert_eq!(headers[0].1, format!("\"{name}\"; r=0; t=60"));
+            assert!(headers[1].1.ends_with("; w=60; pk=:ZmVjNTI1NjVhYTBj:"));
+            assert_eq!(headers[2], ("Retry-After".into(), "60".into()));
+        }
     }
 
     #[test]

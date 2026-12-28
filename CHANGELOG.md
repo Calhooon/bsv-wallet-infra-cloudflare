@@ -4,6 +4,25 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11+p3, 2026-12-28
+
+- How often one address may have this server run large scripts is counted: a
+  call that can have it run more than 16,384 bytes of scripts. Two counts, each
+  by the caller's address (an IPv6 by its /56): 30 a minute for a call of at
+  most 102,400 bytes, 1 a minute for a larger one.
+- A call is weighed before its first script and its first write: a payment by
+  its bytes, inline or at rest; `processAction` by the signed transaction with
+  its stored ancestry, and each `sendWith` companion with its own; a result
+  posted by `updateTransactionStatusAfterBroadcast` by the stored transaction
+  and the stored parents it spends.
+- Over a count the answer is the signed 429 `ERR_RATE_LIMITED` with
+  `Retry-After: 60`: not judged yet, present the same payment again. It is no
+  verdict, nothing is written, and it adds nothing to the count.
+- The first large call of a window is always judged. A call of 16,384 bytes or
+  less is never counted and meets what it met before.
+- Two rate-limit bindings to declare: `RATE_LIMIT_MEDIUM` and
+  `RATE_LIMIT_LARGE`. Unbound, the calls are not counted.
+
 ## 0.8.11+p2, 2026-12-27
 
 - The first broadcaster's word is taken for the transaction the send is for: an

@@ -46,6 +46,9 @@ pub struct StorageD1<'a, B: BroadcastService + ProofService = crate::services::w
     /// The most bytes of a payment a door reads (`crate::door::payment`,
     /// the Worker's setting `MAX_PAYMENT_BYTES`).
     payment_budget: u64,
+    /// The count of the calls that can have large scripts run
+    /// (`crate::door::rate::HeavyCount`). `None`: not a caller's request.
+    heavy_count: Option<&'a crate::door::rate::HeavyCount<'a>>,
 }
 
 impl<'a, B: BroadcastService + ProofService> StorageD1<'a, B> {
@@ -60,6 +63,7 @@ impl<'a, B: BroadcastService + ProofService> StorageD1<'a, B> {
             internalize_zero_conf: false,
             beef_at_rest: None,
             payment_budget: crate::door::payment::DEFAULT_MAX_PAYMENT_BYTES,
+            heavy_count: None,
         }
     }
 
@@ -84,6 +88,24 @@ impl<'a, B: BroadcastService + ProofService> StorageD1<'a, B> {
     /// The figure in force for a payment's bytes.
     pub fn payment_budget(&self) -> u64 {
         self.payment_budget
+    }
+
+    /// The count this caller's request is held to ([`Self::admit_heavy`]).
+    pub fn with_heavy_count(mut self, count: &'a crate::door::rate::HeavyCount<'a>) -> Self {
+        self.heavy_count = Some(count);
+        self
+    }
+
+    /// The one door before every script a caller's request has this server
+    /// run, passed once a call, before the call's first script and its first
+    /// write. `bytes` is an upper bound of the scripts' bytes the call can
+    /// have run. At most `crate::door::rate::UNCOUNTED_MAX_BYTES`: never
+    /// counted.
+    pub(crate) async fn admit_heavy(&self, bytes: u64) -> crate::error::Result<()> {
+        match self.heavy_count {
+            Some(count) => count.admit(bytes).await,
+            None => Ok(()),
+        }
     }
 
     pub fn internalize_zero_conf(&self) -> bool {

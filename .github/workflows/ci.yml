@@ -119,7 +119,9 @@ jobs:
 
         node tests/worker_unread_request.mjs
 
-        node tests/worker_call_text.mjs'
+        node tests/worker_call_text.mjs
+
+        node tests/worker_heavy_count.mjs'
   reference-client:
     name: reference-client
     runs-on: ubuntu-latest

@@ -501,12 +501,11 @@ async fn handle_internalize_action<
     if let InternalizeParams::AtRest { reference, .. } = &params {
         crate::door::payment::admit(reference.size, storage.payment_budget())?;
     }
-    let (user_id, _auth) = storage.resolve_auth(auth).await?;
     let result = match params {
-        InternalizeParams::Inline(args) => storage.internalize_action(user_id, args).await?,
+        InternalizeParams::Inline(args) => storage.internalize_action(auth, args).await?,
         InternalizeParams::AtRest { reference, args } => {
             storage
-                .internalize_action_at_rest(user_id, &auth.identity_key, args, reference)
+                .internalize_action_at_rest(auth, args, reference)
                 .await?
         }
     };

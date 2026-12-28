@@ -13,7 +13,7 @@ use crate::beef_at_rest::{AtRestBucket, BeefAtRest};
 use crate::d1::Query;
 use crate::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::error::{Error, Result};
-use crate::types::{merge_noop, MergeResult, StorageInternalizeActionResult};
+use crate::types::{merge_noop, AuthId, MergeResult, StorageInternalizeActionResult};
 use bsv_sdk::transaction::{Beef, Txid};
 use bsv_sdk::wallet::{BasketInsertion, InternalizeActionArgs, WalletPayment};
 use chrono::Utc;
@@ -672,12 +672,25 @@ pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService
 // =============================================================================
 
 impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'a, B> {
+    /// The caller's user, looked up (and written, when new) before a payment
+    /// of `bytes` is read; `None` for a payment that is counted
+    /// ([`StorageD1::admit_heavy`]), whose user is looked up once it is
+    /// judged, so that a wait writes nothing.
+    async fn user_unless_counted(&self, auth: &AuthId, bytes: u64) -> Result<Option<i64>> {
+        match crate::door::rate::heavy_binding(bytes) {
+            Some(_) => Ok(None),
+            None => Ok(Some(self.resolve_auth(auth).await?.0)),
+        }
+    }
+
     /// Internalize an external transaction — the core payment acceptance flow.
     pub async fn internalize_action(
         &self,
-        user_id: i64,
+        auth: &AuthId,
         args: InternalizeActionArgs,
     ) -> Result<StorageInternalizeActionResult> {
+        let weight = args.tx.len() as u64;
+        let user = self.user_unless_counted(auth, weight).await?;
         // Step 1: Parse and validate the AtomicBEEF: at most the payment
         // figure of it (`crate::door::payment`), then measured, then parsed.
         crate::door::payment::admit(args.tx.len() as u64, self.payment_budget())?;
@@ -752,7 +765,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         drop(beef);
 
         // The local script check (#72, #50), before any write and any
-        // broadcast.
+        // broadcast. Its scripts, the spent coins' among them, are the
+        // payment's own bytes, each output spent once: the count's weight.
+        self.admit_heavy(weight).await?;
         inline_script_check(
             &args.tx,
             &subject.txid,
@@ -765,6 +780,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
         .await?;
 
+        let user_id = match user {
+            Some(user_id) => user_id,
+            None => self.resolve_auth(auth).await?.0,
+        };
         self.internalize_subject(user_id, &args, subject, BeefBlob::Inline(&args.tx), false)
             .await
     }
@@ -775,16 +794,17 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// storage is handed the subject alone, and the BEEF is stored by a
     /// streamed copy. The reference form is verified in full whatever
     /// `BEEF_VERIFICATION` says: the structure, the scripts and every root.
-    /// The object is read only for the caller it names (`caller`, the
+    /// The object is read only for the caller it names (`auth`'s
     /// BRC-31 identity key; NL-7c): another's is refused before its body is
     /// asked for.
     pub async fn internalize_action_at_rest(
         &self,
-        user_id: i64,
-        caller: &str,
+        auth: &AuthId,
         args: InternalizeActionArgs,
         reference: BeefAtRest,
     ) -> Result<StorageInternalizeActionResult> {
+        let caller = auth.identity_key.as_str();
+        let user = self.user_unless_counted(auth, reference.size).await?;
         // At most the payment figure of a payment is read
         // (`crate::door::payment`): the length the reference names, which the
         // object's head must match, is held to it before the object is opened.
@@ -799,7 +819,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 "beefAtRest: no header service is configured to verify the roots".to_string(),
             )
         })?;
-        let object = crate::beef_at_rest::open(store, &reference, caller).await?;
+        // The head is held to the reference, so the size it names is the
+        // object's: the count's weight, before a byte of the body is read.
+        crate::beef_at_rest::hold_head(store, &reference, caller).await?;
+        self.admit_heavy(reference.size).await?;
+        let object = crate::beef_at_rest::open_held(store, &reference, caller).await?;
         let mut source = crate::beef_at_rest::body_of(&object)?;
         let reading = crate::beef_at_rest::read_at_rest(
             &mut source,
@@ -818,6 +842,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             lock_time: reading.lock_time,
             outputs: reading.outputs,
             has_proof: reading.has_proof,
+        };
+        let user_id = match user {
+            Some(user_id) => user_id,
+            None => self.resolve_auth(auth).await?.0,
         };
         if reference.size <= crate::r2::THRESHOLD as u64 {
             // Small enough for D1: verified above, stored and broadcast the

@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-wallet-infra-cloudflare"
-version = "0.8.11+p2"
+version = "0.8.11+p3"
 dependencies = [
  "async-trait",
  "base64",
