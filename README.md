@@ -214,8 +214,10 @@ the proof. Once this server has checked the proof against its own headers, the
 record reads `completed`, its outputs are offered once, and it carries the
 label `recovered by its proof`, which `listActions` finds; the same payment
 presented after that is accepted as a merge. Presented without its proof,
-nothing is written. A broadcast request is kept while a received row that needs
-it reads failed. The witness is
+nothing is written. A broadcast
+request is kept while a received row that needs it reads failed: the monitor
+asks about it on its schedule for thirty days from when it was made, before any
+older one, and once in thirty days after. The witness is
 [tests/worker_received_recovery.mjs](tests/worker_received_recovery.mjs).
 
 A payment past the byte figure is `ERR_PAYMENT_SIZE`, told above. The messages

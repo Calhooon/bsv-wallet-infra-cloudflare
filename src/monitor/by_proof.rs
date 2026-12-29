@@ -379,6 +379,66 @@ pub(crate) mod tests {
         .collect()
     }
 
+    /// The re-check's page: 1,000 kept requests made long ago, all due, do not
+    /// delay a young one; they are asked after it, the longest unasked first,
+    /// and once in thirty days.
+    #[test]
+    fn a_young_request_is_asked_before_a_thousand_old_kept_ones() {
+        let conn = db();
+        let ago = |days: i64| -> String {
+            one(
+                &conn,
+                &format!("SELECT strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '-{days} days')"),
+            )
+        };
+        let request = |id: i64, made: i64, asked: i64, own: bool| {
+            let txid = format!("{id:064}");
+            transaction(
+                &conn,
+                &Row {
+                    outgoing: own,
+                    txid: &txid,
+                    ..received(id, 1, "failed")
+                },
+            );
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, attempts, raw_tx, created_at, updated_at) \
+                 VALUES (?, 'invalid', 99, X'00', ?, ?)",
+                rusqlite::params![txid, ago(made), ago(asked)],
+            )
+            .unwrap();
+        };
+        for id in 1..=1000 {
+            request(id, 400, 31 + id % 300, false);
+        }
+        request(2001, 29, 2, false);
+        let page = || -> Vec<i64> {
+            conn.prepare(super::super::REFUSED_PAGE_SQL)
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(|txid| txid.unwrap().parse().unwrap())
+                .collect()
+        };
+        let first = page();
+        assert_eq!((first.len(), first[0]), (20, 2001));
+        // 330 days unasked, then 329, and so on.
+        assert_eq!(
+            first[1..4].iter().map(|id| id % 300).collect::<Vec<_>>(),
+            [299; 3]
+        );
+
+        // Asked two days ago: an old kept one is not due, a young one and an
+        // own row's are.
+        conn.execute("UPDATE proven_tx_reqs SET updated_at = ?", [ago(2)])
+            .unwrap();
+        request(2002, 400, 3, true);
+        assert_eq!(page(), [2001, 2002]);
+        for step in plan(&conn, super::super::REFUSED_PAGE_SQL) {
+            assert!(!step.starts_with("SCAN"), "{step}");
+        }
+    }
+
     /// A statement's query plan, one line for each step.
     pub(crate) fn plan(conn: &Connection, sql: &str) -> Vec<String> {
         let mut read = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();

@@ -2230,7 +2230,10 @@ const UNFAIL_PAGE_SQL: &str = "SELECT proven_tx_req_id, txid, attempts \
      LIMIT 100";
 
 /// The refused requests a pass asks the chain about again (the notes in
-/// `unfail_transactions` say which and how often).
+/// `unfail_transactions` say which and how often). A request made in the last
+/// thirty days comes first. An older one is asked from what the page has left,
+/// the longest unasked first; one that is kept because a received row of its
+/// transaction reads `failed`, once in thirty days.
 const REFUSED_PAGE_SQL: &str = "SELECT DISTINCT r.proven_tx_req_id, r.txid, r.attempts \
      FROM proven_tx_reqs r \
      LEFT JOIN transactions t ON t.txid = r.txid \
@@ -2238,7 +2241,11 @@ const REFUSED_PAGE_SQL: &str = "SELECT DISTINCT r.proven_tx_req_id, r.txid, r.at
        AND (t.status = 'failed' OR r.status = 'doubleSpend') \
        AND datetime(r.updated_at) < datetime('now', '-1 hour') \
        AND (r.attempts < 24 OR datetime(r.updated_at) < datetime('now', '-1 day')) \
-     ORDER BY r.updated_at ASC \
+       AND (datetime(r.created_at) >= datetime('now', '-30 days') \
+            OR datetime(r.updated_at) < datetime('now', '-30 days') \
+            OR NOT EXISTS (SELECT 1 FROM transactions k \
+                 WHERE k.txid = r.txid AND k.is_outgoing = 0 AND k.status = 'failed')) \
+     ORDER BY datetime(r.created_at) >= datetime('now', '-30 days') DESC, r.updated_at ASC \
      LIMIT 20";
 
 /// Recover transactions incorrectly marked as failed.
@@ -2408,7 +2415,9 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
     //    (TS TaskReviewDoubleSpends parity);
     //  * backoff: hourly for the first 24 checks, daily after (attempts
     //    counts canary re-stamps) — keeps eternally-dead rows from burning
-    //    WoC budget forever while never abandoning them.
+    //    WoC budget forever while never abandoning them;
+    //  * a kept request older than thirty days is asked once in thirty days,
+    //    after the younger ones (`REFUSED_PAGE_SQL`).
     let retry_rows: Vec<PageRow> = Query::new(REFUSED_PAGE_SQL)
         .fetch_all(db)
         .await

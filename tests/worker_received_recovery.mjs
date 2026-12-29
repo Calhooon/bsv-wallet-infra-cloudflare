@@ -264,6 +264,15 @@ await using(undefined, async w => {
     assert.equal(carried, without)
   })
 })
+await check('q1 a thousand kept requests made long ago, all due: a young one is asked in the first run', () => using(undefined, async w => {
+  const a = await w.user()
+  await w.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+    INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, updated_at) SELECT ?, 'old-' || i, 'failed', 0, 'old', printf('%064d', i), ? FROM n`, a.id, LONG_AGO)
+  await w.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status, attempts, created_at, updated_at) SELECT txid, X'00', 'invalid', 99, '2025-01-01T00:00:00.000+00:00', '2025-06-01T00:00:00.000+00:00' FROM transactions")
+  const p = await w.payment(a, { req: 'invalid' })
+  await w.monitor()
+  assert.deepEqual(await w.read(p), { ...RECOVERED, req: 'completed' })
+}))
 
 // The one-time look. A store with a control (a stored proof 100 blocks deep or more).
 const looked = async (recovery, f) => using(recovery, async w => {
