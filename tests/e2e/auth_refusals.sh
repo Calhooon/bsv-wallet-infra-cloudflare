@@ -5,9 +5,10 @@
 # middleware itself (401, its error JSON, CORS) and the worker passes it through
 # unchanged (`AuthResult::Response` in src/lib.rs). Checks:
 #   1. No auth headers            -> 401 UNAUTHORIZED ("message" field)
-#   2. General message, no session -> 401 ERR_SESSION_NOT_FOUND
+#   2. Signature does not verify   -> 401 ERR_INVALID_AUTH, whatever its session
 #   3. Unreadable handshake        -> 401 ERR_INVALID_AUTH
-# ERR_REPLAYED_REQUEST needs a signed session and is not exercised here.
+# ERR_SESSION_NOT_FOUND and ERR_REPLAYED_REQUEST need a signed request and are not
+# exercised here.
 #
 # Usage: ./tests/e2e/auth_refusals.sh [base_url]
 
@@ -48,7 +49,7 @@ echo "--- Auth refusals (${BASE_URL}) ---"
 check "no auth headers" "UNAUTHORIZED" \
     -X POST "${BASE_URL}/" -H 'Content-Type: application/json' -d "$RPC"
 
-check "unknown session" "ERR_SESSION_NOT_FOUND" \
+check "unverified signature" "ERR_INVALID_AUTH" \
     -X POST "${BASE_URL}/" -H 'Content-Type: application/json' \
     -H 'x-bsv-auth-version: 0.1' \
     -H "x-bsv-auth-identity-key: ${IDENTITY}" \

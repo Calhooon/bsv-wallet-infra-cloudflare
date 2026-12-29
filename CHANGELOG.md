@@ -4,6 +4,32 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11+p5, 2026-12-30
+
+- The server moves to the key library's 0.12 line (bsv-rs), and to the
+  Workers adapter and its core on the same line.
+- A payment that spends a coin proven before Genesis is not judged
+  (`ERR_NOT_JUDGED`, cause `beforeGenesis`), as before: inline and at rest,
+  before an action is sent, and in a posted status.
+- A script is run within 4,294,967,296 units of work and 32,000,000 bytes of
+  memory an input, and a transaction's scripts within 4,294,967,296 units
+  together. A unit is an opcode reached, a byte hashed, a byte a signature
+  check reads or a byte written to a stack. A run past either is not judged
+  (`ERR_NOT_JUDGED`, cause `workBudget` or `memoryBudget`).
+- A confiscation transaction spent before its time, 1,000 blocks, is refused
+  (`ERR_SPEND_REFUSED`): inline and at rest, and an action that spends one is
+  not sent. With no chain tip held, a payment that spends one is not judged
+  (`needsTip`). A payment that carries a confiscation transaction it does not
+  prove is not judged (`other`), whatever that transaction's scripts say, and
+  an action that is one is sent without a judgment.
+- A proof from a block explorer whose place lies outside its tree is no
+  proof: the next provider is asked.
+- The sign-in door reads a request's shape and signature before its session. A
+  nonce that is not base64 of at most 64 bytes, or a handshake over 1 MiB, is
+  400 `ERR_AUTH_MALFORMED`. A request whose signature does not verify is 401
+  `ERR_INVALID_AUTH`, whatever session it names; one that verifies and names no
+  live session is 401 `ERR_SESSION_NOT_FOUND`, as before.
+
 ## 0.8.11+p3, 2026-12-28
 
 - How often one address may have this server run large scripts is counted: a

@@ -1627,4 +1627,35 @@ mod tests {
         assert!(parse_spent_response("null").is_err());
         assert!(parse_spent_response("{}").is_err());
     }
+
+    // =========================================================================
+    // tsc_proof_to_binary: the place a proof gives lies inside its tree
+    // =========================================================================
+
+    #[test]
+    fn a_proof_whose_index_lies_outside_its_tree_is_no_proof() {
+        for levels in 1..=4usize {
+            let proof = |index: usize| WocTscProof {
+                index: index as u32,
+                nodes: (0..levels).map(|l| format!("{l}{l}").repeat(32)).collect(),
+                target: "bb".repeat(32),
+                tx_or_id: "aa".repeat(32),
+            };
+            let places = 1 << levels;
+            for index in 0..places {
+                let bytes = tsc_proof_to_binary(&proof(index), 800_000).unwrap();
+                let path = MerklePath::from_binary(&bytes).unwrap();
+                assert!(
+                    path.path[0].iter().any(|leaf| leaf.offset == index as u64),
+                    "{levels} levels, place {index}"
+                );
+            }
+            for index in [places, places + 1, 2 * places] {
+                assert!(
+                    tsc_proof_to_binary(&proof(index), 800_000).is_err(),
+                    "{levels} levels, place {index}"
+                );
+            }
+        }
+    }
 }

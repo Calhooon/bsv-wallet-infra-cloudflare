@@ -818,11 +818,11 @@ fn a_transaction_carried_twice_changes_nothing() {
 
 /// The heavy lock's hash count, sized on the library's accounting: an input
 /// whose coin straddles Chronicle is charged the sum of its runs in the two
-/// eras, each about 0.6e9 units (150 hashes of 3,999,900 bytes).
+/// eras, each about 1.2e9 units (150 hashes of 3,999,900 bytes).
 const HEAVY_HASHES: usize = 150;
 
 /// A lock that passes in every era a door runs: one input of it is charged
-/// inside a transaction's total of 2^31, and two of them pass it.
+/// inside a transaction's total of 2^32, and two of them pass it.
 fn heavy_lock() -> Vec<u8> {
     let mut s = vec![0x51, 0x03];
     s.extend_from_slice(&3_999_900u32.to_le_bytes()[..3]);

@@ -741,10 +741,11 @@ mod tests {
 
     #[test]
     fn the_check_runs_under_the_named_budget() {
-        // One element and its per-element overhead fill the budget exactly; one
-        // byte more is not judged. Fails if the call passes another budget.
+        // One element, with all the run holds beside it (six overheads and a
+        // byte), fills the budget exactly; one byte more is not judged. Fails if
+        // the call passes another budget.
         let overhead = bsv_sdk::script::flags::STACK_ELEMENT_OVERHEAD;
-        let at = SCRIPT_MEMORY_BUDGET - overhead;
+        let at = SCRIPT_MEMORY_BUDGET - 6 * overhead - 1;
         assert!(matches!(
             check(&[], &element_then_false(at)),
             Some(ScriptRefusal::Fails(_))

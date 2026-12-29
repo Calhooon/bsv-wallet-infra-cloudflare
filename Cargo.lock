@@ -137,9 +137,8 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-cloudflare"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6035661bfba5c31b4f62daadeb27753aaeeeed0f818ccf1b98b1215a35cd7c37"
+version = "0.8.5"
+source = "git+https://github.com/Calhooon/bsv-middleware-cloudflare?rev=5692fea3da90ec3c5b55b5d82c7745a7649a400b#5692fea3da90ec3c5b55b5d82c7745a7649a400b"
 dependencies = [
  "async-trait",
  "base64",
@@ -161,13 +160,12 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-core"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f82ab2e7acd57506aef52397c5f57315e909445c1503afbcc98ce4cf5f1f4278"
+version = "0.5.4"
+source = "git+https://github.com/Calhooon/bsv-middleware-cloudflare?rev=5692fea3da90ec3c5b55b5d82c7745a7649a400b#5692fea3da90ec3c5b55b5d82c7745a7649a400b"
 dependencies = [
  "async-trait",
  "bsv-rs",
- "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "hex",
  "serde",
  "serde_json",
@@ -175,9 +173,8 @@ dependencies = [
 
 [[package]]
 name = "bsv-rs"
-version = "0.9.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fa97d67f2668975dfedc29f3cfb4e50be45ed1a9a0f41675958ba8bc3f7e530"
+version = "0.12.0"
+source = "git+https://github.com/Calhooon/bsv-rs?rev=22b9b9a60bba1a00340b1be92511b9dbd9b35edc#22b9b9a60bba1a00340b1be92511b9dbd9b35edc"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -216,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-wallet-infra-cloudflare"
-version = "0.8.11+p3"
+version = "0.8.11+p5"
 dependencies = [
  "async-trait",
  "base64",
