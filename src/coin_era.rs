@@ -201,7 +201,7 @@ mod tests {
     use super::*;
 
     fn main() -> ChainParams {
-        ChainParams::mainnet()
+        crate::node_word::chain_params()
     }
 
     #[test]

@@ -8,6 +8,9 @@ are named by their program and their date, and the manifest then read 0.1.0.
 
 - The server moves to the key library's 0.12 line (bsv-rs), and to the
   Workers adapter and its core on the same line.
+- A payment that spends a coin proven before Genesis is not judged
+  (`ERR_NOT_JUDGED`, cause `beforeGenesis`), as before: inline and at rest,
+  before an action is sent, and in a posted status.
 
 ## 0.8.11+p3, 2026-12-28
 

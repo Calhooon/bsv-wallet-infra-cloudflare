@@ -369,6 +369,9 @@ try {
   await witness('coin-era-c2-tip-lag', CHRONICLE, () => chainOver([CHRONICLE], NEWER_ONLY), 'taken', CHRONICLE - 2)
   // A floor before Genesis.
   await witness('coin-era-c3-pre-genesis-floor', 980000, () => chainOver([600000], OP_TRUE), 'ERR_NOT_JUDGED beforeGenesis')
+  // The coin the subject itself spends proven before Genesis, its script passing and failing.
+  await witness('a coin proven before Genesis, its script passing', 980000, () => { const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, OP_TRUE]]), height: 600002 }; return [p, subjectOf(p.raw)] }, 'ERR_NOT_JUDGED beforeGenesis')
+  await witness('a coin proven before Genesis, its script failing', 980000, () => { const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, Buffer.from([0x00])]]), height: 600003 }; return [p, subjectOf(p.raw)] }, 'ERR_NOT_JUDGED beforeGenesis')
   // A parent whose every input is proven before Chronicle, carried without its proof, a lock
   // only the newer era runs: not judged; with the parent's proof at its height, refused.
   await witness('a parent over old coins, unproven, a newer-only lock', 980000, () => chainOver([900000, 905000], NEWER_ONLY), 'ERR_NOT_JUDGED coinEraUnsettled')
@@ -739,6 +742,7 @@ try {
       ['ERR_NOT_FINAL', () => ordinary(960000, 980001, 0xfffffffe)],
       ['ERR_IMMATURE_COINBASE', () => coinbase(979950)],
       ['ERR_NOT_JUDGED beforeGenesis', () => chainOver([600001], OP_TRUE)],
+      ['ERR_NOT_JUDGED beforeGenesis', () => over(OP_TRUE, 600004 + (++marker % 256))],
       ['ERR_NOT_JUDGED coinEraUnsettled', () => chainOver([700001], NEWER_ONLY)],
       ['ERR_NOT_JUDGED workBudget', () => chainOver([700002], twice)],
       ['ERR_NOT_JUDGED memoryBudget', () => over(wide)],

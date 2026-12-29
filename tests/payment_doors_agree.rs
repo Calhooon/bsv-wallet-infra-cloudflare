@@ -574,6 +574,10 @@ fn node(b: &Built, tip: Option<u32>) -> V {
         }
         let mut total = 0;
         for (i, (lock, height, _)) in coins.iter().enumerate() {
+            // No coin proven before Genesis is judged, whatever its scripts say.
+            if height.is_some_and(|h| h < chain.genesis_height) {
+                return V::NotJudged;
+            }
             let Ok(word) = chain.word_for_input(Word::Standard, spend_height, *height) else {
                 return V::NotJudged;
             };

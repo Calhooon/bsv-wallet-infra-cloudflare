@@ -922,7 +922,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             walked: Vec::new(),
             ready: Vec::new(),
             worst: None,
-            chain: bsv_sdk::block::ChainParams::mainnet(),
+            chain: node_word::chain_params(),
             stopped: None,
             read: 0,
             named,

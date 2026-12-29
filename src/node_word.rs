@@ -82,6 +82,16 @@ pub struct NodeWord {
     tip: Option<ChainTip>,
 }
 
+/// The chain's parameters this server judges with: mainnet's (the server
+/// reads mainnet's services alone), a coin proven before Genesis left not
+/// judged, whatever its scripts say. The one place this server makes them:
+/// the word ([`NodeWord`]) and the reading at rest (`crate::beef_at_rest`)
+/// both take theirs here.
+#[must_use]
+pub fn chain_params() -> ChainParams {
+    ChainParams::mainnet().with_pre_genesis_coins_not_judged(true)
+}
+
 impl NodeWord {
     /// This server's word: mainnet's parameters (the server reads mainnet's
     /// services alone) at the mining tip `headers` serves
@@ -94,11 +104,11 @@ impl NodeWord {
         })
     }
 
-    /// Mainnet's parameters at `tip`.
+    /// This server's parameters ([`chain_params`]) at `tip`.
     #[must_use]
     pub fn at(tip: Option<ChainTip>) -> Self {
         Self {
-            chain: ChainParams::mainnet(),
+            chain: chain_params(),
             tip,
         }
     }
@@ -927,6 +937,39 @@ mod tests {
             block_on(NodeWord::of_this_server::<HeaderProvider>(None)).tip(),
             None
         );
+    }
+
+    /// Every parameters value a judgment reads is [`chain_params`]'s: no
+    /// other line of this server's source makes one.
+    #[test]
+    fn the_chains_parameters_are_made_in_one_place() {
+        fn lines(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let at = entry.unwrap().path();
+                if at.is_dir() {
+                    lines(&at, found);
+                } else {
+                    let text = std::fs::read_to_string(&at).unwrap();
+                    let made = concat!("ChainParams", "::");
+                    found.extend(
+                        text.lines()
+                            .filter(|l| l.contains(made) && !l.trim_start().starts_with("//"))
+                            .map(|l| l.trim().to_string()),
+                    );
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        lines(&src, &mut found);
+        assert_eq!(
+            found,
+            [concat!(
+                "ChainParams",
+                "::mainnet().with_pre_genesis_coins_not_judged(true)"
+            )]
+        );
+        assert!(NodeWord::at(None).chain().pre_genesis_coins_not_judged);
     }
 
     #[test]
