@@ -22,6 +22,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   (`needsTip`). A payment that carries a confiscation transaction it does not
   prove is not judged (`other`), whatever that transaction's scripts say, and
   an action that is one is sent without a judgment.
+- A proof from a block explorer whose place lies outside its tree is no
+  proof: the next provider is asked.
 
 ## 0.8.11+p3, 2026-12-28
 
