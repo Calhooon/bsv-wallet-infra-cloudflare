@@ -2257,6 +2257,7 @@ pub async fn copy_to(
 /// names is passed: its chunks as they came, and the error it ended on. Read
 /// again as a source ([`InHand::replay`]) it answers as it did.
 pub struct InHand {
+    named: u64,
     chunks: Vec<Vec<u8>>,
     error: Option<io::Error>,
 }
@@ -2265,6 +2266,7 @@ impl InHand {
     /// Read `source`, `named` bytes long.
     pub async fn read<S: AsyncByteSource>(source: &mut S, named: u64) -> Self {
         let mut read = Self {
+            named,
             chunks: Vec::new(),
             error: None,
         };
@@ -2288,6 +2290,21 @@ impl InHand {
     /// Every byte read.
     pub fn bytes(&self) -> Vec<u8> {
         self.chunks.concat()
+    }
+
+    /// The scripts the judgment of [`replay`](Self::replay) runs, read into
+    /// the call's. A read that failed (the store's error, or an end before or
+    /// past the length named) is not bytes that cannot be read: it adds the
+    /// scripts judged before it ends the call, and nothing for having failed.
+    pub fn read_into(&self, scripts: &mut crate::door::scripts::Scripts) {
+        let len: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
+        if self.error.is_none() && len == self.named {
+            scripts.beef(&self.bytes());
+            return;
+        }
+        // The chunk that passes the length named is not judged.
+        let judged = self.chunks.len() - usize::from(len > self.named);
+        scripts.beef_begun(&self.chunks[..judged].concat());
     }
 
     /// The bytes again, chunk by chunk as they came.

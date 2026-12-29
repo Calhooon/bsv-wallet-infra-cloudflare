@@ -181,6 +181,15 @@ impl Scripts {
     /// BEEF runs nothing. Bytes that do not read to the BEEF's end are not
     /// ordinary.
     pub fn beef(&mut self, bytes: &[u8]) {
+        if !self.beef_begun(bytes) {
+            self.known = false;
+        }
+    }
+
+    /// [`beef`](Self::beef) of a BEEF whose read failed after `bytes`: the
+    /// scripts of the transactions they hold whole, and nothing said of the
+    /// rest. Whether they read to the BEEF's end.
+    pub fn beef_begun(&mut self, bytes: &[u8]) -> bool {
         let mut decoder = BeefDecoder::new();
         let mut input = bytes;
         let mut placed = Placed::default();
@@ -216,10 +225,11 @@ impl Scripts {
                     }
                     self.release(&mut placed);
                 }
-                Ok(Step::Done) if input.is_empty() => return,
-                Ok(Step::Done) | Ok(Step::NeedMore) | Err(_) => self.known = false,
+                Ok(Step::Done) => return input.is_empty(),
+                Ok(Step::NeedMore) | Err(_) => return false,
             }
         }
+        false
     }
 
     /// Read and place every held transaction whose every spent one is placed.

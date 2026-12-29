@@ -76,8 +76,11 @@ at rest; `processAction` by the signed transaction with its stored ancestry,
 and each `sendWith` companion with its own;
 `updateTransactionStatusAfterBroadcast` by the stored transaction and the
 stored parents it spends. A small call's scripts are those of the inputs this
-server judges, each unlocking script and the locking script it spends, read
-before any of them runs; an input of a transaction with a proof is not judged.
+server judges, each unlocking script and the locking script it spends, each
+read before it runs; an input of a transaction with a proof is not judged. A
+`processAction` refused before a script that counts it would run is answered by
+that refusal and is not counted. A read of the stored payment that fails is
+answered as itself and is no reason to count.
 The ordinary operations are one list (`door::scripts::is_ordinary`): the
 pushes, the flow and stack operations, comparisons, addition and subtraction,
 bitwise operations and shifts, splitting, hashes and signature checks; payments

@@ -638,6 +638,167 @@ try {
   })
 } finally { await asking.mf.dispose() }
 
+// Both counts are over for every caller: a call that asks one meets the wait, and any other
+// answer is one no count came before. The buckets keep their objects and fail where told to, by
+// an object `fails/<key>` that says how.
+const FAILING_BUCKET = `class R2Bucket {
+  constructor(real) { this.real = real }
+  async how(key) { const how = await this.real.get('fails/' + key); return how ? how.text() : null }
+  async head(key) {
+    if (await this.how(key) === 'head') throw new Error('the store is away')
+    return this.real.head(key)
+  }
+  async get(key, options) {
+    const how = await this.how(key)
+    if (how === 'get') throw new Error('the store is away')
+    if (how === 'gone') return null
+    const object = await this.real.get(key, options)
+    if (object === null || how === null || how === 'head') return object
+    const bytes = new Uint8Array(await object.arrayBuffer())
+    const [length, end] = { stops: [0.5, 'error'], short: [0.5, 'close'], stopsLast: [1, 'error'], long: [1, 'more'] }[how]
+    let sent = 0
+    const body = new ReadableStream({ pull (c) {
+      if (sent++ === 0) return c.enqueue(bytes.slice(0, bytes.length * length))
+      if (end === 'error') return c.error(new Error('the store went away'))
+      if (end === 'more' && sent === 2) return c.enqueue(new Uint8Array(1))
+      c.close()
+    } })
+    return { key: object.key, version: object.version, size: object.size, etag: object.etag, httpEtag: object.httpEtag, customMetadata: object.customMetadata, httpMetadata: {}, bodyUsed: false, body }
+  }
+  put(...args) { return this.real.put(...args) }
+  delete(...args) { return this.real.delete(...args) }
+  list(...args) { return this.real.list(...args) }
+}
+export default function (env) { return new R2Bucket(env.REAL) }`
+const { r2Buckets: _, ...unbucketed } = worker
+const bootOver = settings => boot({ workers: [
+  { name: 'main', ...unbucketed, bindings: { ...worker.bindings, ...settings }, wrappedBindings: { RATE_LIMIT_MEDIUM: { scriptName: 'over' }, RATE_LIMIT_LARGE: { scriptName: 'over' }, BLOBS: { scriptName: 'blobs' }, BEEF_AT_REST: { scriptName: 'at-rest' } } },
+  { name: 'over', modules: true, script: 'class Ratelimit { async limit() { return { success: false } } }\nexport default function () { return new Ratelimit() }' },
+  { name: 'blobs', modules: true, script: FAILING_BUCKET, r2Buckets: { REAL: 'blobs' } },
+  { name: 'at-rest', modules: true, script: FAILING_BUCKET, r2Buckets: { REAL: 'at-rest' } },
+] })
+// The answer is the refusal of `code` (the numeric one, and the named one where it has one) that says `words`.
+const refusedBy = (r, [code, named, words], what) => {
+  const said = JSON.stringify(r.body).slice(0, 400)
+  assert.equal(r.status, 200, `${what}: ${said}`)
+  assert.deepEqual([r.body.error?.code, r.body.error?.data?.code], [code, named], `${what}: ${said}`)
+  assert.ok(r.body.error.message.includes(words), `${what}: ${said}`)
+}
+const overs = await bootOver({})
+try {
+  const { mf, base, db } = overs
+  const blobs = await mf.getR2Bucket('REAL', 'blobs'), atRest = await mf.getR2Bucket('REAL', 'at-rest')
+  const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
+  const address = '198.51.100.30', me = callerAt(base, address)
+  const user = (await me.call('findOrInsertUser', [me.identity])).body.result.user.userId
+  const at = { me, user, exec, atRestFor: (who, beef) => upload(atRest, who, beef) }
+  const rowOf = (table, column, value) => db.prepare(`SELECT * FROM ${table} WHERE ${column} = ?`).bind(value).first()
+  // The bytes of a row's column in the bucket alone, where a read of them fails as `how` says.
+  const inBucket = async (table, idColumn, column, row, bytes, how) => {
+    const key = `${table}/${row[idColumn]}/${column}`
+    await blobs.put(key, new Uint8Array(bytes))
+    if (how) await blobs.put(`fails/${key}`, how)
+    if (column === 'input_beef') await exec(`UPDATE ${table} SET input_beef = NULL WHERE ${idColumn} = ?`, row[idColumn])
+    else await exec(`UPDATE ${table} SET raw_tx = NULL WHERE ${idColumn} = ?`, row[idColumn])
+  }
+  const SPEND_REFUSED = [-32602, 'ERR_SPEND_REFUSED', 'does not spend']
+  const INTERNAL = [-32603, undefined, 'An internal error has occurred.']
+  const OUTPUT_CHECK = [-32602, undefined, 'rawTx output locking script for vout 0 not equal to expected output script.']
+
+  await check('a read of a payment at rest that fails is answered as itself and asks no count, whatever the payment', async () => {
+    const answers = { head: INTERNAL, get: INTERNAL, gone: [-32602, undefined, 'no object at'], stops: INTERNAL, short: [-32602, undefined, 'bytes'] }
+    for (const lock of [OP_TRUE, OFF_LIST]) {
+      for (const [how, answer] of Object.entries(answers)) {
+        const form = await at.atRestFor(me, spending(lock))
+        await atRest.put(`fails/${form.r2Key}`, how)
+        refusedBy(await me.internalize(form), answer, `${how} ${lock.toString('hex')}`)
+      }
+    }
+    // Every byte came before the read failed: the scripts are judged before the call ends.
+    for (const [how, answer] of [['stopsLast', answers.stops], ['long', answers.short]]) {
+      for (const lock of [OP_TRUE, OFF_LIST]) {
+        const form = await at.atRestFor(me, spending(lock))
+        await atRest.put(`fails/${form.r2Key}`, how)
+        const r = await me.internalize(form)
+        lock === OP_TRUE ? refusedBy(r, answer, how) : waits(me, address, r, MEDIUM)
+      }
+    }
+  })
+
+  await check('a processAction refused before a script that is counted would run is answered by that refusal', async () => {
+    // An action whose stored output 0 is `script`; the signed one is OP_1.
+    const own = async (p, beef, script) => {
+      const { reference, txid } = await stored(at, p, 'unsigned', beef, false)
+      const row = await rowOf('transactions', 'reference', reference)
+      await exec("INSERT INTO outputs (user_id, transaction_id, vout, satoshis, provided_by, purpose, type, locking_script, script_length) VALUES (?, ?, 0, 0, 'you', '', 'custom', ?, 1)", user, row.transaction_id, Buffer.from([script]))
+      const call = more => me.call('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference, txid, rawTx: [...p.child], sendWith: [], ...more }])
+      return { call, status: async () => (await rowOf('transactions', 'reference', reference)).status }
+    }
+    const held = async (p, how) => {
+      const txid = await heldTx(at, p)
+      if (how) await inBucket('proven_tx_reqs', 'proven_tx_req_id', 'input_beef', await rowOf('proven_tx_reqs', 'txid', txid), inputBeef(p), how)
+      return txid
+    }
+    const off = () => over(OFF_LIST), plain = () => over(OP_TRUE), refused = () => over(Buffer.from([0x00]))
+    const noSend = { isNoSend: true }, delayed = { isDelayed: true }, sendWith = (...names) => ({ isSendWith: true, sendWith: names })
+    const rows = [
+      ['its outputs, held', off(), false, 0x52, noSend, OUTPUT_CHECK],
+      ['its outputs, delayed', off(), false, 0x52, delayed, OUTPUT_CHECK],
+      ['its outputs, sent with no input BEEF', off(), false, 0x52, {}, OUTPUT_CHECK],
+      ['its outputs, delayed, with its input BEEF', off(), true, 0x52, delayed, OUTPUT_CHECK],
+      ['its outputs, after an ordinary companion', off(), false, 0x52, { ...delayed, ...sendWith(await held(plain())) }, OUTPUT_CHECK],
+      ['its script, before a companion', refused(), true, 0x51, sendWith(await held(off())), SPEND_REFUSED],
+      ["a companion's script, before the next", plain(), true, 0x51, sendWith(await held(refused()), await held(off())), SPEND_REFUSED],
+      ["a companion's read that fails, before the next", plain(), true, 0x51, sendWith(await held(plain(), 'get'), await held(off())), INTERNAL],
+      ["a companion's read that fails, its own scripts not ordinary", plain(), true, 0x51, sendWith(await held(off(), 'get')), INTERNAL],
+    ]
+    for (const [name, p, beef, script, more, answer] of rows) {
+      const a = await own(p, beef, script)
+      refusedBy(await a.call(more), answer, name)
+      assert.equal(await a.status(), 'unsigned', name)
+    }
+    // With no such refusal, each of them is counted, and writes nothing.
+    const counted = [
+      ['held', off(), false, noSend], ['delayed, with its input BEEF', off(), true, { ...delayed, ...sendWith(await held(off())) }], ['sent', off(), true, {}],
+      ['a companion', plain(), true, sendWith(await held(plain()), await held(off()))],
+      ['a companion, before one whose read fails', plain(), true, sendWith(await held(off()), await held(plain(), 'get'))],
+    ]
+    for (const [name, p, beef, more] of counted) {
+      const a = await own(p, beef, 0x51)
+      waits(me, address, await a.call(more), MEDIUM)
+      assert.equal(await a.status(), 'unsigned', name)
+    }
+  })
+
+  await check('a read of stored bytes that fails asks no count, on processAction over the stored parents and on a status call', async () => {
+    for (const lock of [OP_TRUE, OFF_LIST]) {
+      const p = over(lock), action = await ownAction(at, p, false)
+      await inBucket('transactions', 'transaction_id', 'raw_tx', await rowOf('transactions', 'txid', txidOf(p.parent)), p.parent, 'get')
+      refusedBy(await action(), INTERNAL, 'the parent')
+      for (const [how, answer] of [['get', INTERNAL], ['gone', null]]) {
+        const p = over(lock), call = await onRoad(at, 'a status call', p)
+        await inBucket('transactions', 'transaction_id', 'raw_tx', await rowOf('transactions', 'txid', txidOf(p.child)), p.child, how)
+        const r = await call()
+        answer ? refusedBy(r, answer, how) : judged(r)
+      }
+      const q = over(lock), call = await onRoad(at, 'a status call', q)
+      await inBucket('transactions', 'transaction_id', 'raw_tx', await rowOf('transactions', 'txid', txidOf(q.child)), q.child, null)
+      const r = await call()
+      lock === OP_TRUE ? judged(r) : waits(me, address, r, MEDIUM)
+    }
+  })
+} finally { await overs.mf.dispose() }
+
+await check('a payment at rest over the payment figure is refused by it and asks no count', async () => {
+  const { mf, base } = await bootOver({ MAX_PAYMENT_BYTES: '150' })
+  try {
+    const me = callerAt(base, '198.51.100.31')
+    const form = await upload(await mf.getR2Bucket('REAL', 'at-rest'), me, spending(OFF_LIST))
+    assert.ok(form.size > 150 && form.size <= UNCOUNTED)
+    assert.equal((await me.internalize(form)).body.error?.data?.code, 'ERR_PAYMENT_SIZE')
+  } finally { await mf.dispose() }
+})
+
 // The large count's binding answers every question with a fault.
 await check('a limiter that faults admits', async () => {
   const faulty = await boot({ workers: [

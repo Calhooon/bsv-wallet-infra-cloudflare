@@ -682,17 +682,15 @@ fn ordinary_beef(bytes: &[u8]) -> bool {
 }
 
 /// A payment at rest of the caller's, held to its reference and read once
-/// into memory, with its bytes.
+/// into memory.
 async fn small_in_hand(
     store: &AtRestBucket<'_>,
     reference: &BeefAtRest,
     caller: &str,
-) -> Result<(crate::beef_at_rest::InHand, Vec<u8>)> {
+) -> Result<crate::beef_at_rest::InHand> {
     let object = crate::beef_at_rest::open(store, reference, caller).await?;
     let mut source = crate::beef_at_rest::body_of(&object)?;
-    let read = crate::beef_at_rest::InHand::read(&mut source, reference.size).await;
-    let bytes = read.bytes();
-    Ok((read, bytes))
+    Ok(crate::beef_at_rest::InHand::read(&mut source, reference.size).await)
 }
 
 /// The judgment of a payment at rest, `named` bytes long.
@@ -862,22 +860,28 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // A payment its size does not count is read once into memory, its
         // class read from those bytes, and the same bytes judged. It is
         // counted before the call's first write, the caller's own user row
-        // among them; one that could not be opened runs no script, is not
-        // counted, and ends the call below.
+        // among them. One over the payment figure is not read; one that could
+        // not be opened runs no script and is not counted; and a read that
+        // failed part way is no reason to count. Each ends the call below.
         let by_size = heavy_binding(reference.size);
-        let small = match (by_size, self.beef_at_rest, self.header_provider) {
-            (None, Some(store), Some(_)) => Some(small_in_hand(store, &reference, caller).await),
+        let figure = crate::door::payment::admit(reference.size, self.payment_budget());
+        let small = match (by_size, &figure, self.beef_at_rest, self.header_provider) {
+            (None, Ok(()), Some(store), Some(_)) => {
+                Some(small_in_hand(store, &reference, caller).await)
+            }
             _ => None,
         };
-        if let Some(Ok((_, bytes))) = &small {
-            self.admit_heavy(call_binding(reference.size, || ordinary_beef(bytes)))
+        if let Some(Ok(read)) = &small {
+            let mut scripts = Scripts::new();
+            read.read_into(&mut scripts);
+            self.admit_heavy(call_binding(reference.size, || scripts.ordinary()))
                 .await?;
         }
         let user = self.user_unless_counted(auth, reference.size).await?;
         // At most the payment figure of a payment is read
         // (`crate::door::payment`): the length the reference names, which the
         // object's head must match, is held to it before the object is opened.
-        crate::door::payment::admit(reference.size, self.payment_budget())?;
+        figure?;
         let store = self.beef_at_rest.ok_or_else(|| {
             Error::ValidationError(
                 "beefAtRest: no bucket is bound here for bytes at rest (BEEF_AT_REST)".to_string(),
@@ -890,9 +894,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         })?;
         let (reading, bytes) = match small {
             Some(small) => {
-                let (read, bytes) = small?;
+                let read = small?;
                 let reading = judge_at_rest(&mut read.replay(), headers, reference.size).await?;
-                (reading, bytes)
+                (reading, read.bytes())
             }
             None => {
                 // The head is held to the reference, so the size it names is

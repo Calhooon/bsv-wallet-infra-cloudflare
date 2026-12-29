@@ -12,7 +12,7 @@
 //!   without, or by its txid alone. `SCRIPTS_AHEAD_COUNT` sets how many
 //!   (20,000 by default);
 //! - `the_answers_are_p4s`: a payment at rest read once into memory answers
-//!   as its object does;
+//!   as its object does, and a read of it that fails is no reason to count;
 //! - `a_call_of_ordinary_scripts_past_the_figure_is_medium`: 1,024 operations
 //!   and 1,025, in one input or over several, the pushes of an input that
 //!   checks a multi-signature among them, and an operation that puts two or
@@ -493,8 +493,9 @@ impl AsyncByteSource for Broken {
 
 /// A small payment at rest is judged from its bytes read once into memory:
 /// where the object is shorter or longer than its reference names, or the
-/// store fails part way, the answer is the one the object itself gets. (The
-/// answers on whole objects are held in every form by `every_form.rs`.)
+/// store fails part way, the answer is the one the object itself gets, and
+/// the call is counted only for a script its judgment ran. (The answers on
+/// whole objects are held in every form by `every_form.rs`.)
 #[test]
 fn the_answers_are_p4s() {
     let whole = spending(&[(vec![0x51], vec![0x75, 0x51])]);
@@ -521,6 +522,15 @@ fn the_answers_are_p4s() {
                 .await
             })
     };
+    let class = |source: &mut dyn FnMut() -> Broken, named: u64| {
+        let read = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(InHand::read(&mut source(), named));
+        let mut scripts = Scripts::new();
+        read.read_into(&mut scripts);
+        call_binding(named, || scripts.ordinary())
+    };
     let mut kinds = std::collections::BTreeSet::new();
     for bytes in [&whole, &refused] {
         for size in [1, 7, 64, bytes.len()] {
@@ -535,6 +545,15 @@ fn the_answers_are_p4s() {
                         let object = run(&mut source, named, false).map(|r| r.txid);
                         let in_hand = run(&mut source, named, true).map(|r| r.txid);
                         assert_eq!(in_hand, object, "{size} {cut} {named} {fails}");
+                        // Bytes read whole that are no whole BEEF cannot be told.
+                        let failed = fails || cut as u64 != named;
+                        let ran = matches!(object, Err(AtRestError::SpendRefused { .. }));
+                        let counted = ran || (!failed && cut < bytes.len());
+                        assert_eq!(
+                            class(&mut source, named),
+                            counted.then_some(MEDIUM_BINDING),
+                            "{size} {cut} {named} {fails}"
+                        );
                         kinds.insert(match object {
                             Ok(_) => "taken",
                             Err(AtRestError::Size { .. }) => "size",

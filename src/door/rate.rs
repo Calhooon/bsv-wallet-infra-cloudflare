@@ -17,6 +17,7 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
+use super::scripts::Scripts;
 use super::Refusal;
 
 /// The binding counting requests per IP before auth (300 a minute).
@@ -56,6 +57,43 @@ pub fn heavy_binding(bytes: u64) -> Option<&'static str> {
 /// count. `None`: not counted.
 pub fn call_binding(bytes: u64, ordinary: impl FnOnce() -> bool) -> Option<&'static str> {
     heavy_binding(bytes).or_else(|| (!ordinary()).then_some(MEDIUM_BINDING))
+}
+
+/// The count of one call, asked at most once: by its bytes, or else by its
+/// scripts, read a bundle at a time, each before it is run.
+pub struct CallCount {
+    bytes: u64,
+    scripts: Scripts,
+    asked: bool,
+}
+
+impl CallCount {
+    /// A call of at most `bytes` of scripts, none of them read.
+    pub fn of(bytes: u64) -> Self {
+        Self {
+            bytes,
+            scripts: Scripts::new(),
+            asked: false,
+        }
+    }
+
+    /// Read more of the call's scripts; nothing is read once it was asked.
+    pub fn read(&mut self, into: impl FnOnce(&mut Scripts)) {
+        if !self.asked {
+            into(&mut self.scripts);
+        }
+    }
+
+    /// The binding to ask now ([`call_binding`]): `None` once it was asked,
+    /// and while the call is not counted for what was read of it.
+    pub fn due(&mut self) -> Option<&'static str> {
+        if self.asked {
+            return None;
+        }
+        let binding = call_binding(self.bytes, || self.scripts.ordinary());
+        self.asked = binding.is_some();
+        binding
+    }
 }
 
 /// The description of the answer over either count: a wait, never a verdict.
@@ -316,6 +354,26 @@ mod tests {
         assert_eq!(heavy_binding(102_400), Some(MEDIUM_BINDING));
         assert_eq!(heavy_binding(102_401), Some(LARGE_BINDING));
         assert_eq!(heavy_binding(u64::MAX), Some(LARGE_BINDING));
+    }
+
+    #[test]
+    fn a_call_is_asked_once_where_its_scripts_are_first_not_ordinary() {
+        let nops = |n: usize| move |scripts: &mut Scripts| scripts.input(&[], &vec![0x61; n]);
+        let mut small = CallCount::of(UNCOUNTED_MAX_BYTES);
+        assert_eq!(small.due(), None);
+        small.read(nops(600));
+        assert_eq!(small.due(), None);
+        small.read(nops(424));
+        assert_eq!(small.due(), None);
+        small.read(nops(1));
+        assert_eq!(small.due(), Some(MEDIUM_BINDING));
+        small.read(|_| panic!("read after it was asked"));
+        assert_eq!(small.due(), None);
+        // One its bytes count is asked by them, and its scripts are not read.
+        let mut large = CallCount::of(MEDIUM_MAX_BYTES + 1);
+        assert_eq!(large.due(), Some(LARGE_BINDING));
+        large.read(|_| panic!("read after it was asked"));
+        assert_eq!(large.due(), None);
     }
 
     #[test]

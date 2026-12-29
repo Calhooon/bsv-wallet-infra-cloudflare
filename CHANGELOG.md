@@ -11,11 +11,14 @@ are named by their program and their date, and the manifest then read 0.1.0.
   address. A small call that is counted is counted with those of at most
   102,400 bytes, 30 a minute, and over the count it meets the same signed 429.
 - A call's scripts are those of the inputs this server judges: each unlocking
-  script and the locking script it spends. They are read before any of them
-  runs. The ordinary operations are one list, `door::scripts::is_ordinary`; an
+  script and the locking script it spends. Each is read before it runs. The
+  ordinary operations are one list, `door::scripts::is_ordinary`; an
   operation that puts two or three elements on the stack counts two or three; a
   push is no operation, except in an input that checks a multi-signature.
-- A call that waits writes nothing.
+- A call that waits writes nothing. A `processAction` refused before a script
+  that counts it would run is answered by that refusal and is not counted. A
+  read of the stored payment that fails is answered as before and is no reason
+  to count.
 - `GET /` says what is counted, as `counted`.
 - No verdict, no setting, no binding and no table changes.
 
