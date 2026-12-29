@@ -4,7 +4,7 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
-## 0.8.11+p5, 2026-12-29
+## 0.8.11+p6, 2026-12-29
 
 - A call of at most 16,384 bytes whose scripts are ordinary operations, at most
   1,024 of them, is never counted; any other is counted by the caller's
@@ -16,11 +16,22 @@ are named by their program and their date, and the manifest then read 0.1.0.
   operation that puts two or three elements on the stack counts two or three; a
   push is no operation, except in an input that checks a multi-signature.
 - A call that waits writes nothing. A `processAction` refused before a script
-  that counts it would run is answered by that refusal and is not counted. A
+  that counts it is read is answered by that refusal and is not counted. A
   read of the stored payment that fails is answered as before and is no reason
   to count.
+- The test of the confiscation form comes after the count, over the same bytes.
+  A call's stored parents are read once, for its class, the test and the
+  judgment. Those whose bytes hold the form's marker elsewhere are read to
+  900,000 bytes together; an action that rests on more is refused as too large.
+  A result posted by `updateTransactionStatusAfterBroadcast` for a
+  transaction with no stored proof is weighed by its bytes whatever the result.
 - `GET /` says what is counted, as `counted`.
 - No verdict, no setting, no binding and no table changes.
+
+## 0.8.11+p5, 2026-12-29
+
+- The payment doors refuse a payment or an action whose bundle carries an
+  unproven transaction of the node's confiscation form.
 
 ## 0.8.11+p4, 2026-12-29
 

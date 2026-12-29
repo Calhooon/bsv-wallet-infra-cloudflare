@@ -1,15 +1,21 @@
 //! The server's script verdict and request history (#72, #73).
 //! A post result is a hint. Missing bytes never fail a tx; a spend the
 //! server did not judge is no verdict, never a failed script.
-use bsv_sdk::transaction::{InputRefusal, SpendingTransaction, TransactionOutput};
+use bsv_sdk::transaction::{
+    Beef, InputRefusal, MerkleHash, SpendingTransaction, Transaction, TransactionOutput, Txid,
+};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::StorageD1;
+use crate::beef_at_rest::{
+    confiscation_marker_sql, confiscation_words, holds_confiscation_marker, is_confiscation_form,
+};
 use crate::coin_era::COIN_ERA_UNSETTLED;
 use crate::d1::{batch::BatchCollector, QVal, Query};
+use crate::door::beef_measure::{TX_TOO_LARGE, TX_UNREADABLE};
 use crate::door::scripts::Scripts;
 use crate::error::{Error, Result};
 use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
@@ -123,6 +129,180 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
     not_judged
 }
 
+/// `raw` as the one transaction it must be, or the refusal of bytes that are
+/// not: what the test below cannot read it does not pass.
+fn readable(raw: &[u8]) -> Result<Transaction> {
+    Transaction::from_binary(raw).map_err(|_| Error::ValidationError(TX_UNREADABLE.to_string()))
+}
+
+/// The txid of `tx`, if it is of the node's confiscation form
+/// ([`is_confiscation_form`]).
+fn of_the_form(tx: &Transaction) -> Option<String> {
+    let first = tx.outputs().first().map(|o| o.locking_script.to_binary());
+    is_confiscation_form(first.as_deref()).then(|| tx.id())
+}
+
+/// The txid of the transaction `raw`, if it is of the node's confiscation
+/// form; bytes that are not one transaction are refused.
+pub fn confiscating(raw: &[u8]) -> Result<Option<String>> {
+    readable(raw).map(|tx| of_the_form(&tx))
+}
+
+/// Each txid a BUMP of `beef` holds, with that BUMP's place.
+fn proofs_of(beef: &Beef) -> HashSet<(MerkleHash, usize)> {
+    let of_one = |(at, bump): (usize, &bsv_sdk::transaction::MerklePath)| {
+        let leaves = bump.path.first().into_iter().flatten();
+        leaves
+            .filter_map(|leaf| leaf.hash())
+            .map(|hash| (hash, at))
+            .collect::<Vec<_>>()
+    };
+    beef.bumps().iter().enumerate().flat_map(of_one).collect()
+}
+
+/// `txid` as a leaf of a BUMP.
+fn leaf(txid: Txid) -> MerkleHash {
+    MerkleHash::from_display_bytes(txid.to_display_bytes())
+}
+
+/// The first transaction of the node's confiscation form that an action
+/// carries with no proof: the action's own transaction `raw_tx`, or an entry
+/// of its input BEEF, whether or not the action spends it, that names no BUMP
+/// carrying it. The whole input BEEF is read, as the whole of it is sent.
+/// Bytes of `raw_tx` that are not one transaction are for the caller to refuse
+/// ([`parents_to_ask`] does); a BEEF holds no entry of such bytes.
+pub fn confiscation_carried(raw_tx: &[u8], input_beef: Option<&Beef>) -> Option<String> {
+    let of_the_beef = |beef: &Beef| {
+        let proofs = proofs_of(beef);
+        beef.txs()
+            .iter()
+            .filter(|entry| {
+                let named = entry.bump_index();
+                !named.is_some_and(|at| proofs.contains(&(leaf(entry.txid()), at)))
+            })
+            .find_map(|entry| confiscating(entry.raw_tx()?).ok().flatten())
+    };
+    let own = confiscating(raw_tx).ok().flatten();
+    own.or_else(|| input_beef.and_then(of_the_beef))
+}
+
+/// Refuses, for `method`, an action that carries a transaction of the node's
+/// confiscation form with no proof ([`confiscation_carried`]) or bytes this
+/// server cannot read, its own or its input BEEF's, and answers the txids
+/// whose stored bytes are still to be asked for: those it spends, or its input
+/// BEEF names, where the BEEF holds neither their bytes nor their proof.
+pub fn parents_to_ask(
+    method: &str,
+    raw_tx: &[u8],
+    input_beef: Option<&[u8]>,
+) -> Result<BTreeSet<String>> {
+    let tx = readable(raw_tx)?;
+    let beef = input_beef
+        .map(Beef::from_binary)
+        .transpose()
+        .map_err(|_| Error::ValidationError(TX_TOO_LARGE.to_string()))?;
+    if let Some(txid) = confiscation_carried(raw_tx, beef.as_ref()) {
+        return Err(confiscation_refused(method, &txid));
+    }
+    let mut named: HashSet<Txid> = tx.inputs().iter().filter_map(|i| i.source_txid).collect();
+    if let Some(beef) = &beef {
+        let proven: HashSet<_> = proofs_of(beef).into_iter().map(|(hash, _)| hash).collect();
+        named.extend(beef.txs().iter().map(|entry| entry.txid()));
+        named.retain(|txid| {
+            beef.find_txid(*txid).is_none_or(|e| e.is_txid_only()) && !proven.contains(&leaf(*txid))
+        });
+    }
+    Ok(named.iter().map(|txid| txid.to_string()).collect())
+}
+
+/// A stored transaction's bytes, read whole: none kept anywhere is the
+/// server's internal error, as a failed read is.
+pub(super) fn held_bytes(transaction_id: i64, read: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    read.ok_or_else(|| {
+        Error::InternalError(format!(
+            "R2 object transactions/{transaction_id}/raw_tx not found"
+        ))
+    })
+}
+
+/// The most txids one statement asks for, as one bound JSON array: under
+/// D1's 2 MB to a bound value.
+const ASKED_AT_ONCE: usize = 10_000;
+
+/// The most bytes of transactions one statement answers: as hex, under D1's
+/// 2 MB to a value. A longer one is read from the bucket.
+const READ_AT_ONCE: u64 = 900_000;
+
+/// What a transaction whose bytes only the bucket holds is taken for among
+/// the [`READ_AT_ONCE`] bytes of [`tested_parents_sql`]: 20 of them at most.
+const BUCKET_READ: u64 = READ_AT_ONCE / 20;
+
+/// A stored transaction's bytes where a row holds them: its own (`t`), else
+/// its broadcast request's.
+const BYTES_IN_A_ROW: &str = "CASE WHEN length(t.raw_tx) > 0 THEN t.raw_tx \
+     ELSE (SELECT r.raw_tx FROM proven_tx_reqs r WHERE r.txid = t.txid) END";
+
+/// The caller's stored transactions among the txids asked, the first row of
+/// each. The `+` keeps the lookup on the txids, not on every row of the
+/// caller's. Binds: user_id, the txids.
+fn first_rows_sql(asked: &str) -> String {
+    format!(
+        "first_rows AS (SELECT MIN(t.transaction_id) AS id FROM transactions t \
+         WHERE +t.user_id = ? AND {asked} GROUP BY t.txid)"
+    )
+}
+
+/// Of each stored parent asked: its row, whether its proof is stored and at
+/// what height, and the length of its bytes where a row holds them; never the
+/// bytes. Binds: user_id, the txids.
+fn parents_sql(asked: &str) -> String {
+    format!(
+        "WITH {} SELECT t.txid, t.transaction_id, p.txid IS NOT NULL AS proven, p.height, \
+         length(CAST({BYTES_IN_A_ROW} AS BLOB)) AS bytes \
+         FROM first_rows f JOIN transactions t ON t.transaction_id = f.id \
+         LEFT JOIN proven_txs p ON p.txid = t.txid",
+        first_rows_sql(asked)
+    )
+}
+
+/// The bytes of the stored transactions `asked`, by their row's id.
+fn bytes_sql(asked: &str) -> String {
+    format!(
+        "SELECT t.transaction_id, hex({BYTES_IN_A_ROW}) AS raw_tx \
+         FROM transactions t WHERE {asked}"
+    )
+}
+
+/// Of the stored parents asked, with no stored proof, those whose bytes hold
+/// the form's marker or are in no row, one after another while they are at
+/// most the bytes bound together; then one more, `fits` 0 and no bytes of
+/// it, where there are more. Binds: user_id, the txids, the bytes three times.
+fn tested_parents_sql(asked: &str) -> String {
+    format!(
+        "WITH {}, \
+         tested AS (SELECT t.transaction_id, \
+            coalesce(nullif(length(CAST({BYTES_IN_A_ROW} AS BLOB)), 0), {BUCKET_READ}) AS bytes \
+            FROM first_rows f JOIN transactions t ON t.transaction_id = f.id \
+            WHERE NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = t.txid) \
+              AND (coalesce(length({BYTES_IN_A_ROW}), 0) = 0 \
+                   OR instr(CAST({BYTES_IN_A_ROW} AS BLOB), {}) > 0)), \
+         summed AS (SELECT transaction_id, bytes, \
+            SUM(bytes) OVER (ORDER BY transaction_id) AS upto FROM tested) \
+         SELECT t.transaction_id, s.bytes, s.upto <= ? AS fits, \
+            CASE WHEN s.upto <= ? THEN hex({BYTES_IN_A_ROW}) END AS raw_tx \
+         FROM summed s JOIN transactions t ON t.transaction_id = s.transaction_id \
+         WHERE s.upto - s.bytes <= ? ORDER BY s.upto",
+        first_rows_sql(asked),
+        confiscation_marker_sql()
+    )
+}
+
+/// The refusal by `method` of an action that carries `txid`, a transaction of
+/// the node's confiscation form with no proof: a refused argument.
+pub fn confiscation_refused(method: &str, txid: &str) -> Error {
+    Error::ValidationError(format!("{method}: {}", confiscation_words(txid)))
+}
+
 /// The judgment of a transaction `processAction` is about to send, before
 /// anything is written ([`judgment_before_send`]).
 #[derive(Debug)]
@@ -204,6 +384,63 @@ impl LocalCoins {
     }
 }
 
+/// The caller's own stored parents of one transaction, each once, their bytes
+/// not read ([`StorageD1::local_parents`]).
+#[derive(Default)]
+pub(super) struct LocalParents {
+    /// An upper bound of the scripts' bytes that the one-input check can run:
+    /// the transaction's own length and each stored parent's, once however
+    /// many of the parent's outputs it spends (and once more for each time
+    /// one output is named again). 0: a parent's bytes are not held, so no
+    /// script is run.
+    pub(super) weight: u64,
+    parents: Vec<LocalParent>,
+}
+
+struct LocalParent {
+    txid: String,
+    transaction_id: i64,
+    bytes: u64,
+    /// Its bytes are read from a row, not from the bucket.
+    in_a_row: bool,
+    proven: bool,
+    height: Option<u32>,
+}
+
+impl LocalParents {
+    /// The parents in turn, as many together as [`READ_AT_ONCE`] bytes of
+    /// them, and never fewer than one.
+    fn at_once(&self) -> Vec<&[LocalParent]> {
+        let mut parts = Vec::new();
+        let (mut from, mut bytes) = (0, 0u64);
+        for (at, parent) in self.parents.iter().enumerate() {
+            if at > from && bytes.saturating_add(parent.bytes) > READ_AT_ONCE {
+                parts.push(&self.parents[from..at]);
+                (from, bytes) = (at, 0);
+            }
+            bytes = bytes.saturating_add(parent.bytes);
+        }
+        if from < self.parents.len() {
+            parts.push(&self.parents[from..]);
+        }
+        parts
+    }
+}
+
+/// Stored parents with no stored proof, by txid, as the test of the node's
+/// confiscation form found each: the txid of one of the form, or the refusal
+/// of bytes that cannot be read.
+pub(super) type Tested = BTreeMap<String, Result<Option<String>>>;
+
+/// What the one read of a call's stored parents gives
+/// ([`StorageD1::read_parents`]).
+pub(super) struct ReadParents {
+    /// The coins of the one-input check; `None`: it has no verdict. A read
+    /// that failed runs nothing.
+    pub(super) coins: Result<Option<LocalCoins>>,
+    pub(super) tested: Tested,
+}
+
 /// The stored input BEEF with the signed transaction merged, cut to the
 /// transaction and its ancestors; `None` when the two do not make one BEEF.
 pub(super) fn bundle_to_send(input_beef: &[u8], raw_tx: &[u8]) -> Option<SendBundle> {
@@ -238,7 +475,8 @@ async fn judge_bundle(bundle: &SendBundle, word: &NodeWord) -> SendJudgment {
         Err(
             e @ (AtRestError::SpendRefused { .. }
             | AtRestError::NotFinal { .. }
-            | AtRestError::ImmatureCoinbase { .. }),
+            | AtRestError::ImmatureCoinbase { .. }
+            | AtRestError::ConfiscationForm { .. }),
         ) => {
             let message = format!("processAction: {}", e.verdict_words());
             SendJudgment::Refused(e.into_error(message))
@@ -418,9 +656,87 @@ pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value
 }
 
 impl<B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'_, B> {
+    /// Refuses, for `method`, an action one of whose `parents`
+    /// ([`parents_to_ask`]) the caller has stored, with no stored proof, and is
+    /// of the node's confiscation form, or keeps bytes that cannot be read. A
+    /// txid the caller has not stored is no refusal. One this call has `read`
+    /// ([`read_parents`](Self::read_parents)) is tested by those bytes. The
+    /// others are asked for in one statement (one for each [`ASKED_AT_ONCE`]
+    /// of them), whatever they are in number or in bytes: where those that
+    /// hold the form's marker are more than [`READ_AT_ONCE`] bytes together,
+    /// what is not read is not passed. The bucket is read only for a
+    /// transaction whose bytes are in no row.
+    pub(super) async fn refuse_stored_confiscation(
+        &self,
+        user_id: i64,
+        method: &str,
+        parents: &BTreeSet<String>,
+        mut read: Tested,
+    ) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Stored {
+            transaction_id: f64,
+            bytes: f64,
+            fits: f64,
+            raw_tx: Option<String>,
+        }
+        let mut others = Vec::new();
+        for txid in parents {
+            match read.remove(txid) {
+                Some(tested) => {
+                    if let Some(txid) = tested? {
+                        return Err(confiscation_refused(method, &txid));
+                    }
+                }
+                None => others.push(QVal::Text(txid.clone())),
+            }
+        }
+        let mut room = READ_AT_ONCE;
+        for asked in others.chunks(ASKED_AT_ONCE) {
+            let (among, txids) = crate::d1::chunks::json_in("t.txid", asked);
+            let rows: Vec<Stored> = Query::new(tested_parents_sql(&among))
+                .bind(user_id)
+                .bind(txids)
+                .bind(room as i64)
+                .bind(room as i64)
+                .bind(room as i64)
+                .fetch_all(self.db)
+                .await?;
+            for row in &rows {
+                if row.fits == 0.0 {
+                    return Err(Error::ValidationError(TX_TOO_LARGE.to_string()));
+                }
+                room = room.saturating_sub(row.bytes as u64);
+                let id = row.transaction_id as i64;
+                let in_row = row.raw_tx.as_deref().unwrap_or_default();
+                let raw = held_bytes(id, self.stored_raw_tx(id, in_row).await?)?;
+                if let Some(txid) = confiscating(&raw)? {
+                    return Err(confiscation_refused(method, &txid));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A stored transaction's bytes: its row's (`in_row`, as hex), else the
+    /// bucket's; `None` where neither holds them.
+    pub(super) async fn stored_raw_tx(
+        &self,
+        transaction_id: i64,
+        in_row: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let inline = hex::decode(in_row).map_err(|e| Error::InternalError(e.to_string()))?;
+        if !inline.is_empty() {
+            return Ok(Some(inline));
+        }
+        crate::r2::BlobStore::new(self.blobs)
+            .get("transactions", transaction_id, "raw_tx", None)
+            .await
+    }
+
     /// The one-input check of the caller's own `raw` transaction, where no
     /// input BEEF is judged ([`judgment_before_send`]): each input against
-    /// its coin ([`local_coins`](Self::local_coins)). No coins: no verdict.
+    /// its coin ([`read_parents`](Self::read_parents)). No coins: no verdict.
     pub(super) async fn local_script_refusal(
         &self,
         raw: &[u8],
@@ -431,92 +747,27 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         script_refusal(&word, raw, &coins)
     }
 
-    /// The coins [`local_script_refusal`](Self::local_script_refusal) judges
-    /// `raw` against, from the caller's own stored parents: never a network
-    /// index or explorer. A parent's proven height is its txid's stored proof
-    /// (`proven_txs`); with none the coin's era is not known and it is not
-    /// judged ([`script_refusal`]). `weighed` is what
-    /// [`local_script_weight`](Self::local_script_weight) answered for `raw`
-    /// in this call: scripts of more bytes, of a parent stored since, are not
-    /// run, and are no verdict, as the parent's bytes missing are none.
-    pub(super) async fn local_coins(
-        &self,
-        user_id: i64,
-        raw: &[u8],
-        weighed: u64,
-    ) -> Result<Option<LocalCoins>> {
-        let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
-            return Ok(None);
-        };
-        let mut coins = Vec::with_capacity(tx.inputs().len());
+    /// The caller's own stored parents of `raw`: where the bytes of each are
+    /// and how many, and its stored proof's height; the bytes themselves are
+    /// not read. One statement (one for each [`ASKED_AT_ONCE`] of them), and a
+    /// head of the bucket's object for a parent whose bytes are in no row.
+    pub(super) async fn local_parents(&self, user_id: i64, raw: &[u8]) -> Result<LocalParents> {
         #[derive(Deserialize)]
-        struct Source {
-            transaction_id: f64,
-            raw_tx: String,
-            height: Option<f64>,
-        }
-        for input in tx.inputs() {
-            let Some(txid) = input.source_txid.map(|t| t.to_string()) else {
-                return Ok(None);
-            };
-            let txid = txid.as_str();
-            let row: Option<Source> = Query::new("SELECT t.transaction_id, hex(t.raw_tx) AS raw_tx, p.height FROM transactions t LEFT JOIN proven_txs p ON p.txid = t.txid WHERE t.txid = ? AND t.user_id = ? ORDER BY t.transaction_id LIMIT 1")
-                .bind(txid).bind(user_id).fetch_optional(self.db).await?;
-            let Some(row) = row else { return Ok(None) };
-            let inline =
-                hex::decode(&row.raw_tx).map_err(|e| Error::InternalError(e.to_string()))?;
-            let bytes = if inline.is_empty() {
-                crate::r2::BlobStore::new(self.blobs)
-                    .get("transactions", row.transaction_id as i64, "raw_tx", None)
-                    .await?
-            } else {
-                Some(inline)
-            };
-            let Some(bytes) = bytes else { return Ok(None) };
-            let Ok(parent) = bsv_sdk::transaction::Transaction::from_binary(&bytes) else {
-                return Ok(None);
-            };
-            if parent.id() != txid {
-                return Ok(None);
-            }
-            let Some(output) = parent.outputs().get(input.source_output_index as usize) else {
-                return Ok(None);
-            };
-            coins.push(Coin {
-                output: output.clone(),
-                proven_height: row.height.and_then(|h| u32::try_from(h as i64).ok()),
-            });
-        }
-        let run: usize = coins
-            .iter()
-            .map(|c| c.output.locking_script.to_binary().len())
-            .sum();
-        if (raw.len() + run) as u64 > weighed {
-            return Ok(None);
-        }
-        Ok(Some(LocalCoins(coins)))
-    }
-
-    /// An upper bound of the scripts' bytes that
-    /// [`local_script_refusal`](Self::local_script_refusal) can run for `raw`:
-    /// its own length and each stored parent's, once however many of the
-    /// parent's outputs it spends (and once more for each time one output is
-    /// named again). Lengths alone are read. 0: a parent's bytes are not
-    /// held, so no script is run.
-    pub(super) async fn local_script_weight(&self, user_id: i64, raw: &[u8]) -> Result<u64> {
-        #[derive(Deserialize)]
-        struct Parent {
+        struct Row {
             txid: String,
             transaction_id: f64,
+            proven: f64,
+            height: Option<f64>,
             bytes: Option<f64>,
         }
-        let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
-            return Ok(0);
+        let none = LocalParents::default();
+        let Ok(tx) = Transaction::from_binary(raw) else {
+            return Ok(none);
         };
         let mut named: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
         for input in tx.inputs() {
             let Some(txid) = input.source_txid.map(|t| t.to_string()) else {
-                return Ok(0);
+                return Ok(none);
             };
             *named
                 .entry(txid)
@@ -525,41 +776,166 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
                 .or_default() += 1;
         }
         drop(tx);
-        let txids: Vec<String> = named.keys().cloned().collect();
-        let mut parents: BTreeMap<String, Parent> = BTreeMap::new();
-        for some in crate::d1::chunks::bind_chunks(&txids, 1) {
-            let mut query = Query::new(format!(
-                "SELECT txid, transaction_id, length(CAST(raw_tx AS BLOB)) AS bytes FROM transactions \
-                 WHERE user_id = ? AND txid IN ({}) ORDER BY transaction_id",
-                crate::d1::chunks::placeholders(some.len())
-            ))
-            .bind(user_id);
-            for txid in some {
-                query = query.bind(txid.as_str());
-            }
-            // The first row of a txid is the one the check reads.
-            for row in query.fetch_all::<Parent>(self.db).await? {
-                parents.entry(row.txid.clone()).or_insert(row);
-            }
+        let txids: Vec<QVal> = named.keys().cloned().map(QVal::Text).collect();
+        let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+        for asked in txids.chunks(ASKED_AT_ONCE) {
+            let (among, txids) = crate::d1::chunks::json_in("t.txid", asked);
+            let some: Vec<Row> = Query::new(parents_sql(&among))
+                .bind(user_id)
+                .bind(txids)
+                .fetch_all(self.db)
+                .await?;
+            rows.extend(some.into_iter().map(|row| (row.txid.clone(), row)));
+        }
+        if rows.len() < named.len() {
+            return Ok(none);
         }
         let mut weight = raw.len() as u64;
-        for (txid, outputs) in &named {
-            let Some(parent) = parents.get(txid) else {
-                return Ok(0);
-            };
+        let mut parents = Vec::with_capacity(rows.len());
+        for (txid, row) in rows {
+            let id = row.transaction_id as i64;
+            let in_a_row = row.bytes.is_some_and(|n| n > 0.0);
             let bytes = self
-                .stored_len(
-                    parent.bytes,
-                    "transactions",
-                    parent.transaction_id as i64,
-                    "raw_tx",
-                )
+                .stored_len(row.bytes, "transactions", id, "raw_tx")
                 .await?;
-            let Some(bytes) = bytes else { return Ok(0) };
-            let times = outputs.values().copied().max().unwrap_or(1);
-            weight = weight.saturating_add(bytes.saturating_mul(times));
+            let Some(bytes) = bytes else {
+                return Ok(none);
+            };
+            let times = named.get(&txid).and_then(|n| n.values().copied().max());
+            weight = weight.saturating_add(bytes.saturating_mul(times.unwrap_or(1)));
+            parents.push(LocalParent {
+                txid,
+                transaction_id: id,
+                bytes,
+                in_a_row: in_a_row && bytes <= READ_AT_ONCE,
+                proven: row.proven != 0.0,
+                height: row.height.and_then(|h| u32::try_from(h as i64).ok()),
+            });
         }
-        Ok(weight)
+        Ok(LocalParents { weight, parents })
+    }
+
+    /// The one read of the stored `parents` of `raw`
+    /// ([`local_parents`](Self::local_parents)): the coins
+    /// [`local_script_refusal`](Self::local_script_refusal) judges it against,
+    /// whose scripts the call's class is read from, and the test of the
+    /// confiscation form for each parent with no stored proof. Never a network
+    /// index or explorer. A parent's proven height is its txid's stored proof
+    /// (`proven_txs`); with none the coin's era is not known and it is not
+    /// judged ([`script_refusal`]). Statements of at most [`READ_AT_ONCE`]
+    /// bytes each, so never more than the parents; the bucket is read for a
+    /// parent whose bytes are in no row.
+    pub(super) async fn read_parents(
+        &self,
+        raw: &[u8],
+        parents: &LocalParents,
+    ) -> Result<ReadParents> {
+        #[derive(Deserialize)]
+        struct Bytes {
+            transaction_id: f64,
+            raw_tx: String,
+        }
+        let mut read = ReadParents {
+            coins: Ok(None),
+            tested: Tested::new(),
+        };
+        let Ok(tx) = Transaction::from_binary(raw) else {
+            return Ok(read);
+        };
+        let mut spent: BTreeMap<String, BTreeMap<u32, Option<TransactionOutput>>> = BTreeMap::new();
+        for input in tx.inputs() {
+            let txid = input.source_txid.map(|t| t.to_string()).unwrap_or_default();
+            let outputs = spent.entry(txid).or_default();
+            outputs.insert(input.source_output_index, None);
+        }
+        let mut failed: BTreeMap<&str, String> = BTreeMap::new();
+        for some in parents.at_once() {
+            let ids: Vec<QVal> = some
+                .iter()
+                .filter(|p| p.in_a_row)
+                .map(|p| QVal::Int(p.transaction_id))
+                .collect();
+            let mut in_rows: BTreeMap<i64, String> = BTreeMap::new();
+            if !ids.is_empty() {
+                let (among, ids) = crate::d1::chunks::json_in("t.transaction_id", &ids);
+                let query = Query::new(bytes_sql(&among)).bind(ids);
+                for row in query.fetch_all::<Bytes>(self.db).await? {
+                    in_rows.insert(row.transaction_id as i64, row.raw_tx);
+                }
+            }
+            for parent in some {
+                let id = parent.transaction_id;
+                let in_row = in_rows.remove(&id).unwrap_or_default();
+                let bytes = match self.stored_raw_tx(id, &in_row).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        let words = match e {
+                            Error::InternalError(words) => words,
+                            e => e.to_string(),
+                        };
+                        if !parent.proven {
+                            let e = Error::InternalError(words.clone());
+                            read.tested.insert(parent.txid.clone(), Err(e));
+                        }
+                        failed.insert(&parent.txid, words);
+                        continue;
+                    }
+                };
+                if !parent.proven {
+                    // As the statement of the others asks: bytes a row holds
+                    // are of the form only where they hold its marker.
+                    let tested = match &bytes {
+                        Some(raw) if !in_row.is_empty() && !holds_confiscation_marker(raw) => {
+                            Ok(None)
+                        }
+                        Some(raw) => confiscating(raw),
+                        None => held_bytes(id, None).map(|_| None),
+                    };
+                    read.tested.insert(parent.txid.clone(), tested);
+                }
+                let one = bytes.and_then(|b| Transaction::from_binary(&b).ok());
+                let one = one.filter(|one| one.id() == parent.txid);
+                if let (Some(one), Some(outputs)) = (one, spent.get_mut(&parent.txid)) {
+                    for (vout, output) in outputs {
+                        *output = one.outputs().get(*vout as usize).cloned();
+                    }
+                }
+            }
+        }
+        let heights: BTreeMap<&str, Option<u32>> = parents
+            .parents
+            .iter()
+            .map(|p| (p.txid.as_str(), p.height))
+            .collect();
+        // Input after input: the first with no coin there leaves no verdict,
+        // the first whose read failed is the check's own failure.
+        let mut coins = Vec::with_capacity(tx.inputs().len());
+        for input in tx.inputs() {
+            let txid = input.source_txid.map(|t| t.to_string()).unwrap_or_default();
+            if let Some(words) = failed.get(txid.as_str()) {
+                read.coins = Err(Error::InternalError(words.clone()));
+                return Ok(read);
+            }
+            let output = spent
+                .get(&txid)
+                .and_then(|outputs| outputs.get(&input.source_output_index)?.clone());
+            let (Some(output), Some(height)) = (output, heights.get(txid.as_str())) else {
+                return Ok(read);
+            };
+            coins.push(Coin {
+                output,
+                proven_height: *height,
+            });
+        }
+        let run: usize = coins
+            .iter()
+            .map(|c| c.output.locking_script.to_binary().len())
+            .sum();
+        // Never more than was weighed.
+        if (raw.len() + run) as u64 <= parents.weight {
+            read.coins = Ok(Some(LocalCoins(coins)));
+        }
+        Ok(read)
     }
 
     /// The length of a stored blob: `in_row` where its column holds it, else
@@ -869,6 +1245,140 @@ mod tests {
             );
             assert_eq!(matches!(judged, SendJudgment::Taken), !fails, "{judged:?}");
         }
+    }
+
+    /// The test's one statement, over the repository's own tables: of the
+    /// caller's stored parents asked, those with no stored proof whose bytes
+    /// hold the marker or are in no row, as many as fit, and the first that
+    /// does not; found by their txids, whatever else the caller has stored.
+    #[test]
+    fn the_tested_parents_are_read_in_one_statement_as_many_as_fit() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut files: Vec<_> = std::fs::read_dir("migrations")
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|f| f.extension().is_some_and(|e| e == "sql"))
+            .collect();
+        files.sort();
+        for file in files {
+            db.execute_batch(&std::fs::read_to_string(file).unwrap())
+                .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO users (user_id, identity_key) VALUES (1, 'a'), (2, 'b');
+             PRAGMA foreign_keys = OFF;",
+        )
+        .unwrap();
+        // 100 bytes that hold the marker, or do not.
+        let marked = [vec![0x11; 93], hex::decode("006a0463667478").unwrap()].concat();
+        let plain = vec![0x11; 100];
+        let put = |user: i64, txid: &str, raw: Option<&[u8]>| {
+            db.execute(
+                "INSERT INTO transactions (user_id, status, reference, is_outgoing, description, txid, raw_tx) \
+                 VALUES (?, 'completed', hex(randomblob(8)), 0, '', ?, ?)",
+                rusqlite::params![user, txid, raw],
+            )
+            .unwrap();
+        };
+        let request = |txid: &str, raw: &[u8]| {
+            db.execute(
+                "INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'unmined')",
+                rusqlite::params![txid, raw],
+            )
+            .unwrap();
+        };
+        put(1, "a", Some(&marked));
+        put(1, "b", Some(&plain));
+        put(1, "c", None);
+        request("c", &marked);
+        put(1, "d", None);
+        put(2, "e", Some(&marked));
+        put(1, "f", Some(&marked));
+        db.execute(
+            "INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) \
+             VALUES ('f', 1, 0, '', '', X'00', X'00')",
+            [],
+        )
+        .unwrap();
+        put(1, "g", Some(&marked));
+        put(1, "not asked", Some(&marked));
+        let sql = tested_parents_sql("t.txid IN (SELECT value FROM json_each(?))");
+        let asked = r#"["a","b","c","d","e","f","g"]"#;
+        let read = |room: i64| -> Vec<(i64, i64, bool, Option<String>)> {
+            db.prepare(&sql)
+                .unwrap()
+                .query_map(rusqlite::params![1, asked, room, room, room], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let hexed = Some(hex::encode_upper(&marked));
+        let bucket = BUCKET_READ as i64;
+        let (a, c) = ((1, 100, true, hexed.clone()), (3, 100, true, hexed.clone()));
+        // In no row: the bucket's to give, its hex empty.
+        let d = |fits: bool| (4, bucket, fits, fits.then(String::new));
+        let g = (7, 100, true, hexed);
+        assert_eq!(
+            read(READ_AT_ONCE as i64),
+            [a.clone(), c.clone(), d(true), g.clone()]
+        );
+        assert_eq!(read(bucket + 300), [a.clone(), c.clone(), d(true), g]);
+        assert_eq!(
+            read(bucket + 299),
+            [a.clone(), c.clone(), d(true), (7, 100, false, None)]
+        );
+        assert_eq!(read(200), [a, c, d(false)]);
+        assert_eq!(read(99), [(1, 100, false, None)]);
+        for sql in [
+            sql,
+            parents_sql("t.txid IN (SELECT value FROM json_each(?))"),
+        ] {
+            let unbound = sql.replace('?', "'1'");
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {unbound}"))
+                .unwrap()
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let by_txid = |step: &String| step.contains("idx_transactions_txid (txid=?)");
+            assert!(plan.iter().any(by_txid), "{plan:#?}");
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN t")),
+                "{plan:#?}"
+            );
+        }
+    }
+
+    /// The parents of one read, in as few parts as their bytes allow and never
+    /// more than one a parent.
+    #[test]
+    fn the_parents_are_read_as_many_at_once_as_fit() {
+        let sizes = |bytes: &[u64]| -> Vec<usize> {
+            let parents = bytes
+                .iter()
+                .map(|bytes| LocalParent {
+                    txid: String::new(),
+                    transaction_id: 0,
+                    bytes: *bytes,
+                    in_a_row: true,
+                    proven: false,
+                    height: None,
+                })
+                .collect();
+            let held = LocalParents { weight: 1, parents };
+            held.at_once().iter().map(|part| part.len()).collect()
+        };
+        assert!(sizes(&[]).is_empty());
+        assert_eq!(sizes(&[200; 4_500]), [4_500]);
+        assert_eq!(sizes(&[200; 4_501]), [4_500, 1]);
+        assert_eq!(
+            sizes(&[READ_AT_ONCE * 2, 1, READ_AT_ONCE - 1, 1]),
+            [1, 2, 1]
+        );
+        assert_eq!(sizes(&[READ_AT_ONCE; 3]), [1, 1, 1]);
     }
 
     #[test]

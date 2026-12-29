@@ -75,10 +75,11 @@ before its first script and its first write: a payment by its bytes, inline or
 at rest; `processAction` by the signed transaction with its stored ancestry,
 and each `sendWith` companion with its own;
 `updateTransactionStatusAfterBroadcast` by the stored transaction and the
-stored parents it spends. A small call's scripts are those of the inputs this
+stored parents it spends, whatever the result posted, but a success of one whose
+proof is stored, which reads neither. A small call's scripts are those of the inputs this
 server judges, each unlocking script and the locking script it spends, each
 read before it runs; an input of a transaction with a proof is not judged. A
-`processAction` refused before a script that counts it would run is answered by
+`processAction` refused before a script that counts it is read is answered by
 that refusal and is not counted. A read of the stored payment that fails is
 answered as itself and is no reason to count.
 The ordinary operations are one list (`door::scripts::is_ordinary`): the
@@ -200,7 +201,7 @@ credited, the caller keeps it.
 | `ERR_IMMATURE_COINBASE` | nothing | Present the same payment again, never a new one. |
 | `ERR_NOT_JUDGED` | nothing; for a payment no node is known to hold yet, the payment, without credit | This server gave no verdict, and `data.cause` says why: a payment not judged is never replaced by a new one on this answer alone. Presenting the same payment again changes the answer only where its cause can change: a node now holding the payment (the network is asked at every presentation); a creator since mined, its proof now carried; the missing bytes now carried, ahead of the transaction that spends them; a transaction the payment does not rest on now left out; a mining tip now served. A payment presented again once a node holds it is credited once: in the ordinary order, one call after another, the answer is a first credit's (`isMerge: false`); where the monitor's send credited it before, a merge's. Treat `accepted: true` for a payment you hold open, a merge included, as that payment's credit. |
 | `ERR_TX_REFUSED` | the payment may be | The transaction was refused, ended or not taken at this time. Treat it as no answer: present the same payment again, and do not pay a second time. |
-| none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, or it carries one the payment does not rest on: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
+| none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, it carries one the payment does not rest on, or it carries an unproven transaction of the node's confiscation form: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
 
 A payment past the byte figure is `ERR_PAYMENT_SIZE`, told above. The messages

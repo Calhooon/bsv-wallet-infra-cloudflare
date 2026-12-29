@@ -34,14 +34,41 @@ const SHIFTS = [
   ['OP_RSHIFT by -1', NEGATIVE_ONE, OP_RSHIFT, false],
 ]
 let posts = 0
-const boot = async (bindings, outboundService) => {
-  const mf = new Miniflare({ modules: true, scriptPath: resolve('build/worker/shim.mjs'),
+// `watched`: the Worker's database and bucket behind a pass-through that says each statement and each
+// bucket read, and whose reads of a key named under `fails/` are faults.
+const PASS_THROUGH = `class D1Database {
+  constructor(env) { this.db = env.INNER }
+  prepare(sql) { console.log('asked D1 ' + sql.replace(/\\s+/g, ' ')); return this.db.prepare(sql) }
+  batch(all) { return this.db.batch(all) }
+  exec(sql) { return this.db.exec(sql) }
+}
+class R2Bucket {
+  constructor(env) { this.b = env.INNER_BUCKET }
+  async read(how, key, options) {
+    console.log('asked R2 ' + how + ' ' + key)
+    if (await this.b.head('fails/' + key)) throw new Error('the bucket is away')
+    return this.b[how](key, options)
+  }
+  head(key) { return this.read('head', key) }
+  get(key, options) { return this.read('get', key, options) }
+  put(...a) { return this.b.put(...a) }
+  delete(...a) { return this.b.delete(...a) }
+  list(...a) { return this.b.list(...a) }
+}
+export const db = env => new D1Database(env), bucket = env => new R2Bucket(env)`
+const boot = async (bindings, outboundService, watched = null) => {
+  const options = { modules: true, scriptPath: resolve('build/worker/shim.mjs'),
     modulesRules: [{ type: 'ESModule', include: ['**/*.js', '**/*.mjs'] }, { type: 'CompiledWasm', include: ['**/*.wasm'] }],
     compatibilityDate: '2024-01-01', host: '127.0.0.1', port: 0,
     bindings: { SERVER_PRIVATE_KEY: PrivateKey.fromRandom().toHex(), MONITOR_TRIGGER_KEY: 'fixture-monitor', ...bindings },
-    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService })
+    d1Databases: ['DB'], kvNamespaces: ['AUTH_SESSIONS'], r2Buckets: ['BLOBS', 'BEEF_AT_REST'], outboundService }
+  const { host, port, ...main } = options
+  const mf = new Miniflare(!watched ? options : { host, port, handleStructuredLogs: ({ message }) => { watched(String(message).trim()) }, workers: [
+    { name: 'main', ...main, d1Databases: { HELD_DB: 'watched' }, r2Buckets: { HELD_BLOBS: 'watched', BEEF_AT_REST: 'at-rest' }, wrappedBindings: { DB: { scriptName: 'pass-through', entrypoint: 'db' }, BLOBS: { scriptName: 'pass-through', entrypoint: 'bucket' } } },
+    { name: 'pass-through', modules: true, script: PASS_THROUGH, d1Databases: { INNER: 'watched' }, r2Buckets: { INNER_BUCKET: 'watched' } },
+  ] })
   const base = await mf.ready
-  const db = await mf.getD1Database('DB')
+  const db = await mf.getD1Database(watched ? 'HELD_DB' : 'DB')
   for (const name of readdirSync('migrations').filter(n => n.endsWith('.sql')).sort()) {
     const split = spawnSync('python3', ['-c', `import json, sqlite3, sys
 statements, pending = [], ''
@@ -1820,6 +1847,341 @@ try {
     assert.equal((await rowsOf('SELECT status FROM transactions WHERE transaction_id = ?', s.actionId))[0].status, 'unproven')
     assert.deepEqual(await coinRow(coin), { spendable: 0, spent_by: s.actionId })
   })
+
+  // An action that carries, with no proof, a transaction of the node's confiscation form (its first
+  // output's script begins with the seven bytes): refused as a refused argument before any write, in
+  // every mode; nothing reaches the broadcaster.
+  const FORM = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78])
+  const NEAR = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x79])
+  const plain = (prev, vout = 0) => ({ prev, vout, script: Buffer.alloc(0), sequence: 0xffffffff })
+  const grand = n => tx([plain(Buffer.alloc(32, 0xd0), n)], [TRUE, TRUE], 0)
+  // A parent of two outputs, the first locked by `lock`, over a proven one; the child spends the second.
+  const parentOf = (n, lock) => tx([plain(hash(grand(n))), plain(hash(grand(n)), 1)], [lock, TRUE], 0)
+  const childOf = parent => tx([plain(hash(parent), 1)], [TRUE], 0)
+  const bundleOf = (n, ...entries) => Buffer.concat([bumped(grand(n), 700000 + n), Buffer.from([1 + entries.length, 1, 0]), grand(n), ...entries])
+  const whole = raw => Buffer.concat([Buffer.from([0]), raw]), byId = raw => Buffer.concat([Buffer.from([2]), hash(raw)])
+  const MODES = [{}, { isDelayed: true }, { isNoSend: true }]
+  const rowsNow = async () => JSON.stringify([await rowsOf('SELECT transaction_id, txid, status, hex(raw_tx) AS raw, updated_at FROM transactions ORDER BY transaction_id'), await rowsOf('SELECT txid, status, attempts, history, updated_at FROM proven_tx_reqs ORDER BY txid'), await rowsOf('SELECT output_id, txid, spendable, spent_by FROM outputs ORDER BY output_id')])
+  const refusedForForm = async (of, call) => {
+    const before = await rowsNow(), posts = signerPosts
+    const r = await call()
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r.error))
+    assert.equal(r.error.data?.code, undefined, JSON.stringify(r.error))
+    assert.ok(r.error.message.includes(`the first output of ${txid(of)} is of the node's confiscation form`), r.error.message)
+    assert.equal(signerPosts, posts, 'posted'); assert.equal(await rowsNow(), before, 'a row moved')
+  }
+  const sentAsBefore = async a => {
+    const posts = signerPosts, r = await processIt(a)
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, posts + 1, 'not posted')
+    assert.equal((await state(a)).tx, 'unproven')
+  }
+  await check('cf1 an action whose own transaction is of the confiscation form, with its input BEEF and with none, sent, delayed or held: refused, nothing written, nothing posted', async () => {
+    for (const [n, beefHeight] of [[301, 800301], [302, null]]) {
+      const a = await action(n, { beefHeight, outputs: [FORM] })
+      for (const mode of MODES) await refusedForForm(a.child, () => processIt(a, mode))
+    }
+  })
+  await check('cf2 an action whose input BEEF carries an unproven one, a parent it spends or an entry it does not: refused, nothing written, nothing posted', async () => {
+    const parent = parentOf(303, FORM)
+    const spends = await action(303, { parent, inputBeef: bundleOf(303, whole(parent)), sign: childOf })
+    const other = parentOf(304, FORM), mine = parentOf(304, TRUE)
+    const beside = await action(304, { parent: mine, inputBeef: bundleOf(304, whole(mine), whole(other)), sign: childOf })
+    for (const mode of MODES) {
+      await refusedForForm(parent, () => processIt(spends, mode))
+      await refusedForForm(other, () => processIt(beside, mode))
+    }
+  })
+  await check('cf3 an action whose stored parent is one with no stored proof, with no input BEEF or one that gives it by its id alone: refused, nothing written, nothing posted', async () => {
+    for (const [n, inputBeef] of [[305, null], [306, bundleOf(306, byId(parentOf(306, FORM)))]]) {
+      const parent = parentOf(n, FORM)
+      const a = await action(n, { parent, beefHeight: null, inputBeef, sign: childOf })
+      for (const mode of MODES) await refusedForForm(parent, () => processIt(a, mode))
+    }
+  })
+  await check('cf4 an action sending a held one with it (sendWith) that is of the form, or whose input BEEF or stored parent is: refused, nothing written, nothing posted, the held one still held', async () => {
+    const carrier = await action(307, {})
+    const itself = await action(308, { outputs: [FORM] })
+    const above = parentOf(309, FORM), stored = parentOf(310, FORM)
+    const spends = await action(309, { parent: above, sign: childOf })
+    await sexec('UPDATE proven_tx_reqs SET input_beef = ? WHERE txid = ?', bundleOf(309, whole(above)), spends.txid)
+    const rests = await action(310, { parent: stored, sign: childOf })
+    for (const [held, of] of [[itself, itself.child], [spends, above], [rests, stored]]) {
+      await sexec("UPDATE transactions SET status = 'nosend' WHERE transaction_id = ?", held.childId)
+      await sexec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE txid = ?", held.txid)
+      await refusedForForm(of, () => processIt(carrier, { isSendWith: true, sendWith: [held.txid] }))
+    }
+    await sentAsBefore(carrier)
+  })
+  await check('cf5 updateTransactionStatusAfterBroadcast, true or false, for a stored transaction of the form or one whose stored parent is, neither with a stored proof: refused, nothing written', async () => {
+    const itself = await action(311, { outputs: [FORM] })
+    const parent = parentOf(312, FORM), spends = await action(312, { parent, sign: childOf })
+    for (const success of [true, false]) {
+      for (const [a, of] of [[itself, itself.child], [spends, parent]]) {
+        await refusedForForm(of, () => srpc('updateTransactionStatusAfterBroadcast', [{ identityKey: '' }, a.txid, success]))
+      }
+    }
+  })
+  await check('cf6 the form with a proof, in the input BEEF or stored, is not refused for it, and neither is an action near the form: sent as before', async () => {
+    const proven = parentOf(313, FORM)
+    await sentAsBefore(await action(313, { parent: proven, beefHeight: 700313, sign: childOf }))
+    const kept = await action(314, { parent: parentOf(314, FORM), beefHeight: null, provenHeight: 700314, sign: childOf })
+    await sentAsBefore(kept)
+    const r = await srpc('updateTransactionStatusAfterBroadcast', [{ identityKey: '' }, kept.txid, true])
+    assert.equal(r.error, undefined, JSON.stringify(r))
+    const near = parentOf(315, NEAR)
+    await sentAsBefore(await action(315, { parent: near, inputBeef: bundleOf(315, whole(near)), sign: childOf }))
+    await sentAsBefore(await action(316, { outputs: [NEAR] }))
+  })
 } finally { await signer.mf.dispose() }
+// What the test of the confiscation form cannot read it does not pass: the call ends before any write
+// with the road's own answer for bytes it cannot read, and nothing reaches the broadcaster, under
+// either broadcaster setting. And what a call reads of its stored parents, for its class, the test and
+// the judgment: one statement for their lengths and one for their bytes, however many they are and
+// whatever else the caller has stored, one more for its companions' together, and no bucket read for
+// bytes a row holds.
+// [statements, bucket reads] of each call of cf13: in 0.8.11+p4, and now.
+const READS = {
+  'one parent, a result true': [[4, 0], [6, 0]], 'one parent, a result false': [[7, 0], [7, 0]],
+  'one parent, an action': [[8, 1], [8, 1]],
+  '250 parents, a result true': [[4, 0], [6, 0]], '250 parents, a result false': [[258, 0], [7, 0]],
+  '250 parents, an action': [[260, 1], [9, 1]],
+  'three parents over the row\'s bound, a result true': [[4, 0], [6, 0]], 'three parents over the row\'s bound, a result false': [[7, 2], [7, 0]],
+  'three parents over the row\'s bound, an action': [[8, 3], [8, 1]],
+  '250 parents that hold the marker elsewhere, a result true': [[4, 0], [6, 0]], '250 parents that hold the marker elsewhere, a result false': [[258, 0], [7, 0]],
+  '250 parents that hold the marker elsewhere, an action': [[260, 1], [9, 1]],
+  'one parent beside 3,000 stored, a result true': [[4, 0], [6, 0]], 'one parent beside 3,000 stored, a result false': [[7, 0], [7, 0]],
+  'one parent beside 3,000 stored, an action': [[8, 1], [8, 1]],
+  '1 companions': [[12, 3], [13, 3]], '30 companions': [[99, 61], [100, 61]],
+  '30 companions whose parents hold the marker elsewhere': [[99, 61], [100, 61]],
+}
+// The most statements a call makes over those of 0.8.11+p4.
+const MORE_AT_MOST = 2
+const UNREADABLE = 'Failed to parse the transaction: it cannot be read to its end'
+const BEEF_UNREAD = 'the transaction is too large to process'
+for (const [setting, broadcaster] of [[1, 'arc'], [2, 'arcade']]) {
+  let sends = 0
+  const asked = [], faults = [], network = new Map(), roots = new Map()
+  const w = await boot({ BROADCASTER: broadcaster, ARCADE_URL: 'https://arcade.test', CHAINTRACKS_URL: 'https://headers.test', BEEF_VERIFICATION: 'strict', INTERNALIZE_ZERO_CONF: 'false' }, async request => {
+    const url = new URL(request.url), json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+    if (request.method === 'POST' && ['/v1/tx', '/tx', '/txs', '/v1/main/tx/raw', '/broadcast'].includes(url.pathname)) { sends++; return json({ status: 465, detail: 'local fixture policy refusal' }, 465) }
+    if (url.host === 'headers.test' && url.pathname === '/findHeaderHexForHeight') {
+      const height = Number(url.searchParams.get('height'))
+      return json({ status: 'success', value: { merkleRoot: roots.get(height) ?? '00'.repeat(32), height } })
+    }
+    const of = url.pathname.match(/\/tx\/([0-9a-f]{64})(\/hex)?$/), known = of && network.get(of[1])
+    if (known && of[2]) return new Response(known.raw.toString('hex'))
+    if (known?.height && url.pathname.startsWith('/v1/tx/')) return json({ txid: of[1], txStatus: 'MINED', blockHeight: known.height, merklePath: bumped(known.raw, known.height).subarray(5).toString('hex') })
+    return new Response('not found', { status: 404 })
+  }, line => { if (line.startsWith('asked ')) asked.push(line); else if (line.startsWith('rpc fault')) faults.push(line) })
+  try {
+    const { db, exec, rpc, mf } = w
+    const blobs = await mf.getR2Bucket('HELD_BLOBS')
+    const user = (await db.prepare('SELECT user_id FROM users').first()).user_id
+    const basket = (await db.prepare('SELECT basket_id FROM output_baskets WHERE user_id = ?').bind(user).first()).basket_id
+    const TRUE = Buffer.from([0x51]), FORM = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78]), NEAR = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x79])
+    const varint = n => n < 0xfd ? Buffer.from([n]) : Buffer.from([0xfd, n & 0xff, n >> 8])
+    // Spends `spent`, each `[txid as hashed, vout]`; its outputs, 1,000 satoshis each, are locked by `locks`.
+    const tx = (spent, locks) => Buffer.concat([u32(1), varint(spent.length), ...spent.map(([prev, vout]) => Buffer.concat([prev, u32(vout), Buffer.from([0]), u32(0xffffffff)])), varint(locks.length), ...locks.map(l => Buffer.concat([sats(1000), varint(l.length), l])), u32(0)])
+    let n = 0
+    const coin = () => [hash(u32(++n)), n]
+    const parentOf = lock => tx([coin()], [lock, TRUE])
+    const longer = raw => Buffer.concat([raw, Buffer.from([0])])
+    const idOf = async reference => (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(reference).first()).transaction_id
+    // A row of the caller's under the txid `of`: its bytes in the row, in the bucket, in its request or nowhere.
+    const keep = async (of, raw, { status = 'completed', at = 'row', outgoing = 0, beef = null, request = null } = {}) => {
+      const reference = `kept-${++n}`
+      await exec('INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', user, reference, status, outgoing, 'fixture', of, at === 'row' ? raw : null, request ? null : beef)
+      const id = await idOf(reference)
+      if (at === 'bucket') await blobs.put(`transactions/${id}/raw_tx`, new Uint8Array(raw))
+      if (at === 'request' || request) await exec('INSERT INTO proven_tx_reqs (txid, raw_tx, input_beef, status) VALUES (?, ?, ?, ?)', of, raw, beef, request ?? 'unmined')
+      return { reference, id, txid: of }
+    }
+    const actionOf = async (child, beef = null) => {
+      const reference = `action-${++n}`
+      await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, input_beef) VALUES (?, ?, 'unsigned', 1, 'fixture', ?)", user, reference, beef)
+      return { child, reference, txid: txid(child), id: await idOf(reference) }
+    }
+    const processIt = (a, mode = {}) => rpc('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: false, isDelayed: false, reference: a.reference, txid: a.txid, rawTx: [...a.child], sendWith: [], ...mode }])
+    const status = (of, success) => rpc('updateTransactionStatusAfterBroadcast', [{ identityKey: '' }, of, success, { notes: [{ what: 'a note' }] }])
+    const rowsNow = async () => JSON.stringify([
+      ...await Promise.all(['transactions', 'proven_tx_reqs', 'outputs', 'proven_txs'].map(async t => (await db.prepare(`SELECT * FROM ${t}`).all()).results)),
+      (await blobs.list()).objects.map(o => `${o.key} ${o.etag}`).sort(),
+    ])
+    const endsWith = async (code, words, call) => {
+      const before = await rowsNow(), sent = sends
+      faults.length = 0
+      const r = await call()
+      assert.ok(r.error, JSON.stringify(r).slice(0, 300)); assert.equal(r.error.code, code, JSON.stringify(r.error)); assert.equal(r.error.data?.code, undefined, JSON.stringify(r.error))
+      // An internal error's own words are the log's.
+      for (const until = Date.now() + 5000; code === -32603 && !faults.length && Date.now() < until;) await new Promise(f => setTimeout(f, 10))
+      const said = code === -32603 ? faults.join() : r.error.message
+      assert.ok(said.includes(words), said)
+      assert.equal(sends, sent, 'posted'); assert.equal(await rowsNow(), before, 'a row moved')
+    }
+    const formOf = of => `the first output of ${txid(of)} is of the node's confiscation form`
+    const MODES = [{}, { isDelayed: true }, { isNoSend: true }]
+    const inEveryMode = async (code, words, a) => { for (const mode of MODES) await endsWith(code, words, () => processIt(a, mode)) }
+    const goesOn = async (a, posted = true, mode = {}) => { const sent = sends, r = await processIt(a, mode); assert.ok('result' in r, JSON.stringify(r)); assert.equal(sends > sent, posted) }
+    const given = parent => { const beef = provenBeef(parent, 800000 + ++n); roots.set(800000 + n, txid(parent)); return beef }
+    const byId = parent => Buffer.concat([u32(0xefbe0002), Buffer.from([0, 1, 2]), hash(parent)])
+
+    await check(`cf7 (setting ${setting}) an action whose own bytes are not one transaction (a byte after the lock time), of the form or not, with an input BEEF and with none, sent, delayed or held: the answer for a transaction that cannot be read, nothing written, nothing posted`, async () => {
+      for (const lock of [FORM, TRUE]) for (const withBeef of [true, false]) {
+        const parent = parentOf(TRUE), child = longer(tx([[hash(parent), 1]], [lock]))
+        await keep(txid(parent), parent)
+        await inEveryMode(-32602, UNREADABLE, await actionOf(child, withBeef ? given(parent) : null))
+      }
+    })
+    await check(`cf8 (setting ${setting}) an action whose input BEEF cannot be read, or whose read from the bucket fails: the road's own answer, nothing written, nothing posted; read again, sent`, async () => {
+      const parent = parentOf(TRUE), child = tx([[hash(parent), 1]], [TRUE]), beef = given(parent)
+      await inEveryMode(-32602, BEEF_UNREAD, await actionOf(child, longer(beef)))
+      await inEveryMode(-32602, BEEF_UNREAD, await actionOf(child, beef.subarray(0, beef.length - 1)))
+      const away = await actionOf(child), key = `transactions/${away.id}/input_beef`
+      await blobs.put(key, new Uint8Array(beef)); await blobs.put(`fails/${key}`, 'x')
+      await inEveryMode(-32603, 'R2 get failed', away)
+      await blobs.delete(`fails/${key}`); await goesOn(away)
+    })
+    await check(`cf9 (setting ${setting}) an action whose stored parent's bytes are nowhere, cannot be read, or are of the form in its request or in the bucket alone, spent or named by its input BEEF: ended before any write, nothing posted; a parent that is not is no refusal wherever its bytes are`, async () => {
+      for (const beefOf of [() => null, byId]) {
+        const gone = parentOf(TRUE), cut = parentOf(FORM), away = parentOf(TRUE), asRequest = parentOf(FORM), inBucket = parentOf(FORM)
+        const spend = parent => actionOf(tx([[hash(parent), 1]], [TRUE]), beefOf(parent))
+        const { id } = await keep(txid(gone), null, { at: 'nowhere' })
+        await inEveryMode(-32603, `R2 object transactions/${id}/raw_tx not found`, await spend(gone))
+        await keep(txid(cut), longer(cut)); await inEveryMode(-32602, UNREADABLE, await spend(cut))
+        const read = await keep(txid(away), away, { at: 'bucket' }); await blobs.put(`fails/transactions/${read.id}/raw_tx`, 'x')
+        await inEveryMode(-32603, 'the bucket is away', await spend(away))
+        await keep(txid(asRequest), asRequest, { at: 'request' }); await inEveryMode(-32602, formOf(asRequest), await spend(asRequest))
+        await keep(txid(inBucket), inBucket, { at: 'bucket' }); await inEveryMode(-32602, formOf(inBucket), await spend(inBucket))
+        for (const at of ['row', 'request', 'bucket']) for (const lock of [TRUE, NEAR]) {
+          const fine = parentOf(lock); await keep(txid(fine), fine, { at })
+          // Posted, but for a parent given by its id alone under the second setting.
+          await goesOn(await spend(fine), setting === 1 || beefOf !== byId)
+        }
+      }
+    })
+    await check(`cf9b (setting ${setting}) one stored parent of the form among many that hold its marker elsewhere: refused, nothing written, nothing posted; those many without it are no refusal`, async () => {
+      const many = Array.from({ length: 45 }, () => tx([coin()], [TRUE, TRUE, FORM])), of = parentOf(FORM)
+      for (const p of [...many, of]) await keep(txid(p), p)
+      const spend = parents => actionOf(tx(parents.map(p => [hash(p), 1]), [TRUE]))
+      await inEveryMode(-32602, formOf(of), await spend([...many, of]))
+      await goesOn(await spend(many))
+    })
+    await check(`cf9c (setting ${setting}) stored parents that hold the marker elsewhere, more bytes of them than are read: ended as for a transaction too large, nothing written, nothing posted; a result posted for one that spends them likewise`, async () => {
+      const large = Array.from({ length: 46 }, () => tx([coin()], [TRUE, TRUE, Buffer.concat([FORM, Buffer.alloc(20_000, 0x51)])]))
+      for (const p of large) await keep(txid(p), p, { at: 'request' })
+      const beef = given(parentOf(TRUE))
+      // An input BEEF that does not hold them: the test alone reads them.
+      const over = await actionOf(tx(large.map(p => [hash(p), 1]), [TRUE, TRUE]), beef)
+      await endsWith(-32602, BEEF_UNREAD, () => processIt(over))
+      // Held, it is judged by its stored parents, every one of them read.
+      await goesOn(over, false, { isNoSend: true })
+      const child = tx(large.map(p => [hash(p), 1]), [TRUE])
+      await keep(txid(child), child)
+      await endsWith(-32602, BEEF_UNREAD, () => status(txid(child), true))
+      const fewer = tx(large.slice(0, 44).map(p => [hash(p), 1]), [TRUE])
+      await keep(txid(fewer), fewer)
+      assert.equal((await status(txid(fewer), true)).error, undefined)
+    })
+    await check(`cf10 (setting ${setting}) a held companion (sendWith) whose bytes, input BEEF or stored parent cannot be read: the call ended before any write, nothing posted, the companion still held`, async () => {
+      const parent = parentOf(TRUE), gone = parentOf(TRUE), child = tx([[hash(parent), 1]], [TRUE])
+      const carrier = await actionOf(child, given(parent))
+      const held = (raw, beef = null) => keep(txid(raw), raw, { status: 'nosend', outgoing: 1, beef, request: 'nosend' })
+      const { id } = await keep(txid(gone), null, { at: 'nowhere' })
+      const cases = [
+        [await held(longer(tx([coin()], [FORM]))), -32602, UNREADABLE],
+        [await held(tx([[hash(parent), 1]], [TRUE, TRUE]), longer(given(parent))), -32602, BEEF_UNREAD],
+        [await held(tx([[hash(gone), 1]], [TRUE])), -32603, `R2 object transactions/${id}/raw_tx not found`],
+      ]
+      const fine = await held(tx([coin()], [TRUE]))
+      for (const [companion, code, words] of cases) await endsWith(code, words, () => processIt(carrier, { isSendWith: true, sendWith: [fine.txid, companion.txid] }))
+      await goesOn(carrier, true, { isSendWith: true, sendWith: [fine.txid] })
+      assert.equal((await db.prepare('SELECT status FROM proven_tx_reqs WHERE txid = ?').bind(fine.txid).first()).status, 'unsent')
+    })
+    await check(`cf11 (setting ${setting}) updateTransactionStatusAfterBroadcast, true or false, for a stored transaction whose bytes are nowhere, cannot be read, or whose stored parent's are: ended before the first note, nothing written`, async () => {
+      const gone = parentOf(TRUE), cut = parentOf(FORM), away = parentOf(TRUE), lost = parentOf(TRUE), child = tx([[hash(lost), 1]], [TRUE])
+      const a = await keep(txid(gone), null, { at: 'nowhere' })
+      await keep(txid(cut), longer(cut))
+      const b = await keep(txid(away), away, { at: 'bucket' }); await blobs.put(`fails/transactions/${b.id}/raw_tx`, 'x')
+      const c = await keep(txid(lost), null, { at: 'nowhere' }); await keep(txid(child), child)
+      for (const success of [true, false]) {
+        await endsWith(-32603, `R2 object transactions/${a.id}/raw_tx not found`, () => status(txid(gone), success))
+        await endsWith(-32602, UNREADABLE, () => status(txid(cut), success))
+        await endsWith(-32603, success ? 'R2 get failed' : 'R2 ', () => status(txid(away), success))
+        await endsWith(-32603, `R2 object transactions/${c.id}/raw_tx not found`, () => status(txid(child), success))
+      }
+    })
+    await check(`cf12 (setting ${setting}) createAction over an ancestor only the network holds: of the form with no proof, with a root the header source does not confirm, or bytes that cannot be read: ended as for a missing ancestor, nothing of it stored, the coin free; of the form with its proof, or not of the form: stored and built on`, async () => {
+      // A coin of the caller's whose transaction, stored with no proof, spends `ancestor` (or, `direct`, is it).
+      const build = async (ancestor, direct) => {
+        const raw = direct ? ancestor : tx([[hash(ancestor), 1]], [TRUE, TRUE])
+        const { id } = await keep(txid(raw), raw, { status: 'unproven', at: direct ? 'nowhere' : 'row' })
+        await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, vout, satoshis, provided_by, purpose, type, txid, locking_script, spendable, change) VALUES (?, ?, ?, 1, 90000, 'storage', 'change', 'P2PKH', ?, ?, 1, 1)", user, id, basket, txid(raw), TRUE)
+        const r = await rpc('createAction', [{ identityKey: '' }, { description: 'over an ancestor', inputs: [{ outpoint: `${txid(raw)}.1`, inputDescription: 'the coin' }], outputs: [{ lockingScript: '51', satoshis: 1000, outputDescription: 'a payment' }], options: { namedInputsOnly: true } }])
+        const free = await db.prepare('SELECT spendable, spent_by FROM outputs WHERE txid = ? AND vout = 1').bind(txid(raw)).first()
+        const stored = await db.prepare('SELECT status FROM proven_tx_reqs WHERE txid = ?').bind(txid(ancestor)).first()
+        return { r, free: free.spendable === 1 && free.spent_by === null, stored: stored?.status ?? null }
+      }
+      const mined = (raw, confirmed) => { const height = 700000 + ++n; if (confirmed) roots.set(height, txid(raw)); network.set(txid(raw), { raw, height }) }
+      for (const direct of [false, true]) {
+        const unproven = parentOf(FORM), unconfirmed = parentOf(FORM), cut = parentOf(TRUE)
+        network.set(txid(unproven), { raw: unproven }); mined(unconfirmed, false); network.set(txid(cut), { raw: longer(cut) })
+        for (const ancestor of [unproven, unconfirmed, cut]) {
+          const sent = sends, { r, free, stored } = await build(ancestor, direct)
+          assert.equal(r.error?.code, -32602, JSON.stringify(r).slice(0, 300)); assert.ok(r.error.message.includes(`inputBEEF: BEEF structure is invalid (missing_inputs=["${txid(ancestor)}"])`), r.error.message)
+          assert.equal(stored, null); assert.ok(free, 'the coin is held'); assert.equal(sends, sent)
+        }
+        const proven = parentOf(FORM), ordinary = parentOf(TRUE), near = parentOf(NEAR)
+        mined(proven, true); network.set(txid(ordinary), { raw: ordinary }); network.set(txid(near), { raw: near })
+        for (const ancestor of [proven, ordinary, near]) {
+          const { r, stored } = await build(ancestor, direct)
+          assert.ok(r.result, JSON.stringify(r).slice(0, 300)); assert.equal(stored, 'unmined')
+        }
+      }
+    })
+    if (setting === 1) await check('cf13 what a call reads of its stored parents: whatever they and its companions are in number, whatever they hold and whatever else is stored, two statements for its own and one for its companions\' together, and no bucket read', async () => {
+      // The statements and bucket reads of `call`, once the last of them is said.
+      const reads = async call => {
+        asked.length = 0
+        const r = await call(); assert.ok(!r.error, JSON.stringify(r).slice(0, 300))
+        for (let seen = -1; seen !== asked.length;) { seen = asked.length; await new Promise(f => setTimeout(f, 150)) }
+        return [asked.filter(l => l.startsWith('asked D1')).length, asked.filter(l => l.startsWith('asked R2')).length]
+      }
+      const MARKED = Buffer.concat([Buffer.from([0x51]), FORM])
+      const parents = async (many, large, marked) => {
+        const all = Array.from({ length: many }, () => tx([coin()], [TRUE, TRUE, ...(marked ? [MARKED] : []), ...(large ? [Buffer.alloc(5000, 0x51)] : [])]))
+        for (const p of all) await keep(txid(p), p, { at: large ? 'request' : 'row' })
+        return all
+      }
+      const got = {}
+      const ofParents = async (name, many, large, marked) => {
+        const all = await parents(many, large, marked), child = tx(all.map(p => [hash(p), 1]), [TRUE])
+        const kept = await keep(txid(child), child, { status: 'sending', outgoing: 1, request: 'sending' })
+        got[`${name}, a result true`] = await reads(() => status(kept.txid, true))
+        got[`${name}, a result false`] = await reads(() => status(kept.txid, false))
+        const again = tx(all.map(p => [hash(p), 1]), [TRUE, TRUE])
+        got[`${name}, an action`] = await reads(async () => processIt(await actionOf(again), { isNoSend: true }))
+      }
+      const ofCompanions = async (name, many, marked) => {
+        const companions = []
+        for (const p of await parents(many, false, marked)) { const c = tx([[hash(p), 1]], [TRUE]); companions.push((await keep(txid(c), c, { status: 'nosend', outgoing: 1, request: 'nosend' })).txid) }
+        const [own] = await parents(1, false)
+        got[name] = await reads(async () => processIt(await actionOf(tx([[hash(own), 1]], [TRUE])), { isDelayed: true, isSendWith: true, sendWith: companions }))
+      }
+      await ofParents('one parent', 1, false)
+      await ofParents('250 parents', 250, false)
+      await ofParents('three parents over the row\'s bound', 3, true)
+      await ofParents('250 parents that hold the marker elsewhere', 250, false, true)
+      await ofCompanions('1 companions', 1)
+      await ofCompanions('30 companions', 30)
+      await ofCompanions('30 companions whose parents hold the marker elsewhere', 30, true)
+      // Beside 3,000 other transactions of the caller's, each holding the marker.
+      await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) SELECT ?, 'other-' || i, 'completed', 0, 'fixture', lower(hex(randomblob(32))), ? FROM n", user, MARKED)
+      await ofParents('one parent beside 3,000 stored', 1, false)
+      console.log(`  cf13: ${JSON.stringify(got)}`)
+      assert.deepEqual(got, Object.fromEntries(Object.entries(READS).map(([name, [, now]]) => [name, now])))
+      for (const [name, [[before, bucket], [now, bucketNow]]] of Object.entries(READS)) assert.ok(now <= before + MORE_AT_MOST && bucketNow <= bucket, name)
+    })
+  } finally { await w.mf.dispose() }
+}
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

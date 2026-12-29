@@ -500,6 +500,9 @@ try {
     // Its bytes in the bucket alone: what it spends is not known before the object is read.
     await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(unread, false))
     judged(await status(small, false))
+    await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(byBoth, true))
+    judged(await status(small, true))
+    await exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)', byBoth, HEIGHT, '00'.repeat(32), byBoth, Buffer.from([0]), Buffer.from([0]))
     judged(await status(byBoth, true))
     await nextWindow()
     judged(await status(byParent, false))
@@ -564,6 +567,60 @@ try {
     for (const call of calls) judged(await call())
     assert.equal(Math.floor(Date.now() / (PERIOD * 1000)), opened, 'the calls passed a window')
   })
+
+  // A small call whose scripts are not ordinary and that carries, with no proof, a transaction of
+  // the node's confiscation form: its own (`itself`), or one it spends beside the coin off the list.
+  // Every road is asked in the same window, each from an address of its own.
+  const FORM = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78])
+  const carrying = itself => {
+    if (itself) {
+      const p = over(OFF_LIST), at = p.child.length - 4 - 1 - 1
+      assert.deepEqual([p.child[at], p.child[at + 1]], [1, 0x51])
+      const child = Buffer.concat([p.child.subarray(0, at), Buffer.from([FORM.length]), FORM, u32(0)])
+      return { p: { ...p, child }, of: child }
+    }
+    const root = coinbaseLike([lockScript(OP_TRUE), lockScript(OFF_LIST)]), middle = new Transaction(), subject = new Transaction()
+    const spend = (t, sourceTransaction, sourceOutputIndex) => t.addInput({ sourceTransaction, sourceOutputIndex, unlockingScript: new UnlockingScript(), sequence: 0xffffffff })
+    spend(middle, root, 0)
+    for (const lock of [FORM, OP_TRUE]) middle.addOutput({ satoshis: 0, lockingScript: lockScript(lock) })
+    spend(subject, middle, 1); spend(subject, root, 1)
+    subject.addOutput({ satoshis: 0, lockingScript: lockScript(OP_TRUE) })
+    const [r, m, child] = [root, middle, subject].map(t => Buffer.from(t.toBinary()))
+    return { p: { root: r, parent: r, child, middle: m }, of: m }
+  }
+  const both = []
+  for (const [i, road] of ROADS.entries()) for (const itself of [true, false]) {
+    const address = `198.51.100.${40 + 2 * i + (itself ? 0 : 1)}`, me = callerAt(base, address), user = await userOf(me)
+    const { p, of } = carrying(itself)
+    // The roads over the stored parents: the root's proof is stored, and the parent of the form has none.
+    if (!itself) await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'parent', ?, ?)", user, `form-${++ref}`, txidOf(p.middle), p.middle)
+    both.push({ name: `${road}, ${itself ? 'its own transaction' : 'one it spends'}`, road, address, me, of, call: await onRoad({ me, user, exec, atRestFor }, road, p), said: [], failed: null })
+  }
+  const refusedForForm = (r, of) => {
+    assert.equal(r.status, 200, JSON.stringify(r.body).slice(0, 400))
+    assert.deepEqual([r.body.error?.code, r.body.error?.data?.code], [-32602, undefined], JSON.stringify(r.body).slice(0, 400))
+    assert.ok(r.body.error.message.includes(`the first output of ${txidOf(of)} is of the node's confiscation form`), r.body.error.message)
+  }
+  const step = async (b, f) => { if (!b.failed) try { await f() } catch (e) { b.failed = e } }
+  const kept = await state(), sentBefore = posts.length
+  await nextWindow()
+  const openedAt = Math.floor(Date.now() / (PERIOD * 1000))
+  await Promise.all(both.map(b => step(b, async () => {
+    for (let i = 0; i < MEDIUM.limit; i++) refusedForForm(await b.call(), b.of)
+    waits(b.me, b.address, await b.call(), MEDIUM)
+  })))
+  const closedAt = Math.floor(Date.now() / (PERIOD * 1000)), over30 = await state(), sentThen = posts.length
+  await nextWindow()
+  for (const b of both) await step(b, async () => refusedForForm(await b.call(), b.of))
+  const after = await state()
+  for (const b of both) {
+    await check(`a small call whose scripts are not ordinary and that carries an unproven transaction of the confiscation form: refused for it within the count, the wait over it, refused for it after the wait, nothing written or sent: ${b.name}`, async () => {
+      if (b.failed) throw b.failed
+      assert.equal(closedAt, openedAt, 'the calls passed a window')
+      assert.deepEqual(over30, kept); assert.deepEqual(after, kept)
+      assert.deepEqual([sentThen, posts.length], [sentBefore, sentBefore], 'something was sent')
+    })
+  }
 } finally { await mf.dispose() }
 
 // Both counts' bindings fault on every question, which admits the call and is logged: a

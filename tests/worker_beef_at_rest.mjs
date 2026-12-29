@@ -779,6 +779,80 @@ print(json.dumps(statements))
     assert.deepEqual(differ, [], 'a door does not say the node\'s word at the mining tip')
   }
 
+  // 6d. A payment whose bundle carries, with no proof, a transaction of the
+  // node's confiscation form (its first output's script begins with the seven
+  // bytes, whatever its value), the payment itself or an ancestor: refused at
+  // both doors as a refused argument; no row, no object, no post. The same
+  // payment with its proof is taken, and so is one near the form.
+  {
+    const FORM = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78])
+    const TRUE = Buffer.from([0x51])
+    const tx = (prev, vout, outputs) => Buffer.concat([
+      u32(1), Buffer.from([1]), prev, u32(vout), Buffer.from([0]), u32(0xffffffff), varint(outputs.length),
+      ...outputs.map(([value, script]) => { const sats = Buffer.alloc(8); sats.writeBigUInt64LE(BigInt(value)); return Buffer.concat([sats, varint(script.length), script]) }),
+      u32(0),
+    ])
+    let height = HEIGHT + 50
+    // `txs`, the last the subject; those of `proven` with their proofs.
+    const bundle = (txs, proven) => {
+      const bumps = proven.map(k => {
+        const root = sha256d(txs[k]); rootAt.set(++height, root)
+        return Buffer.concat([varint(height), Buffer.from([1, 1, 0, 2]), root])
+      })
+      return Buffer.concat([
+        u32(0x01010101), sha256d(txs[txs.length - 1]), u32(0xefbe0002), varint(bumps.length), ...bumps, varint(txs.length),
+        ...txs.map((raw, k) => Buffer.concat([proven.includes(k) ? Buffer.from([1, proven.indexOf(k)]) : Buffer.from([0]), raw])),
+      ])
+    }
+    const paidAt = (beefArg, index) => rpc('internalizeAction', { ...beefArg, description: 'near the form', labels: [], seekPermission: false,
+      outputs: [{ outputIndex: index, protocol: 'basket insertion', insertionRemittance: { basket: 'nl7' } }] })
+    const kept = async () => JSON.stringify([
+      await db.prepare('SELECT (SELECT COUNT(*) FROM transactions) AS t, (SELECT COUNT(*) FROM outputs) AS o, (SELECT COUNT(*) FROM proven_tx_reqs) AS r, (SELECT COUNT(*) FROM proven_txs) AS p').first(),
+      (await blobs.list()).objects.map(o => o.key).sort(),
+    ])
+    const posted = () => out.filter(u => u.endsWith('/tx') || u.endsWith('/txs/status')).length
+    let k = 0
+    const doors = async beef => [
+      ['inline', { tx: beef.toString('hex') }],
+      ['at rest', { beefAtRest: await upload(`02aa/form-${k++}.beef`, beef) }],
+    ]
+    arcAnswers = true; networkKnows = true
+    let refused = 0, taken = 0
+    for (const value of [0, 1, 400]) {
+      const coin = tx(Buffer.alloc(32, 0xc0 + (value % 7)), value, [[1000, TRUE]])
+      const itself = tx(sha256d(coin), 0, [[value, FORM], [500, TRUE]])
+      const after = tx(sha256d(itself), 1, [[400, TRUE]])
+      for (const [what, txs, index] of [['the payment itself', [coin, itself], 1], ['an ancestor', [coin, itself, after], 0]]) {
+        for (const [form, beefArg] of await doors(bundle(txs, [0]))) {
+          const before = await kept(), posts0 = posted()
+          const r = await paidAt(beefArg, index)
+          assert.ok(r.error, `${what}, ${form}: ${JSON.stringify(r)}`)
+          assert.equal(r.error.code, -32602); assert.equal(r.error.data?.code, undefined, JSON.stringify(r.error))
+          assert.ok(r.error.message.includes(`the first output of ${display(sha256d(itself))} is of the node's confiscation form`), r.error.message)
+          assert.equal(await kept(), before, `${what}, ${form}: something was stored`)
+          assert.equal(posted(), posts0, `${what}, ${form}: something was sent`)
+          refused++
+        }
+      }
+      // With its proof; as an ancestor with its proof; each presented at both doors.
+      for (const [txs, proven, index] of [[[coin, itself], [0, 1], 1], [[itself, after], [0], 0]]) {
+        for (const [form, beefArg] of await doors(bundle(txs, proven))) {
+          const r = await paidAt(beefArg, index)
+          assert.equal(r.result?.accepted, true, `with its proof, ${form}: ${JSON.stringify(r)}`); taken++
+        }
+      }
+    }
+    const coin = tx(Buffer.alloc(32, 0xcf), 0, [[1000, TRUE]])
+    for (const outputs of [[[500, TRUE], [0, FORM]], [[0, Buffer.concat([TRUE, FORM])], [500, TRUE]]]) {
+      for (const [form, beefArg] of await doors(bundle([coin, tx(sha256d(coin), 0, outputs)], [0]))) {
+        const r = await paidAt(beefArg, outputs[0][0] ? 0 : 1)
+        assert.equal(r.result?.accepted, true, `near the form, ${form}: ${JSON.stringify(r)}`); taken++
+      }
+    }
+    arcAnswers = false; networkKnows = false
+    say(`the confiscation form: ${refused} payments carrying one with no proof refused, nothing stored or sent; ${taken} with its proof or near it taken`)
+  }
+
   // 7. NL-7c: the monitor posts the subject at rest, which has no proof and
   // which the network does not know, as a stream: the stored AtomicBEEF's
   // BEEF behind its 36-byte prefix, application/octet-stream, its length

@@ -62,6 +62,44 @@ pub fn bump_proves_subject(raw_tx: &[u8], bump_named: bool) -> bool {
     bump_named && raw_tx.len() != 64
 }
 
+/// The front of the node's confiscation form: the seven bytes a transaction's
+/// first locking script begins with, whatever that output's value.
+const CONFISCATION_FORM: [u8; 7] = [0x00, 0x6a, 0x04, b'c', b'f', b't', b'x'];
+
+/// Whether a transaction whose first output is locked by `first_script`
+/// (`None`: it has no output) is of the node's confiscation form. The form is
+/// tested here by its marker, and nowhere else in this server.
+///
+/// A transaction whose first output is of the node's confiscation form is
+/// valid only when a node holds it on its list. This server holds no such
+/// list and refuses a payment whose bundle carries one.
+pub fn is_confiscation_form(first_script: Option<&[u8]>) -> bool {
+    first_script.is_some_and(|script| script.starts_with(&CONFISCATION_FORM))
+}
+
+/// The marker as an SQL blob literal: a statement leaves out the stored bytes
+/// that hold it nowhere, which cannot be of the form, and
+/// [`is_confiscation_form`] tests the rest.
+pub(crate) fn confiscation_marker_sql() -> String {
+    format!("X'{}'", hex::encode(CONFISCATION_FORM))
+}
+
+/// Whether `raw` holds the marker anywhere, as [`confiscation_marker_sql`]
+/// asks the database: bytes that do not are not of the form.
+pub(crate) fn holds_confiscation_marker(raw: &[u8]) -> bool {
+    let marker = CONFISCATION_FORM.as_slice();
+    raw.windows(marker.len()).any(|w| w == marker)
+}
+
+/// What a refusal says of `txid` (display order), a transaction of the node's
+/// confiscation form that a call carries with no proof.
+pub fn confiscation_words(txid: &str) -> String {
+    format!(
+        "the first output of {txid} is of the node's confiscation form, valid only when a node \
+         holds it on its list, and this server holds no such list"
+    )
+}
+
 // =============================================================================
 // The argument
 // =============================================================================
@@ -314,6 +352,9 @@ pub enum AtRestError {
         cause: String,
         word: &'static str,
     },
+    /// The payment carries, with no proof, a transaction of the node's
+    /// confiscation form ([`is_confiscation_form`]).
+    ConfiscationForm { offset: u64, txid: String },
     /// No BRC-95 prefix names a subject.
     NotAtomic,
     /// The subject is a txid-only entry: no transaction to internalize.
@@ -475,6 +516,7 @@ impl AtRestError {
                 "{} cannot be judged without the mining tip ({check}); not judged",
                 at(input, txid)
             ),
+            AtRestError::ConfiscationForm { txid, .. } => confiscation_words(txid),
             other => other.to_string(),
         }
     }
@@ -556,6 +598,11 @@ impl std::fmt::Display for AtRestError {
                     "the BEEF at rest is declined at offset {offset}: not judged ({cause}); not judged invalid"
                 ),
             },
+            AtRestError::ConfiscationForm { offset, txid } => write!(
+                f,
+                "the BEEF at rest is refused at offset {offset}: {}",
+                confiscation_words(txid)
+            ),
             AtRestError::NotAtomic => {
                 write!(f, "the BEEF at rest is not AtomicBEEF (no subject prefix)")
             }
@@ -886,6 +933,9 @@ struct Tee<'s, 'h, S, H> {
     /// The first transaction the walk came to and could not place, and the
     /// input whose creator had no output left.
     unplaced: Option<(u64, Hash32, u32)>,
+    /// The first transaction of the node's confiscation form whose entry
+    /// carries no proof ([`is_confiscation_form`]), and its offset.
+    confiscation: Option<(u64, Hash32)>,
 }
 
 impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
@@ -929,6 +979,7 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
             ended: false,
             reached: false,
             unplaced: None,
+            confiscation: None,
         }
     }
 
@@ -947,6 +998,13 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                     if self.decoder.subject() == Some(txid) && self.subject.is_none() {
                         self.subject = Some((txid, body.clone()));
                     }
+                    let first = body.outputs.first().map(|o| &body.raw[o.script.clone()]);
+                    if self.confiscation.is_none()
+                        && is_confiscation_form(first)
+                        && self.claim(&txid, bump_index) != Claim::Proven
+                    {
+                        self.confiscation = Some((offset, txid));
+                    }
                     self.rests_on.note(txid, &body);
                     self.decoded.push((offset, txid, body, bump_index));
                 }
@@ -964,6 +1022,16 @@ impl<'s, 'h, S, H: HeaderService> Tee<'s, 'h, S, H> {
                 Err(_) => self.watching = false,
             }
         }
+    }
+
+    /// The refusal of a payment that carries a transaction of the node's
+    /// confiscation form with no proof, once the walk has read one.
+    fn confiscating(&self) -> Option<AtRestError> {
+        self.confiscation
+            .map(|(offset, txid)| AtRestError::ConfiscationForm {
+                offset,
+                txid: display_hex(&txid),
+            })
     }
 
     /// Ask the header service each root not yet asked.
@@ -1714,6 +1782,11 @@ impl<S: AsyncByteSource, H: HeaderService> AsyncByteSource for Tee<'_, '_, S, H>
             self.stopped = Some(e);
             return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
         }
+        // Before the verifier reads the chunk that holds it.
+        if let Some(e) = self.confiscating() {
+            self.stopped = Some(e);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, STOPPED));
+        }
         if !self.decoded.is_empty() || self.ended || !self.watching {
             self.take_tip().await;
             self.place_decoded();
@@ -1917,7 +1990,9 @@ async fn judge_with<S: AsyncByteSource>(
 /// Read an AtomicBEEF from `source`, `named` bytes long, and judge it: the
 /// one function both payment doors and `processAction`'s judgment of what
 /// it sends call. In this order: each BUMP's root is
-/// asked of `headers` as it is read (under [`Roots::Checked`]); once the
+/// asked of `headers` as it is read (under [`Roots::Checked`]); a payment that
+/// carries a transaction of the node's confiscation form with no proof is
+/// refused before the bytes that hold it are judged; once the
 /// BUMPs are read, a checked height above the held tip ends it, and the tip
 /// is taken ([`TipFrom`]), never below the highest height the payment
 /// proves; then the structure and the scripts are judged as the bytes
@@ -1967,6 +2042,11 @@ pub async fn read_at_rest<S: AsyncByteSource, H: HeaderService>(
         ) => Err(tee.output_not_there(e).await),
         judged => judged,
     };
+    // Read past the verifier's refusal of another transaction, it is this
+    // refusal still.
+    if let Some(e) = tee.confiscating() {
+        return Err(e);
+    }
     let roots = tee.settle(judged)?;
     // Every root the verifier used was asked as its BUMP was read; one it
     // hands back that was not (none should be) is asked now.

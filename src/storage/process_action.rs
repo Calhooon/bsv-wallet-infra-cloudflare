@@ -16,7 +16,7 @@
 use crate::d1::batch::BatchCollector;
 use crate::d1::{QVal, Query};
 use crate::door::amounts;
-use crate::door::rate::{heavy_binding, CallCount};
+use crate::door::rate::CallCount;
 use crate::error::{Error, Result};
 use crate::types::{
     ReviewActionResult, ReviewActionResultStatus, SendWithResult, StorageProcessActionArgs,
@@ -26,7 +26,10 @@ use bsv_sdk::primitives::from_var_int;
 use chrono::Utc;
 use serde::Deserialize;
 
-use super::tracker_rule::{bundle_to_send, LocalCoins, ScriptRefusal, SendBundle, SendJudgment};
+use super::tracker_rule::{
+    bundle_to_send, held_bytes, parents_to_ask, LocalParents, ReadParents, ScriptRefusal,
+    SendBundle, SendJudgment, Tested,
+};
 use super::StorageD1;
 
 // =============================================================================
@@ -39,6 +42,13 @@ struct TransactionForProcessRow {
     status: Option<String>,
     is_outgoing: Option<f64>,
     input_beef: Option<String>, // hex from hex(input_beef)
+}
+
+/// A held transaction a `sendWith` sends, and the bundle judged for it.
+struct Companion {
+    raw_tx: Vec<u8>,
+    input_beef: Option<Vec<u8>>,
+    bundle: Option<SendBundle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,14 +382,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // path did not until the 2026-07-13 Arcade migration surfaced it, since Arcade
         // rejects bare raw txs outright instead of quietly accepting them).
         let input_beef_bytes = match tx_row.input_beef.as_deref().filter(|h| !h.is_empty()) {
-            Some(h) => hex::decode(h).ok(),
+            Some(h) => Some(hex::decode(h).map_err(|e| Error::InternalError(e.to_string()))?),
+            // A read that fails ends the call: what the BEEF carries is not known.
             None => {
                 let store = crate::r2::BlobStore::new(self.blobs);
-                store
-                    .get("transactions", tx_id, "input_beef", None)
-                    .await
-                    .ok()
-                    .flatten()
+                store.get("transactions", tx_id, "input_beef", None).await?
             }
         };
 
@@ -426,9 +433,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // transaction with its input BEEF where that is judged, else with the
         // stored parents the one-input check below reads; and each companion
         // with its own input BEEF, each time it is named.
-        let own_weight = match (&bundle, input_beef_bytes.as_deref()) {
-            (Some(_), Some(input_beef)) => (raw_tx.len() + input_beef.len()) as u64,
-            _ => self.local_script_weight(user_id, raw_tx).await?,
+        let own_parents = match &bundle {
+            Some(_) => None,
+            None => Some(self.local_parents(user_id, raw_tx).await?),
+        };
+        let own_weight = match &own_parents {
+            Some(parents) => parents.weight,
+            None => (raw_tx.len() + input_beef_bytes.as_deref().map_or(0, <[u8]>::len)) as u64,
         };
         let companions: &[String] = if !args.is_no_send || args.is_send_with {
             &args.send_with
@@ -441,44 +452,80 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             .iter()
             .map(weight_of)
             .fold(own_weight, u64::saturating_add);
-        // A call refused before any script runs is not counted: one the count
-        // asks for by its bytes has its outputs checked here first, as step 8
-        // does. A small call's scripts are read one bundle after another, each
-        // just before it is judged, and the count is asked where those read
-        // are first not ordinary: what refuses the call before that answers it.
+        // A call refused by its output check is not counted: one the count
+        // asks for by its bytes, or by the scripts it runs against its stored
+        // parents, has its outputs checked here first, as step 8 does.
         let mut count = CallCount::of(weight);
-        if heavy_binding(weight).is_some() {
+        let by_bytes = count.due();
+        if by_bytes.is_some() {
             self.signed_output_rows(tx_id, raw_tx, &output_scripts)
                 .await?;
-            self.admit_heavy(count.due()).await?;
+            self.admit_heavy(by_bytes).await?;
         }
-        let judged = match &bundle {
-            Some(bundle) => {
-                count.read(|scripts| bundle.read_into(scripts));
-                self.admit_heavy(count.due()).await?;
-                Some(self.judge_bundle(bundle).await)
+        // What the transaction is judged by is read once. Its scripts are read
+        // from it, and the count asked where they are not ordinary; then the
+        // test of the confiscation form, over the same bytes; then the
+        // judgment: of the bundle here, or, with none, the one-input check
+        // after the writes. Each companion in its turn after it.
+        let own = match (&bundle, &own_parents) {
+            (None, Some(parents)) => Some(self.read_parents(raw_tx, parents).await?),
+            _ => None,
+        };
+        match (&bundle, &own) {
+            (Some(bundle), _) => count.read(|scripts| bundle.read_into(scripts)),
+            (None, Some(ReadParents { coins, .. })) => {
+                // A read that failed runs nothing, and ends the call there.
+                if let Ok(Some(coins)) = coins {
+                    count.read(|scripts| coins.read_into(raw_tx, scripts));
+                }
             }
+            (None, None) => {}
+        }
+        let by_scripts = count.due();
+        if by_scripts.is_some() && bundle.is_none() {
+            self.signed_output_rows(tx_id, raw_tx, &output_scripts)
+                .await?;
+        }
+        self.admit_heavy(by_scripts).await?;
+        // In every mode, before anything is judged, written or sent.
+        let parents = parents_to_ask("processAction", raw_tx, input_beef_bytes.as_deref())?;
+        let (own_coins, tested) = match own {
+            Some(ReadParents { coins, tested }) => (Some(coins), tested),
+            None => (None, Tested::new()),
+        };
+        self.refuse_stored_confiscation(user_id, "processAction", &parents, tested)
+            .await?;
+        let judged = match &bundle {
+            Some(bundle) => Some(self.judge_bundle(bundle).await),
             None => None,
         };
         drop(bundle);
-        let judged_here = judged.is_some();
         let mut not_judged = Vec::new();
         match judged {
             Some(SendJudgment::Refused(e)) => return Err(e),
             Some(SendJudgment::NotJudged(words)) => not_judged.push(words),
             Some(SendJudgment::Taken) | None => {}
         }
+        // The companions' stored parents are asked for once, together.
+        let mut parents = std::collections::BTreeSet::new();
         for sw_txid in companions {
-            let held = self.held_bundle(user_id, sw_txid, weight_of(sw_txid));
+            let held = self.held_companion(user_id, sw_txid, weight_of(sw_txid));
             let Some(held) = held.await? else { continue };
-            count.read(|scripts| held.read_into(scripts));
-            self.admit_heavy(count.due()).await?;
-            match self.judge_bundle(&held).await {
+            if let Some(bundle) = &held.bundle {
+                count.read(|scripts| bundle.read_into(scripts));
+                self.admit_heavy(count.due()).await?;
+            }
+            let input_beef = held.input_beef.as_deref();
+            parents.extend(parents_to_ask("processAction", &held.raw_tx, input_beef)?);
+            let Some(bundle) = &held.bundle else { continue };
+            match self.judge_bundle(bundle).await {
                 SendJudgment::Refused(e) => return Err(e),
                 SendJudgment::NotJudged(words) => not_judged.push(words),
                 SendJudgment::Taken => {}
             }
         }
+        self.refuse_stored_confiscation(user_id, "processAction", &parents, Tested::new())
+            .await?;
         for words in &not_judged {
             worker::console_log!("processAction: not judged, sent: {}", words);
         }
@@ -491,18 +538,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         let output_rows = self
             .signed_output_rows(tx_id, raw_tx, &output_scripts)
             .await?;
-
-        // The coins of the one-input check below, for an action not judged
-        // above: read before the first write, which the count comes before. A
-        // read that failed runs nothing, and ends the call at that check.
-        let own_coins = match judged_here {
-            true => None,
-            false => Some(self.local_coins(user_id, raw_tx, own_weight).await),
-        };
-        if let Some(Ok(Some(coins))) = &own_coins {
-            count.read(|scripts| coins.read_into(raw_tx, scripts));
-            self.admit_heavy(count.due()).await?;
-        }
 
         bench.lap("setup");
 
@@ -979,18 +1014,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(output_rows)
     }
 
-    /// What is judged of the caller's held transaction `txid` as a `sendWith`
-    /// sends it ([`SendJudgment`]): its stored request's bytes and input
-    /// BEEF, made one. `None` when nothing of the caller's is held under `txid`, or
-    /// the request keeps no input BEEF, or the two are more bytes than
-    /// `weighed`, what [`held_weights`](Self::held_weights) answered in this
-    /// call (0: nothing was held then).
-    async fn held_bundle(
+    /// The caller's held transaction `txid` as a `sendWith` sends it: its
+    /// stored request's bytes and input BEEF, and the two made one, to be
+    /// judged ([`SendJudgment`]). `None` when nothing of the caller's is held
+    /// under `txid`. No bundle when the request keeps no input BEEF, or the
+    /// two are more bytes than `weighed`, what
+    /// [`held_weights`](Self::held_weights) answered in this call (0: nothing
+    /// was held then).
+    async fn held_companion(
         &self,
         user_id: i64,
         txid: &str,
         weighed: u64,
-    ) -> Result<Option<SendBundle>> {
+    ) -> Result<Option<Companion>> {
         #[derive(Deserialize)]
         struct Held {
             proven_tx_req_id: f64,
@@ -1021,16 +1057,19 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .await?
             }
         };
-        Ok(match input_beef {
-            Some(input_beef) if (raw_tx.len() + input_beef.len()) as u64 <= weighed => {
-                bundle_to_send(&input_beef, &raw_tx)
-            }
-            _ => None,
-        })
+        let bundle = input_beef
+            .as_ref()
+            .filter(|input_beef| (raw_tx.len() + input_beef.len()) as u64 <= weighed)
+            .and_then(|input_beef| bundle_to_send(input_beef, &raw_tx));
+        Ok(Some(Companion {
+            raw_tx,
+            input_beef,
+            bundle,
+        }))
     }
 
-    /// The bytes [`held_bundle`](Self::held_bundle) reads of each of `txids`
-    /// the caller holds, its stored transaction's and its input BEEF's: the
+    /// The bytes [`held_companion`](Self::held_companion) reads of each of
+    /// `txids` the caller holds, its stored transaction's and its input BEEF's: the
     /// scripts it can run are among them. Lengths alone are read. A txid with
     /// nothing to judge is not in the answer.
     async fn held_weights(
@@ -1082,75 +1121,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         Ok(weights)
     }
 
-    /// What the script check of a client's post result can run of the
-    /// caller's stored transaction `txid`
-    /// ([`local_script_weight`](Self::local_script_weight)), its bytes read
-    /// from the row (`inline`), or from its broadcast request where the row
-    /// keeps them in the bucket. Where only the bucket holds them, the spent
-    /// coins are not known before the object is read: `u64::MAX`, the large
-    /// class. 0: nothing is run.
-    async fn stored_script_weight(
-        &self,
-        user_id: i64,
-        txid: &str,
-        transaction_id: i64,
-        inline: &[u8],
-    ) -> Result<u64> {
-        #[derive(Deserialize)]
-        struct Request {
-            raw_tx: String,
-        }
-        if !inline.is_empty() {
-            return match compute_txid(inline) == txid {
-                true => self.local_script_weight(user_id, inline).await,
-                false => Ok(0),
-            };
-        }
-        let kept = self
-            .stored_len(None, "transactions", transaction_id, "raw_tx")
-            .await?;
-        if kept.is_none() {
-            return Ok(0);
-        }
-        let request: Option<Request> =
-            Query::new("SELECT hex(raw_tx) AS raw_tx FROM proven_tx_reqs WHERE txid = ?")
-                .bind(txid)
-                .fetch_optional(self.db)
-                .await?;
-        match request.and_then(|r| hex::decode(r.raw_tx).ok()) {
-            Some(raw) if compute_txid(&raw) == txid => {
-                self.local_script_weight(user_id, &raw).await
-            }
-            _ => Ok(u64::MAX),
-        }
-    }
-
-    /// The caller's stored transaction `txid` as the script check of a post
-    /// result judges it: its bytes (`inline`, or from the bucket where the
-    /// row keeps none) and the coins it spends
-    /// ([`local_coins`](Self::local_coins)). `None`: no bytes of it are held.
-    async fn stored_to_judge(
-        &self,
-        user_id: i64,
-        txid: &str,
-        transaction_id: i64,
-        inline: &[u8],
-        weighed: u64,
-    ) -> Result<Option<(Vec<u8>, Option<LocalCoins>)>> {
-        let bytes = if inline.is_empty() {
-            crate::r2::BlobStore::new(self.blobs)
-                .get("transactions", transaction_id, "raw_tx", None)
-                .await?
-        } else {
-            Some(inline.to_vec())
-        };
-        let Some(bytes) = bytes.filter(|bytes| compute_txid(bytes) == txid) else {
-            return Ok(None);
-        };
-        let coins = self.local_coins(user_id, &bytes, weighed).await?;
-        Ok(Some((bytes, coins)))
-    }
-
     /// A client's post result is a history hint, never a failure verdict.
     /// Legacy clients carry only a bool; optional notes preserve richer words.
     pub async fn update_transaction_status_after_broadcast(
@@ -1164,8 +1134,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         struct Row {
             transaction_id: f64,
             raw_tx: String,
+            proven: f64,
+            in_request: Option<String>,
         }
-        let row: Option<Row> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx FROM transactions WHERE txid = ? AND user_id = ?")
+        let row: Option<Row> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx, EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = transactions.txid) AS proven, CASE WHEN length(raw_tx) > 0 THEN NULL ELSE (SELECT hex(r.raw_tx) FROM proven_tx_reqs r WHERE r.txid = transactions.txid) END AS in_request FROM transactions WHERE txid = ? AND user_id = ?")
             .bind(txid).bind(user_id).fetch_optional(self.db).await?;
         let Some(row) = row else {
             return Err(Error::NotFound("transaction not found for caller".into()));
@@ -1177,30 +1149,79 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 ));
             }
         }
-        // The count (`StorageD1::admit_heavy`), before the first note: a
-        // result that is no success has the stored transaction's scripts run
-        // below. A small one is read here, with its coins, and judged from
-        // what was read: a read that failed runs nothing, is not counted, and
-        // ends the call at that check.
-        let inline = hex::decode(&row.raw_tx).map_err(|e| Error::InternalError(e.to_string()))?;
+        // The count (`StorageD1::admit_heavy`), before the first note, of a
+        // call that reads the stored transaction: a result that is no success
+        // has its scripts run below, and one with no stored proof is tested
+        // for the confiscation form, whatever the result posted. It is weighed
+        // with its stored parents. Its bytes are its row's, else its
+        // request's; where only the bucket holds them, what it spends is not
+        // known before the object is read: the large class.
+        let decoded = |h: &str| hex::decode(h).map_err(|e| Error::InternalError(e.to_string()));
+        let method = "updateTransactionStatusAfterBroadcast";
         let tx_id = row.transaction_id as i64;
-        let weighed = if success {
+        let tested_here = row.proven == 0.0;
+        let inline = decoded(&row.raw_tx)?;
+        let in_a_row = match inline.is_empty() {
+            true => decoded(row.in_request.as_deref().unwrap_or_default())?,
+            false => inline.clone(),
+        };
+        let is_it = |bytes: &[u8]| compute_txid(bytes) == txid;
+        let mut parents = LocalParents::default();
+        let weighed = if success && !tested_here {
             0
+        } else if in_a_row.is_empty() {
+            u64::MAX
         } else {
-            self.stored_script_weight(user_id, txid, tx_id, &inline)
-                .await?
+            if is_it(&in_a_row) {
+                parents = self.local_parents(user_id, &in_a_row).await?;
+            }
+            parents.weight
         };
         let mut count = CallCount::of(weighed);
-        let mut in_hand = None;
-        if !success && heavy_binding(weighed).is_none() {
-            let stored = self.stored_to_judge(user_id, txid, tx_id, &inline, weighed);
-            let stored = stored.await;
-            if let Ok(Some((bytes, Some(coins)))) = &stored {
-                count.read(|scripts| coins.read_into(bytes, scripts));
+        self.admit_heavy(count.due()).await?;
+        // The bytes judged (none for a success, which runs no script) and
+        // their stored parents, read once, before the ask by the scripts read
+        // from them. A read that failed runs nothing, is not counted, and ends
+        // the call at that check.
+        let object = match (success, inline.is_empty()) {
+            (true, _) => Ok(None),
+            (false, true) => self.stored_raw_tx(tx_id, "").await,
+            (false, false) => Ok(Some(inline)),
+        };
+        let mut own = None;
+        if let Ok(Some(bytes)) = &object {
+            if is_it(bytes) {
+                if in_a_row.is_empty() {
+                    parents = self.local_parents(user_id, bytes).await?;
+                }
+                let read = self.read_parents(bytes, &parents).await?;
+                if let Ok(Some(coins)) = &read.coins {
+                    count.read(|scripts| coins.read_into(bytes, scripts));
+                }
+                own = Some(read);
             }
-            in_hand = Some(stored);
         }
         self.admit_heavy(count.due()).await?;
+        let (coins, tested) = match own {
+            Some(ReadParents { coins, tested }) => (Some(coins), tested),
+            None => (None, Tested::new()),
+        };
+        // The test of the confiscation form, over the same bytes; where none
+        // are in hand, its row's or its request's, else the bucket's.
+        if tested_here {
+            let kept;
+            let bytes = match &object {
+                Ok(Some(bytes)) if is_it(bytes) || in_a_row.is_empty() => bytes,
+                _ if !in_a_row.is_empty() => &in_a_row,
+                _ => {
+                    kept = held_bytes(tx_id, self.stored_raw_tx(tx_id, "").await?)?;
+                    &kept
+                }
+            };
+            let parents = parents_to_ask(method, bytes, None)?;
+            self.refuse_stored_confiscation(user_id, method, &parents, tested)
+                .await?;
+        }
         for note in notes {
             let mut note = note.clone();
             note.as_object_mut()
@@ -1217,24 +1238,12 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
         .await?;
         if !success {
-            let stored = match in_hand {
-                Some(read) => read?,
-                None => {
-                    self.stored_to_judge(user_id, txid, tx_id, &inline, weighed)
-                        .await?
-                }
-            };
-            if let Some((bytes, coins)) = stored {
+            if let (Some(bytes), Some(coins)) = (object?, coins) {
                 if let Some(ScriptRefusal::Fails(reason)) =
-                    self.local_script_refusal(&bytes, coins).await
+                    self.local_script_refusal(&bytes, coins?).await
                 {
-                    self.fail_local_script(
-                        user_id,
-                        txid,
-                        &reason,
-                        "updateTransactionStatusAfterBroadcast",
-                    )
-                    .await?;
+                    self.fail_local_script(user_id, txid, &reason, method)
+                        .await?;
                 }
             }
             return Ok(());
