@@ -16,6 +16,12 @@ are named by their program and their date, and the manifest then read 0.1.0.
   together. A unit is an opcode reached, a byte hashed, a byte a signature
   check reads or a byte written to a stack. A run past either is not judged
   (`ERR_NOT_JUDGED`, cause `workBudget` or `memoryBudget`).
+- A confiscation transaction spent before its time, 1,000 blocks, is refused
+  (`ERR_SPEND_REFUSED`): inline and at rest, and an action that spends one is
+  not sent. With no chain tip held, a payment that spends one is not judged
+  (`needsTip`). A payment that carries a confiscation transaction it does not
+  prove is not judged (`other`), whatever that transaction's scripts say, and
+  an action that is one is sent without a judgment.
 
 ## 0.8.11+p3, 2026-12-28
 
