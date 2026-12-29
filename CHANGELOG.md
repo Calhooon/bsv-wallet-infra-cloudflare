@@ -24,6 +24,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
   an action that is one is sent without a judgment.
 - A proof from a block explorer whose place lies outside its tree is no
   proof: the next provider is asked.
+- The sign-in door reads a request's shape and signature before its session. A
+  nonce that is not base64 of at most 64 bytes, or a handshake over 1 MiB, is
+  400 `ERR_AUTH_MALFORMED`. A request whose signature does not verify is 401
+  `ERR_INVALID_AUTH`, whatever session it names; one that verifies and names no
+  live session is 401 `ERR_SESSION_NOT_FOUND`, as before.
 
 ## 0.8.11+p3, 2026-12-28
 
