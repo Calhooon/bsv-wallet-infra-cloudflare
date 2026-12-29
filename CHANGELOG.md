@@ -4,6 +4,21 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11+p8, 2026-12-29
+
+- `RECEIVED_RECOVERY` (`off`, `dry`, `on`; off when absent) runs a one-time
+  look at received rows that read failed, after the monitor's scheduled run. A
+  row whose proof this server has checked against its own headers, 100 blocks
+  deep or more, is completed; its outputs are offered once and its record
+  carries the label `recovered by its proof`. Any other row is left as it is.
+  The look writes a record for every row, and `dry` writes the records alone.
+- The look judges every output of a row before it completes it, and writes only
+  what it judged. It recovers a row only where every output it would offer is
+  held by the row's own write, and where every received one has the sender's
+  key, the derivation prefix and the derivation suffix. A row with no answer is
+  asked three times, twelve hours apart.
+- With the setting absent nothing of the look runs.
+
 ## 0.8.11+p7, 2026-12-29
 
 - A `true` result posted by `updateTransactionStatusAfterBroadcast` is not

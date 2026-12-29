@@ -28,6 +28,7 @@ use crate::services::chaintracker::HeaderService;
 use crate::services::{BroadcastService, ProofService, SpentStatus};
 
 pub mod deep_reorg;
+pub mod received_recovery;
 
 // NOTE: the old `MAX_PROOF_ATTEMPTS = 12 → invalid` predicate lived here. Its
 // comment claimed reference alignment ("Go default is 10 attempts") — that

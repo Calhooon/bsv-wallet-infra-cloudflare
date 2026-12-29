@@ -86,6 +86,35 @@ fn build_monitor_headers(env: &Env) -> crate::services::chaintracker::HeaderProv
     )
 }
 
+/// The one-time look at received rows that read `failed`
+/// (`monitor::received_recovery`), after a scheduled monitor run: nothing
+/// unless `RECEIVED_RECOVERY` is `dry` or `on`. It asks the header service at
+/// `CHAINTRACKS_URL` and none behind it; with none set it does not run.
+async fn received_recovery(
+    env: &Env,
+    db: &D1Database,
+    blobs: &Bucket,
+    provider: &crate::services::selected::SelectedProvider,
+) {
+    use monitor::received_recovery::{run, Mode, SETTING};
+    let var = |name: &str| env.var(name).ok().map(|v| v.to_string());
+    let (mode, said) = Mode::from_setting(var(SETTING).as_deref());
+    if let Some(line) = said {
+        console_log!("{}", line);
+    }
+    if mode == Mode::Off {
+        return;
+    }
+    let Some(url) = var("CHAINTRACKS_URL").filter(|u| !u.is_empty()) else {
+        console_log!("{} is set and CHAINTRACKS_URL is not: nothing run", SETTING);
+        return;
+    };
+    let headers = crate::services::chaintracker::ChainTracksProvider::new(url);
+    if let Err(e) = run(db, blobs, provider, &headers, mode).await {
+        console_error!("{}: {}", SETTING, e);
+    }
+}
+
 /// `?key=` must equal MONITOR_TRIGGER_KEY (secret or var); unset key ⇒ always refused.
 fn monitor_key_ok(env: &Env, url: &Url) -> bool {
     let provided = url
@@ -754,6 +783,7 @@ pub async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) 
     };
     let headers = build_monitor_headers(&env);
     let result = monitor::run_monitor(&db, &blobs, &provider, &provider, &headers).await;
+    received_recovery(&env, &db, &blobs, &provider).await;
 
     console_log!(
         "Monitor: {} sent, {} send errors, {} proofs found, {} checked, {} abandoned failed, {} status synced, {} beef compacted, {} unfail recovered, {} purged, {} nosend found, reorg={} depth={} reverified={}, deep_sweep {}/{}/{} checked/mismatched/repaired, {} errors",

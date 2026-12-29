@@ -234,6 +234,34 @@ reads
 `ARCADE_URL`, `WOC_API_KEY`, `ARCADE_CALLBACK_TOKEN`, `MONITOR_TRIGGER_KEY` and
 `SERVER_PRIVATE_KEY` when they are set as secrets.
 
+`RECEIVED_RECOVERY` is an optional variable: `off`, `dry` or `on`, and `off`
+when it is absent or any other word, which is logged. Off, nothing of what
+follows runs. Set to `on`, each scheduled run of the monitor (not `POST
+/monitor/run`) is followed by a look at up to nineteen transactions whose
+received rows read failed. It asks for the proof, checks it against the header
+service, 100 blocks deep or more, checks every stored output of those rows
+against the transaction's bytes, and asks a second source that none that is
+offered, or would be, is spent. A row that passes is completed, its outputs are
+offered once, the coins its transaction spends are marked spent, and it carries
+the label `recovered by its proof`, which `listActions` finds; the sender's own
+failed row of the same transaction, where this server holds it, is completed
+with it. Any other row is left as it is, and so is one that was written between
+the look and its batch. A row is left, and closed at its first look, where a
+received output lacks the sender's key, the derivation prefix or the derivation
+suffix (`lacksSigningData`, with the output and the columns it lacks), and where
+an output the look would offer was last written by another write than its own
+row's, the one that made it or the one that failed the row
+(`heldByAnotherWrite`, with the output). Every row gets a record in
+`monitor_events` (`received_recovery`) with its verdict, written in the same
+batch as the row. A row with no answer, or whose batch failed, is looked at
+three times, twelve hours apart, and then closed by name; one that another road
+took out of failed is closed as `noLongerFailed`. The last run writes
+`received_recovery_end` with the sums of the records. Set to `dry`, it makes the
+same checks and writes the records alone (`received_recovery_dry`,
+`received_recovery_dry_end`). A look that is over is not started again. The
+witness is
+[tests/worker_received_recovery.mjs](tests/worker_received_recovery.mjs).
+
 The JSON-RPC `migrate` writes nothing: it answers the stored chain, as the
 reference ignores it. The operator initializes the `settings` row once, after
 the migrations, with the server's identity key:
