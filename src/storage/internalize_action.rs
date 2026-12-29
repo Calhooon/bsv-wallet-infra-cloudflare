@@ -121,10 +121,13 @@ const COMPENSATE_FAIL_TX_SQL: &str = "UPDATE transactions SET status = 'failed',
 
 /// The outputs of that row, and only while the row reads `failed`.
 /// Binds: updated_at, transaction_id, user_id.
-const COMPENSATE_ZERO_OUTPUTS_SQL: &str = "UPDATE outputs SET spendable = 0, updated_at = ? \
+const COMPENSATE_ZERO_OUTPUTS_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 0, updated_at = ? \
      WHERE transaction_id = ? AND user_id = ? \
        AND EXISTS (SELECT 1 FROM transactions t \
-             WHERE t.transaction_id = outputs.transaction_id AND t.status = 'failed')";
+             WHERE t.transaction_id = outputs.transaction_id AND t.status = 'failed') AND ",
+    crate::monitor::by_proof::taken_back!()
+);
 
 /// The canary's request for a refused txid, when none stands (review H2c).
 /// Binds: txid, raw_tx, created_at, updated_at, txid.
@@ -132,6 +135,24 @@ const COMPENSATE_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
         txid, status, attempts, history, notify, notified, raw_tx, input_beef, created_at, updated_at \
      ) SELECT ?, 'invalid', 0, '{}', '{}', 0, ?, NULL, ?, ? \
        WHERE NOT EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid = ?)";
+
+/// The request of a `failed` row presented again with a proof: put where the
+/// monitor's recovery reads it (`unfail`), written there when none stands. A
+/// request in any other state than refused is left as it is. One marked
+/// `doubleSpend` with no outcome recorded keeps it as its refusal's outcome,
+/// which is what the refusal's detail then reads.
+/// Binds: txid, raw_tx, created_at, updated_at.
+const LOOK_AGAIN_SQL: &str = "INSERT INTO proven_tx_reqs ( \
+        txid, status, attempts, history, notify, notified, raw_tx, input_beef, created_at, updated_at \
+     ) VALUES (?, 'unfail', 0, '{}', '{}', 0, ?, NULL, ?, ?) \
+     ON CONFLICT(txid) DO UPDATE SET status = 'unfail', updated_at = excluded.updated_at, \
+        history = CASE WHEN status = 'doubleSpend' AND json_valid(history) \
+             THEN CASE WHEN json_type(history) = 'object' \
+                       AND json_extract(history, '$.refusal.outcome') IS NULL \
+                  THEN json_set(history, '$.refusal', json_object('outcome', 'doubleSpend')) \
+                  ELSE history END \
+             ELSE history END \
+       WHERE status IN ('invalid', 'doubleSpend')";
 
 /// A refusal held on the request for its txid: the refusal's words, kept
 /// under the history's own `refusalHeld` key (the notes, which keep the
@@ -984,8 +1005,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         if let Some(ref etx) = existing_tx {
             match validate_merge_status(&etx.status) {
                 // The caller's own row failed: its transaction was refused.
+                // A proof in the bundle is a reason for the monitor to look;
+                // the answer is the same with it and without it.
                 Err(_) if matches!(etx.status, TransactionStatus::Failed) => {
-                    return Err(self.tx_refused(&txid).await);
+                    let refused = self.tx_refused(&txid).await;
+                    if has_proof {
+                        self.ask_the_monitor_to_look(&txid, &raw_tx).await;
+                    }
+                    return Err(refused);
                 }
                 other => other?,
             }
@@ -2358,6 +2385,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             row.as_ref().and_then(|r| r.outcome.as_deref()),
         );
         tx_refused_error(txid, member)
+    }
+
+    /// Has the monitor's recovery ask for the proof of `txid`
+    /// (`LOOK_AGAIN_SQL`). It credits, offers and completes nothing; an error
+    /// is logged, never answered.
+    async fn ask_the_monitor_to_look(&self, txid: &str, raw_tx: &[u8]) {
+        let now = Utc::now();
+        if let Err(e) = Query::new(LOOK_AGAIN_SQL)
+            .bind(txid)
+            .bind(raw_tx)
+            .bind(now)
+            .bind(now)
+            .execute(self.db)
+            .await
+        {
+            worker::console_error!("internalize: {} not put to the monitor: {}", txid, e);
+        }
     }
 
     async fn compensate_rejected_internalize(
@@ -4935,6 +4979,104 @@ mod tests {
         assert_eq!(c["previous"], "attempted");
         assert_eq!(c["refusal"]["secondSource"], "unknown");
         assert_eq!(c["refusal"]["outcome"], "invalidTx");
+    }
+
+    /// A failed row presented again with a proof: its request is put to the
+    /// monitor's recovery, written where none stands; one in any other state
+    /// is left as it is, and nothing else is written.
+    #[test]
+    fn a_proof_presented_again_puts_the_request_to_the_monitor_and_nothing_else() {
+        let look = |conn: &rusqlite::Connection| {
+            conn.execute(LOOK_AGAIN_SQL, rusqlite::params!["t", X_RAW, "tn", "tn"])
+                .unwrap()
+        };
+        const X_RAW: [u8; 1] = [7];
+        let conn = one_db();
+        assert_eq!(look(&conn), 1);
+        let read = |conn: &rusqlite::Connection| -> (String, Vec<u8>, String) {
+            conn.query_row(
+                "SELECT status, raw_tx, history FROM proven_tx_reqs WHERE txid = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(&conn), ("unfail".into(), vec![7], "{}".into()));
+        for (status, after) in [
+            ("invalid", "unfail"),
+            ("doubleSpend", "unfail"),
+            ("unfail", "unfail"),
+            ("unmined", "unmined"),
+            ("unsent", "unsent"),
+            ("completed", "completed"),
+        ] {
+            conn.execute(
+                "UPDATE proven_tx_reqs SET status = ?, raw_tx = X'09', history = 'kept'",
+                [status],
+            )
+            .unwrap();
+            assert_eq!(look(&conn), usize::from(status != after), "{status}");
+            assert_eq!(read(&conn), (after.into(), vec![9], "kept".into()));
+        }
+    }
+
+    /// A request marked `doubleSpend` with no outcome recorded keeps the word
+    /// its refusal is told by; a recorded one stands.
+    #[test]
+    fn a_double_spend_presented_again_keeps_its_refusal_s_word() {
+        for (history, member) in [
+            ("{}", "doubleSpend"),
+            (r#"{"notes":[1]}"#, "doubleSpend"),
+            (r#"{"refusal":{"outcome":"aborted"}}"#, "aborted"),
+        ] {
+            let conn = one_db();
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, raw_tx, history) VALUES ('t', 'doubleSpend', X'00', ?)",
+                [history],
+            )
+            .unwrap();
+            for _ in 0..2 {
+                conn.execute(LOOK_AGAIN_SQL, rusqlite::params!["t", [0u8], "tn", "tn"])
+                    .unwrap();
+                let (status, outcome): (String, Option<String>) = conn
+                    .query_row(REFUSAL_OF_REQ_SQL, ["t"], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap();
+                assert_eq!(status, "unfail");
+                assert_eq!(refusal_member(Some(&status), outcome.as_deref()), member);
+            }
+        }
+    }
+
+    /// The compensation stamps the row and what it takes back alike, and
+    /// leaves the stamp of an output another write holds.
+    #[test]
+    fn a_refused_payment_s_outputs_carry_its_row_s_stamp() {
+        let conn = held_classes_db(1);
+        conn.execute("DELETE FROM outputs", []).unwrap();
+        for vout in 0..2 {
+            conn.execute(
+                INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
+                rusqlite::params![1, 1, 10, "aa", vout, 1, 1, 0, "p", "s", "02cc", "t1", "t1"],
+            )
+            .unwrap();
+        }
+        conn.execute("UPDATE outputs SET updated_at = 't2' WHERE vout = 1", [])
+            .unwrap();
+        conn.execute("UPDATE transactions SET status = 'failed'", [])
+            .unwrap();
+        assert_eq!(
+            conn.execute(COMPENSATE_ZERO_OUTPUTS_SQL, rusqlite::params!["t3", 1, 1])
+                .unwrap(),
+            1
+        );
+        let stamps: String = conn
+            .query_row(
+                "SELECT group_concat(updated_at) FROM (SELECT updated_at FROM outputs ORDER BY vout)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamps, "t3,t2");
     }
 
     // =========================================================================

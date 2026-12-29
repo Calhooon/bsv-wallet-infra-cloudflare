@@ -1015,7 +1015,8 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         batch.add(&format!("UPDATE outputs SET spendable = 1, spent_by = NULL, spending_description = NULL, updated_at = ? WHERE spent_by IN ({IDS}) AND basket_id IS NOT NULL"), vec![QVal::Text(now.clone()), QVal::Text(txid.into()), QVal::Int(user_id)])?;
         batch.add(
             &format!(
-                "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id IN ({IDS})"
+                "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id IN ({IDS}) AND {}",
+                crate::monitor::by_proof::taken_back!()
             ),
             vec![
                 QVal::Text(now.clone()),

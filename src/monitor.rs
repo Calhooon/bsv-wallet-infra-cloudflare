@@ -27,7 +27,9 @@ use crate::d1::{QVal, Query};
 use crate::services::chaintracker::HeaderService;
 use crate::services::{BroadcastService, ProofService, SpentStatus};
 
+pub mod by_proof;
 pub mod deep_reorg;
+pub mod received_recovery;
 
 // NOTE: the old `MAX_PROOF_ATTEMPTS = 12 → invalid` predicate lived here. Its
 // comment claimed reference alignment ("Go default is 10 attempts") — that
@@ -288,9 +290,11 @@ pub(crate) const FAIL_RELEASE_INPUTS_SQL: &str =
 /// will never exist on-chain — force spendable=0 so the coin selector can
 /// never pick a phantom (Go `MarkCreatedOutputsAsNotSpendable`).
 /// Binds: (updated_at, txid).
-pub(crate) const FAIL_DERECOGNIZE_CREATED_SQL: &str =
+pub(crate) const FAIL_DERECOGNIZE_CREATED_SQL: &str = concat!(
     "UPDATE outputs SET spendable = 0, updated_at = ? \
-     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?)";
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) AND ",
+    by_proof::taken_back!()
+);
 
 /// Row type for COUNT(*) queries.
 #[derive(Debug, Deserialize)]
@@ -1599,6 +1603,14 @@ pub(crate) async fn store_proof_result<H: HeaderService>(
         )
         .map_err(|e| Error::from(e.to_string()))?;
 
+    // A row that reads `failed`: its held outputs are offered and it is
+    // labelled, before the write that completes it.
+    for (sql, binds) in by_proof::before_completion(&now, txid) {
+        batch
+            .add(sql, binds)
+            .map_err(|e| Error::from(e.to_string()))?;
+    }
+
     batch
         .add(
             "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
@@ -1636,6 +1648,13 @@ pub(crate) async fn store_proof_result<H: HeaderService>(
                     QVal::Text(txid.to_string()),
                 ],
             )
+            .map_err(|e| Error::from(e.to_string()))?;
+    }
+    // And those of them that are held: marked too, so that no repair of
+    // their own row offers them.
+    for (sql, binds) in by_proof::input_marks(&now, txid, raw_tx_hex) {
+        batch
+            .add(sql, binds)
             .map_err(|e| Error::from(e.to_string()))?;
     }
 
@@ -1853,8 +1872,9 @@ const REVIEW_FREE_INPUTS_SQL: &str = concat!(
 /// The outputs a refused transaction made, no longer offered.
 /// Binds: updated_at, transaction_id.
 const REVIEW_ZERO_OUTPUTS_SQL: &str = concat!(
-    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? \
-       AND EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND ",
+    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND ",
+    by_proof::taken_back!(),
+    " AND EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND ",
     review_still_refused!(),
     ")"
 );
@@ -1868,6 +1888,8 @@ const REVIEW_FAIL_TX_SQL: &str = concat!(
 pub async fn review_status(db: &D1Database) -> Result<u32> {
     let now = Utc::now().to_rfc3339();
     let mut count = 0u32;
+    // The first row whose repair failed: answered once every row had its turn.
+    let mut failed_repair: Option<Error> = None;
 
     // Safety net: link proven_tx_id on transactions where a matching proven_txs
     // record exists but the link was lost (D1 batch partial failure, migration, etc).
@@ -1891,18 +1913,18 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
             continue;
         }
 
-        Query::new(
-            "UPDATE transactions SET proven_tx_id = ?, status = 'completed', updated_at = ? WHERE transaction_id = ?",
-        )
-        .bind(pt_id)
-        .bind(now.as_str())
-        .bind(tx_id)
-        .execute(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
+        let txid_str = row.txid.as_deref().unwrap_or("?");
+        match by_proof::repair_link(db, &now, tx_id, pt_id, txid_str).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                console_error!("link repair: row {}: {}", tx_id, e);
+                failed_repair.get_or_insert(Error::from(e.to_string()));
+                continue;
+            }
+        }
 
         count += 1;
-        let txid_str = row.txid.as_deref().unwrap_or("?");
         console_log!(
             "Orphan linked: tx_id={} proven_tx_id={} txid={}",
             tx_id,
@@ -1918,7 +1940,8 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
          JOIN transactions t ON t.txid = ptr.txid \
          WHERE ptr.status = 'completed' \
          AND (t.status != 'completed' OR t.proven_tx_id IS NULL) \
-         AND ptr.proven_tx_id IS NOT NULL",
+         AND ptr.proven_tx_id IS NOT NULL \
+         LIMIT 100",
     )
     .fetch_all(db)
     .await
@@ -1931,18 +1954,18 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
             continue;
         }
 
-        Query::new(
-            "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE transaction_id = ?",
-        )
-        .bind(pt_id)
-        .bind(now.as_str())
-        .bind(tx_id)
-        .execute(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
+        let txid_str = row.txid.as_deref().unwrap_or("?");
+        match by_proof::repair_link(db, &now, tx_id, pt_id, txid_str).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                console_error!("link repair: row {}: {}", tx_id, e);
+                failed_repair.get_or_insert(Error::from(e.to_string()));
+                continue;
+            }
+        }
 
         count += 1;
-        let txid_str = row.txid.as_deref().unwrap_or("?");
         console_log!(
             "Status+link synced: tx_id={} proven_tx_id={} txid={}",
             tx_id,
@@ -2004,7 +2027,10 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
         );
     }
 
-    Ok(count)
+    match failed_repair {
+        Some(e) => Err(e),
+        None => Ok(count),
+    }
 }
 
 // =============================================================================
@@ -2226,7 +2252,10 @@ const UNFAIL_PAGE_SQL: &str = "SELECT proven_tx_req_id, txid, attempts \
      LIMIT 100";
 
 /// The refused requests a pass asks the chain about again (the notes in
-/// `unfail_transactions` say which and how often).
+/// `unfail_transactions` say which and how often). A request made in the last
+/// thirty days comes first. An older one is asked from what the page has left,
+/// the longest unasked first; one that is kept because a received row of its
+/// transaction reads `failed`, once in thirty days.
 const REFUSED_PAGE_SQL: &str = "SELECT DISTINCT r.proven_tx_req_id, r.txid, r.attempts \
      FROM proven_tx_reqs r \
      LEFT JOIN transactions t ON t.txid = r.txid \
@@ -2234,7 +2263,11 @@ const REFUSED_PAGE_SQL: &str = "SELECT DISTINCT r.proven_tx_req_id, r.txid, r.at
        AND (t.status = 'failed' OR r.status = 'doubleSpend') \
        AND datetime(r.updated_at) < datetime('now', '-1 hour') \
        AND (r.attempts < 24 OR datetime(r.updated_at) < datetime('now', '-1 day')) \
-     ORDER BY r.updated_at ASC \
+       AND (datetime(r.created_at) >= datetime('now', '-30 days') \
+            OR datetime(r.updated_at) < datetime('now', '-30 days') \
+            OR NOT EXISTS (SELECT 1 FROM transactions k \
+                 WHERE k.txid = r.txid AND k.is_outgoing = 0 AND k.status = 'failed')) \
+     ORDER BY datetime(r.created_at) >= datetime('now', '-30 days') DESC, r.updated_at ASC \
      LIMIT 20";
 
 /// Recover transactions incorrectly marked as failed.
@@ -2404,7 +2437,9 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
     //    (TS TaskReviewDoubleSpends parity);
     //  * backoff: hourly for the first 24 checks, daily after (attempts
     //    counts canary re-stamps) — keeps eternally-dead rows from burning
-    //    WoC budget forever while never abandoning them.
+    //    WoC budget forever while never abandoning them;
+    //  * a kept request older than thirty days is asked once in thirty days,
+    //    after the younger ones (`REFUSED_PAGE_SQL`).
     let retry_rows: Vec<PageRow> = Query::new(REFUSED_PAGE_SQL)
         .fetch_all(db)
         .await
@@ -2490,6 +2525,10 @@ async fn unfail_transactions<P: ProofService, H: HeaderService>(
                     let _ = batch.add(
                         "UPDATE proven_tx_reqs SET status = 'unmined', attempts = 0, updated_at = ? WHERE proven_tx_req_id = ?",
                         vec![QVal::Text(now.clone()), QVal::Int(req_id)],
+                    );
+                    let _ = batch.add(
+                        by_proof::OFFER_RECOVERED_SQL,
+                        vec![QVal::Text(now.clone()), QVal::Text(txid.clone())],
                     );
                     let _ = batch.add(
                         "UPDATE transactions SET status = 'unproven', updated_at = ? WHERE txid = ? AND status = 'failed'",
@@ -2607,6 +2646,45 @@ async fn remark_inputs_spent(db: &D1Database, txid: &str, raw_tx_hex: &Option<St
     }
 }
 
+/// The `monitor_events` row of a coin the recovery withdraws because a second
+/// source calls it spent (event `coin_withdrawn`), one for each output row
+/// withdrawn. Binds: spending txid, txid, vout.
+const WITHDRAWN_EVENT_SQL: &str =
+    "INSERT INTO monitor_events (event, details, created_at, updated_at) \
+     SELECT 'coin_withdrawn', json_object('outputId', output_id, 'userId', user_id, \
+              'txid', txid, 'vout', vout, 'satoshis', satoshis, 'spendingTxid', ?), \
+            CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
+     FROM outputs \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+       AND vout = ? AND +spendable = 1 AND spent_by IS NULL";
+
+/// The withdrawal itself. Binds: updated_at, txid, vout.
+const WITHDRAW_COIN_SQL: &str = "UPDATE outputs SET spendable = 0, updated_at = ? \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+       AND vout = ? AND spent_by IS NULL";
+
+/// The outputs of a recovered transaction whose spend a second source is asked
+/// about, each index once. Binds: txid.
+const OFFERED_VOUTS_SQL: &str = "SELECT DISTINCT vout FROM outputs \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+       AND +spendable = 1 AND spent_by IS NULL \
+       AND (change = 1 OR custom_instructions IS NOT NULL OR purpose = 'receive')";
+
+/// A coin withdrawn on a second source's word, and its record.
+fn withdraw_writes(now: &str, txid: &str, vout: i64, spending_txid: &str) -> Vec<by_proof::Write> {
+    let text = |s: &str| QVal::Text(s.to_string());
+    vec![
+        (
+            WITHDRAWN_EVENT_SQL,
+            vec![text(spending_txid), text(txid), QVal::Int(vout)],
+        ),
+        (
+            WITHDRAW_COIN_SQL,
+            vec![text(now), text(txid), QVal::Int(vout)],
+        ),
+    ]
+}
+
 /// Store a proof for an unfailed transaction: insert proven_tx, update proven_tx_req
 /// and transaction to 'completed', and re-enable spendable on outputs.
 ///
@@ -2692,6 +2770,14 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
         )
         .map_err(|e| Error::from(e.to_string()))?;
 
+    // A row that reads `failed`: its held outputs are offered and it is
+    // labelled, before the write that completes it.
+    for (sql, binds) in by_proof::before_completion(&now, txid) {
+        batch
+            .add(sql, binds)
+            .map_err(|e| Error::from(e.to_string()))?;
+    }
+
     batch
         .add(
             "UPDATE transactions SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE txid = ?",
@@ -2732,14 +2818,11 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
     struct VoutRow {
         vout: Option<f64>,
     }
-    let vouts: Vec<VoutRow> = Query::new(
-        "SELECT vout FROM outputs WHERE txid = ? AND spendable = 1 AND spent_by IS NULL \
-           AND (change = 1 OR custom_instructions IS NOT NULL)",
-    )
-    .bind(txid)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
+    let vouts: Vec<VoutRow> = Query::new(OFFERED_VOUTS_SQL)
+        .bind(txid)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
     for v in vouts {
         let vout = v.vout.unwrap_or(-1.0) as i64;
         if vout < 0 {
@@ -2754,14 +2837,15 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
                 vout,
                 &spending_txid[..8.min(spending_txid.len())]
             );
-            let _ = Query::new(
-                "UPDATE outputs SET spendable = 0, updated_at = ? WHERE txid = ? AND vout = ? AND spent_by IS NULL",
-            )
-            .bind(now.as_str())
-            .bind(txid)
-            .bind(vout)
-            .execute(db)
-            .await;
+            let mut batch = BatchCollector::new(db);
+            for (sql, binds) in withdraw_writes(&now, txid, vout, &spending_txid) {
+                batch
+                    .add(sql, binds)
+                    .map_err(|e| Error::from(e.to_string()))?;
+            }
+            if let Err(e) = batch.execute().await {
+                console_error!("unfail isUtxo: {}:{} not marked: {}", txid, vout, e);
+            }
         }
     }
 
@@ -2870,12 +2954,40 @@ async fn check_no_sends<P: ProofService, H: HeaderService>(
 // Task 6: Purge old transient data
 // =============================================================================
 
+/// Whether no received row of a request's transaction reads `failed`: a request
+/// one still needs is kept.
+macro_rules! no_failed_receipt {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM transactions t \
+           WHERE t.txid = proven_tx_reqs.txid AND t.is_outgoing = 0 AND t.status = 'failed')"
+    };
+}
+
+/// The completed requests of the purge. Binds: the age.
+const PURGE_COMPLETED_REQS_SQL: &str = concat!(
+    "DELETE FROM proven_tx_reqs \
+     WHERE status = 'completed' \
+     AND proven_tx_id IS NOT NULL \
+     AND datetime(updated_at) < datetime('now', ?) AND ",
+    no_failed_receipt!()
+);
+
+/// The refused requests of the purge. Binds: the age.
+const PURGE_REFUSED_REQS_SQL: &str = concat!(
+    "DELETE FROM proven_tx_reqs \
+     WHERE status IN ('invalid', 'doubleSpend') \
+     AND datetime(updated_at) < datetime('now', ?) AND ",
+    no_failed_receipt!()
+);
+
 /// Purge old transient data to prevent unbounded D1 growth (TS reference pattern).
 ///
 /// Three operations controlled by PurgeParams flags:
 /// 1. DELETE completed proven_tx_reqs older than max_age_days (proof in proven_txs)
 /// 2. Clear raw_tx/input_beef on completed transactions older than max_age_days
 /// 3. Delete failed (invalid/doubleSpend) proven_tx_reqs older than max_age_days
+///
+/// A request is not deleted while a received row with its txid reads `failed`.
 pub async fn purge_data(
     db: &D1Database,
     params: &crate::types::PurgeParams,
@@ -2889,16 +3001,11 @@ pub async fn purge_data(
     // The proof is stored in proven_txs; the request row is disposable.
     // TS uses DELETE (not UPDATE SET NULL) because raw_tx is NOT NULL.
     if params.purge_completed {
-        let meta = Query::new(
-            "DELETE FROM proven_tx_reqs \
-             WHERE status = 'completed' \
-             AND proven_tx_id IS NOT NULL \
-             AND datetime(updated_at) < datetime('now', ?)",
-        )
-        .bind(age_modifier.as_str())
-        .execute(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
+        let meta = Query::new(PURGE_COMPLETED_REQS_SQL)
+            .bind(age_modifier.as_str())
+            .execute(db)
+            .await
+            .map_err(|e| Error::from(e.to_string()))?;
 
         let deleted = meta.changes as u32;
         total_count += deleted;
@@ -2931,15 +3038,11 @@ pub async fn purge_data(
 
     // 2. Delete old failed proven_tx_reqs
     if params.purge_failed {
-        let meta = Query::new(
-            "DELETE FROM proven_tx_reqs \
-             WHERE status IN ('invalid', 'doubleSpend') \
-             AND datetime(updated_at) < datetime('now', ?)",
-        )
-        .bind(age_modifier.as_str())
-        .execute(db)
-        .await
-        .map_err(|e| Error::from(e.to_string()))?;
+        let meta = Query::new(PURGE_REFUSED_REQS_SQL)
+            .bind(age_modifier.as_str())
+            .execute(db)
+            .await
+            .map_err(|e| Error::from(e.to_string()))?;
 
         let deleted = meta.changes as u32;
         total_count += deleted;
