@@ -47,23 +47,25 @@ use bsv_sdk::transaction::{AsyncStreamVerifier, InputRules, WorkBudget};
 
 use crate::services::chaintracker::{HeaderService, TipHeaders, MEDIAN_SPAN};
 
-/// The stack-memory budget of a payment's scripts, in bytes per input, on
-/// the interpreter's own count: one budget over the main and the alt stack,
-/// each element's bytes plus a fixed per-element overhead, every growth
-/// charged before it happens. This server's figure for both payment doors:
-/// a sixteenth of a 128 MB isolate's ceiling. A run that would
-/// pass it is not judged, and the payment is refused as not judged.
-pub const SCRIPT_MEMORY_BUDGET: usize = 8_000_000;
+/// The memory budget of a payment's scripts, in bytes per input, on the
+/// interpreter's own count: one budget over all a run holds at once (both
+/// stacks, each element's bytes plus a fixed per-element overhead, a step's
+/// working memory and the scripts' own headers), every growth charged
+/// before it happens. This server's figure for both payment doors: the
+/// library's own figure where none is named, a quarter of a 128 MB
+/// isolate's ceiling. A run that would pass it is not judged, and the
+/// payment is refused as not judged.
+pub const SCRIPT_MEMORY_BUDGET: usize = 32_000_000;
 
 /// The work figure, in the library's units (`Spend::work_spent`: one per
 /// opcode reached, plus each byte fed to a hash, plus each byte a signature
-/// check reads): 2^31 units. It is a figure of this stack's, not a constant
-/// of the node's: it is anchored on the node's own bound for validating a
-/// non-standard transaction. It holds at the doors for one input and for one
-/// transaction's total alike, so it is one figure, named once and used for
-/// both bounds of
+/// check reads, plus each byte written to a stack): 2^32 units. It is a
+/// figure of this stack's, not a constant of the node's: a byte copied and
+/// then hashed is two units, so it holds 2^31 bytes of both. It holds at
+/// the doors for one input and for one transaction's total alike, so it is
+/// one figure, named once and used for both bounds of
 /// [`SCRIPT_WORK_BUDGET`]: the two cannot drift apart.
-pub const SCRIPT_WORK_FIGURE: u64 = 1 << 31;
+pub const SCRIPT_WORK_FIGURE: u64 = 1 << 32;
 
 /// The work budget of a payment's scripts: the library's own type, with
 /// [`SCRIPT_WORK_FIGURE`] for each input (stopped as it runs) and for each

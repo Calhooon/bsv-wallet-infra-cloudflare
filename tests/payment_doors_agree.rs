@@ -11,7 +11,7 @@
 //!   `ChainParams::word_for_input(Word::Standard, tip + 1, source height)`
 //!   (the latest era the parameters know with no tip), each input of every
 //!   unproven transaction judged under it by the library's one-input door,
-//!   at this server's budgets (8,000,000 bytes of stack; the stack's 2^31
+//!   at this server's budgets (32,000,000 bytes of memory; the stack's 2^32
 //!   units of work per input and for each unproven transaction's total,
 //!   charged by the library's `WorkBudget`), a spend or a coin from before
 //!   Genesis and a run past
@@ -67,12 +67,11 @@ const CHRONICLE: u32 = 943_816;
 const NOW: u32 = 950_000;
 const SATS: u64 = 10_000;
 const MTP: u32 = 1_700_000_000;
-/// This server's stack-memory figure for both payment doors.
-const MEMORY_BUDGET: usize = 8_000_000;
-/// The stack's work figure: 2^31 units an input, and the same figure for an
-/// unproven transaction's total, anchored on the node's own bound for
-/// validating a non-standard transaction.
-const STACK_WORK: u64 = 1 << 31;
+/// This server's memory figure for both payment doors.
+const MEMORY_BUDGET: usize = 32_000_000;
+/// The stack's work figure: 2^32 units an input, and the same figure for an
+/// unproven transaction's total.
+const STACK_WORK: u64 = 1 << 32;
 /// The work budget at the stack's figure.
 const WORK_BUDGET: WorkBudget = WorkBudget::new()
     .with_per_input(Some(STACK_WORK))
@@ -653,9 +652,9 @@ fn rows() -> Vec<Case> {
     let mut big_number = push(&[0x01; 10_001]);
     big_number.extend_from_slice(&[0x8b, 0x75, 0x51]); // OP_1ADD OP_DROP OP_1
                                                        // One element past the memory budget, then true.
-    let mut nine_mb = vec![0x51];
-    push_num(&mut nine_mb, 9_000_000);
-    nine_mb.extend_from_slice(&[0x80, 0x75, 0x51]);
+    let mut past = vec![0x51];
+    push_num(&mut past, 33_000_000);
+    past.extend_from_slice(&[0x80, 0x75, 0x51]);
     vec![
         case(
             "control",
@@ -842,10 +841,10 @@ fn rows() -> Vec<Case> {
         },
         case(
             "10",
-            "a 9 MB stack, v2",
+            "a 33 MB stack, v2",
             2,
             p.clone(),
-            nine_mb,
+            past,
             Unlock::Bytes(Vec::new()),
         ),
         // Further rules on which the default mode and the word differ.
@@ -932,7 +931,7 @@ fn rows() -> Vec<Case> {
             "a stack at the memory budget, then false",
             2,
             p.clone(),
-            element_then_false(MEMORY_BUDGET - STACK_ELEMENT_OVERHEAD),
+            element_then_false(MEMORY_BUDGET - BESIDE_ONE_ELEMENT),
             Unlock::Bytes(Vec::new()),
         ),
         case(
@@ -940,14 +939,16 @@ fn rows() -> Vec<Case> {
             "a stack one byte past the memory budget",
             2,
             p.clone(),
-            element_then_false(MEMORY_BUDGET - STACK_ELEMENT_OVERHEAD + 1),
+            element_then_false(MEMORY_BUDGET - BESIDE_ONE_ELEMENT + 1),
             Unlock::Bytes(Vec::new()),
         ),
     ]
 }
 
-/// What one stack element costs beyond its bytes (the node's count).
-const STACK_ELEMENT_OVERHEAD: usize = 32;
+/// What the run of [`element_then_false`] holds beside its one element's
+/// bytes: six headers of 32 bytes (the element's, and one for each chunk of
+/// the lock) and the size's last byte.
+const BESIDE_ONE_ELEMENT: usize = 6 * 32 + 1;
 
 /// A minimal push of a positive script number.
 fn push_num(script: &mut Vec<u8>, n: usize) {
@@ -980,7 +981,8 @@ fn element_then_false(size: usize) -> Vec<u8> {
 const HASHED: usize = 1 << 21;
 
 /// A lock that hashes [`HASHED`] `times` times, then passes (the library's
-/// unit: one per opcode reached, plus each byte hashed).
+/// unit: one per opcode reached, plus each byte written to a stack and each
+/// byte hashed).
 fn hashed(times: usize) -> Vec<u8> {
     let mut lock = vec![0x51];
     push_num(&mut lock, HASHED);
@@ -1061,8 +1063,8 @@ fn process_words(b: &Built) -> (V, String) {
 type BudgetRow<'a> = (&'a str, Built, V, Option<(&'a str, Option<&'a str>)>);
 
 /// The work budget at both payment doors and at `processAction`'s check is
-/// the stack's: 2^31 units an input (a spend within it taken, one past it
-/// not judged by the per-input bound, stopped as it runs), and 2^31 units
+/// the stack's: 2^32 units an input (a spend within it taken, one past it
+/// not judged by the per-input bound, stopped as it runs), and 2^32 units
 /// for a transaction's total (two inputs each within it, together past it,
 /// not judged by the transaction's bound). Each refusal's words name the
 /// bound that stopped it and its figure, so a door that drops either bound,
@@ -1077,7 +1079,7 @@ fn the_work_budget_is_the_stacks_figure() {
     let total = (per_tx.as_str(), None);
     let rows: Vec<BudgetRow> = vec![
         (
-            "one input within the per-input bound of 2^31 units",
+            "one input within the per-input bound of 2^32 units",
             build(&case(
                 "w",
                 "",
@@ -1090,7 +1092,7 @@ fn the_work_budget_is_the_stacks_figure() {
             None,
         ),
         (
-            "one input past the per-input bound of 2^31 units",
+            "one input past the per-input bound of 2^32 units",
             build(&case(
                 "w",
                 "",
@@ -1103,7 +1105,7 @@ fn the_work_budget_is_the_stacks_figure() {
             Some(per_input),
         ),
         (
-            "two inputs each within the per-input bound, together past the transaction's 2^31 units",
+            "two inputs each within the per-input bound, together past the transaction's 2^32 units",
             two_inputs(600),
             V::NotJudged,
             Some(total),

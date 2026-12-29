@@ -11,6 +11,11 @@ are named by their program and their date, and the manifest then read 0.1.0.
 - A payment that spends a coin proven before Genesis is not judged
   (`ERR_NOT_JUDGED`, cause `beforeGenesis`), as before: inline and at rest,
   before an action is sent, and in a posted status.
+- A script is run within 4,294,967,296 units of work and 32,000,000 bytes of
+  memory an input, and a transaction's scripts within 4,294,967,296 units
+  together. A unit is an opcode reached, a byte hashed, a byte a signature
+  check reads or a byte written to a stack. A run past either is not judged
+  (`ERR_NOT_JUDGED`, cause `workBudget` or `memoryBudget`).
 
 ## 0.8.11+p3, 2026-12-28
 

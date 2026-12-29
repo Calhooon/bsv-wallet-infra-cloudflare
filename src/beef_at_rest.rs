@@ -2322,7 +2322,7 @@ mod tests {
             .work_spent;
         assert!(one > 0);
         let narrow = WorkBudget::new()
-            .with_per_input(Some(1 << 31))
+            .with_per_input(Some(node_word::SCRIPT_WORK_FIGURE))
             .with_per_transaction(Some(one));
         let read = other_readings(&word, narrow, spend, &raw, &refs);
         assert_eq!(read.len(), 2, "{read:?}");
@@ -2337,13 +2337,12 @@ mod tests {
         );
     }
 
-    // Both payment doors judge under this per-stack memory budget, the opt-in
-    // of GHSA-752g-c73c-cpq3: 8,000,000 bytes, a sixteenth of a 128 MB
-    // isolate's ceiling (the calls themselves are pinned by
-    // `tests/payment_doors_agree.rs`).
+    // Both payment doors judge under this memory budget, 32,000,000 bytes an
+    // input, a quarter of a 128 MB isolate's ceiling (the calls themselves are
+    // pinned by `tests/payment_doors_agree.rs`).
     #[test]
     fn the_payment_doors_judge_under_the_memory_budget() {
-        assert_eq!(crate::node_word::SCRIPT_MEMORY_BUDGET, 8_000_000);
+        assert_eq!(crate::node_word::SCRIPT_MEMORY_BUDGET, 32_000_000);
     }
 
     /// A door takes a payment only where its own walk reached the subject:

@@ -417,7 +417,7 @@ try {
   }
 
   // 5. The readings inside the work budget. An input whose coin straddles Chronicle is charged the
-  // sum of its runs in the two eras: 150 hashes of 3,999,900 bytes are about 0.6e9 units a run.
+  // sum of its runs in the two eras: 150 hashes of 3,999,900 bytes are about 1.2e9 units a run.
   {
     door = await boot()
     served = tipAt(980000)
@@ -734,8 +734,8 @@ try {
     assert.equal(await door('inline', ordinary(960000)), 'taken')
     const over = (lock, height = 959000 - ++below) => { const p = { raw: tx([[nowhere(), 0, Buffer.alloc(0)]], [[1000, lock]]), height }; return [p, subjectOf(p.raw)] }
     const coinbase = height => { const c = { raw: tx([[Buffer.alloc(32), 0xffffffff, Buffer.from([3, 1, 2, ++marker % 256])]], [[1000, OP_TRUE]]), height }; return [c, subjectOf(c.raw)] }
-    // OP_1 <8,000,000> OP_NUM2BIN OP_DROP OP_1: one element past the memory budget.
-    const wide = Buffer.from([0x51, 0x03, 0x00, 0x12, 0x7a, 0x80, 0x75, 0x51])
+    // OP_1 <32,000,000> OP_NUM2BIN OP_DROP OP_1: one element past the memory budget.
+    const wide = Buffer.from([0x51, 0x04, 0x00, 0x48, 0xe8, 0x01, 0x80, 0x75, 0x51])
     const twice = Buffer.concat([Buffer.from([0x51, 0x03, 0x9c, 0x08, 0x3d, 0x80]), ...Array.from({ length: 300 }, () => Buffer.from([0x76, 0xa8, 0x75])), Buffer.from([0x75, 0x51])])
     const cases = [
       ['ERR_SPEND_REFUSED', () => over(Buffer.from([0x00]))],

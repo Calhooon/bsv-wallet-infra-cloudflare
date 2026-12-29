@@ -242,8 +242,9 @@ fn unchecked(p: &Payment) -> (&'static str, Error) {
 /// `OP_1 <size> OP_NUM2BIN`, `times` (`OP_DUP OP_SHA256 OP_DROP`), `OP_DROP
 /// OP_1`: one element of `size` bytes, hashed `times` times, then true.
 fn element(size: u32, times: usize) -> Vec<u8> {
-    let mut s = vec![0x51, 0x03];
-    s.extend_from_slice(&size.to_le_bytes()[..3]);
+    let n = if size < 1 << 23 { 3 } else { 4 };
+    let mut s = vec![0x51, n as u8];
+    s.extend_from_slice(&size.to_le_bytes()[..n]);
     s.push(0x80);
     s.extend_from_slice(&[0x76, 0xa8, 0x75].repeat(times));
     s.extend_from_slice(&[0x75, 0x51]);
@@ -372,7 +373,7 @@ fn the_messages_in_this_table_are_pinned() {
         ),
         (
             Payment {
-                coin: element(8_000_000 - 31, 0),
+                coin: element(32_000_000 - 31, 0),
                 ..ordinary()
             },
             tip,
@@ -472,10 +473,10 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_NOT_JUDGED", "beforeGenesis", "at rest", "the BEEF at rest is declined at offset 162: input 0 of {t} is not judged (coin height 600000 is before Genesis height 620538.); not judged invalid"),
         ("ERR_NOT_JUDGED", "coinEraUnsettled", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined)"),
         ("ERR_NOT_JUDGED", "coinEraUnsettled", "at rest", "the BEEF at rest is declined at offset 222: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined); not judged invalid"),
-        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (exceeded work budget 2147483648 units after 2143948013 units of work.)"),
-        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1791: input 0 of {t} is not judged (exceeded work budget 2147483648 units after 2143948013 units of work.); not judged invalid"),
-        ("ERR_NOT_JUDGED", "memoryBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (Stack memory usage has exceeded 8000000 bytes)"),
-        ("ERR_NOT_JUDGED", "memoryBudget", "at rest", "the BEEF at rest is declined at offset 169: input 0 of {t} is not judged (Stack memory usage has exceeded 8000000 bytes); not judged invalid"),
+        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (exceeded work budget 4294967296 units after 4291911468 units of work.)"),
+        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1791: input 0 of {t} is not judged (exceeded work budget 4294967296 units after 4291911468 units of work.); not judged invalid"),
+        ("ERR_NOT_JUDGED", "memoryBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (Stack memory usage has exceeded 32000000 bytes)"),
+        ("ERR_NOT_JUDGED", "memoryBudget", "at rest", "the BEEF at rest is declined at offset 170: input 0 of {t} is not judged (Stack memory usage has exceeded 32000000 bytes); not judged invalid"),
         ("ERR_NOT_JUDGED", "needsTip", "inline", "internalize: the local script check refuses the subject: {t} cannot be judged without the mining tip (Finality); not judged"),
         ("ERR_NOT_JUDGED", "needsTip", "at rest", "the BEEF at rest is declined at offset 157: {t} cannot be judged without the mining tip (Finality); not judged invalid"),
         ("ERR_NOT_JUDGED", "needsTip", "inline", "internalize: the local script check refuses the subject: input 0 of {t} cannot be judged without the mining tip (CoinbaseMaturity); not judged"),
@@ -491,8 +492,8 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_NOT_JUDGED", "other", "both", "Transaction {t} is not judged: the network is not known to hold it yet. The payment is on record and is not credited: present the same payment again, and do not pay a second time."),
         ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the input's parent was read by its id alone and the payment was not judged: present the same payment again with that parent's bytes, naming its proof, ahead of the transaction that spends it (for a parent of 64 bytes, its own ancestry too), and do not pay a second time)"),
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 122: input 0 of {t} is not judged (the input's parent was read by its id alone and the payment was not judged: present the same payment again with that parent's bytes, naming its proof, ahead of the transaction that spends it (for a parent of 64 bytes, its own ancestry too), and do not pay a second time); not judged invalid"),
-        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 1 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work)"),
-        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 2115: input 1 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work); not judged invalid"),
+        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 1 of {t} is not judged (judging the transaction exceeded transaction work budget 4294967296 units after 4807900820 units of work)"),
+        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 2115: input 1 of {t} is not judged (judging the transaction exceeded transaction work budget 4294967296 units after 4807900820 units of work); not judged invalid"),
         ("ERR_SPEND_REFUSED", "", "inline", "internalize: the local script check refuses the subject: input 1 of {t} does not spend (the input's value, or the inputs' total with it, is more than 21,000,000 coins)"),
         ("ERR_SPEND_REFUSED", "", "at rest", "the BEEF at rest is refused at offset 297: input 1 of {t} does not spend (the input's value, or the inputs' total with it, is more than 21,000,000 coins)"),
         ("ERR_PAYMENT_SIZE", "", "both", "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."),
@@ -500,8 +501,8 @@ fn the_messages_in_this_table_are_pinned() {
         ("ERR_SPEND_REFUSED", "", "processAction", "processAction: input 0 of {t} does not spend (Script(\"The top stack element must be truthy after script evaluation.\"))"),
         ("ERR_NOT_FINAL", "", "processAction", "processAction: {t} is not final for the next block (lock time 967897)"),
         ("ERR_IMMATURE_COINBASE", "", "processAction", "processAction: input 0 of {t} spends a coinbase of height 967798 not matured for the next block"),
-        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work)"),
-        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1133: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 2147483648 units after 2399941810 units of work); not judged invalid"),
+        ("ERR_NOT_JUDGED", "workBudget", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 4294967296 units after 4807900820 units of work)"),
+        ("ERR_NOT_JUDGED", "workBudget", "at rest", "the BEEF at rest is declined at offset 1133: input 0 of {t} is not judged (judging the transaction exceeded transaction work budget 4294967296 units after 4807900820 units of work); not judged invalid"),
         ("ERR_NOT_JUDGED", "other", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time)"),
         ("ERR_NOT_JUDGED", "other", "at rest", "the BEEF at rest is declined at offset 224: input 0 of {t} is not judged (a transaction in the bundle that the payment is not seen to rest on spends this output too, or names one that is not there: the payment was not judged: present the same payment again without that transaction, and do not pay a second time); not judged invalid"),
         ("ERR_NOT_JUDGED", "coinEraUnsettled", "inline", "internalize: the local script check refuses the subject: input 0 of {t} is not judged (the coin's creator is not proven and the eras its height can lie in read the coin differently: present the creator's proof, or present the payment again once the creator is mined)"),
