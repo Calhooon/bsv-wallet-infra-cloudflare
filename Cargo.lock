@@ -175,9 +175,9 @@ dependencies = [
 
 [[package]]
 name = "bsv-rs"
-version = "0.9.15"
+version = "0.9.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fa97d67f2668975dfedc29f3cfb4e50be45ed1a9a0f41675958ba8bc3f7e530"
+checksum = "a399b2aa61cd25f13f70bc9ad6c3c8292d84054e2df08817a9569b100efaaad3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-wallet-infra-cloudflare"
-version = "0.8.11+p3"
+version = "0.8.11+p4"
 dependencies = [
  "async-trait",
  "base64",

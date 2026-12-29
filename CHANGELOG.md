@@ -4,6 +4,10 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11+p4, 2026-12-29
+
+- Built on the key library's 0.9.16.
+
 ## 0.8.11+p3, 2026-12-28
 
 - How often one address may have this server run large scripts is counted: a
