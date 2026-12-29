@@ -9,7 +9,8 @@
 //! bytes are read no further than the payment figure, the setting
 //! `MAX_PAYMENT_BYTES` (614,400 bytes, 600 KiB, by default; `payment`). The text
 //! a call stores is bounded before anything is written (`text`), and so are its
-//! amounts (`amounts`).
+//! amounts (`amounts`). A small call's class is read from its scripts before any
+//! of them runs (`scripts`).
 
 pub mod amounts;
 pub mod beef_measure;
@@ -19,6 +20,7 @@ pub mod inflight;
 pub mod payment;
 pub mod policy;
 pub mod rate;
+pub mod scripts;
 pub mod text;
 
 use serde_json::Value;

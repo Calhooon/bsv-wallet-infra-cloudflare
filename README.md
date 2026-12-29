@@ -67,22 +67,36 @@ binding is the soft inner rail, and `GET /` names each binding `bound` or
 wallet's store (#54, #28), and the daily budget switch (#55) is the hard
 bound.
 
-Two more bindings count how often one address may have this server run large
-scripts (`door::rate::HeavyCount`). Counted is a call that can have it run more
-than 16,384 bytes of scripts, weighed before its first script and its first
-write: a payment by its bytes, inline or at rest; `processAction` by the signed
-transaction with its stored ancestry, and each `sendWith` companion with its
-own; `updateTransactionStatusAfterBroadcast` by the stored transaction and the
-stored parents it spends. A call of 16,384 bytes or less is never counted. The
-count is by the caller's address (an IPv6 by its /56), never by identity:
+Two more bindings count how often one address may have this server run scripts
+that are large or not ordinary (`door::rate::HeavyCount`). A call of at most
+16,384 bytes whose scripts are ordinary operations, at most 1,024 of them, is
+never counted; any other is counted by the caller's address. A call is weighed
+before its first script and its first write: a payment by its bytes, inline or
+at rest; `processAction` by the signed transaction with its stored ancestry,
+and each `sendWith` companion with its own;
+`updateTransactionStatusAfterBroadcast` by the stored transaction and the
+stored parents it spends. A small call's scripts are those of the inputs this
+server judges, each unlocking script and the locking script it spends, read
+before any of them runs; an input of a transaction with a proof is not judged.
+The ordinary operations are one list (`door::scripts::is_ordinary`): the
+pushes, the flow and stack operations, comparisons, addition and subtraction,
+bitwise operations and shifts, splitting, hashes and signature checks; payments
+to a key, multi-signatures, push-and-drop tokens and inscriptions are made of
+them. A push is no operation, except in an input that checks a multi-signature.
+Bytes that cannot be read to their end are not ordinary. The rule weighs the
+work of scripts: what a small call has this server ask of other services, a
+header for each proof it carries, is bounded by its bytes and is not counted.
+The count is by the caller's address (an IPv6 by its /56), never by identity:
 callers behind one address share its count, and calls from Workers on another
 zone arrive under the platform's one shared address. The window is 60 seconds:
-`RATE_LIMIT_MEDIUM` admits 30 calls of at most 102,400 bytes, and
-`RATE_LIMIT_LARGE` 1 larger call, so the first large call of a window is always
-judged; the two are separate. Over a count the answer is the signed 429
-`ERR_RATE_LIMITED` with `Retry-After: 60` and the draft-8 headers: not judged
-yet, present the same payment again after 60 seconds and do not pay again. It is
-no verdict, it writes nothing, and it adds nothing to the count.
+`RATE_LIMIT_MEDIUM` admits 30 calls of at most 102,400 bytes, the small ones
+counted by their scripts among them, and `RATE_LIMIT_LARGE` 1 larger call, so
+the first large call of a window is always judged; the two are separate. Over a
+count the answer is the signed 429 `ERR_RATE_LIMITED` with `Retry-After: 60`
+and the draft-8 headers: not judged yet, present the same payment again after
+60 seconds and do not pay again. It is no verdict, it writes nothing of the
+payment, and it adds nothing to the count. `GET /` says what is counted, as
+`counted`.
 
 ### A payment's bytes
 

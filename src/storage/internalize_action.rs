@@ -11,6 +11,8 @@
 
 use crate::beef_at_rest::{AtRestBucket, BeefAtRest};
 use crate::d1::Query;
+use crate::door::rate::{call_binding, heavy_binding, UNCOUNTED_MAX_BYTES};
+use crate::door::scripts::Scripts;
 use crate::entities::{TableOutput, TableTransaction, TransactionStatus};
 use crate::error::{Error, Result};
 use crate::types::{merge_noop, AuthId, MergeResult, StorageInternalizeActionResult};
@@ -28,6 +30,10 @@ use super::StorageD1;
 
 const WALLET_PAYMENT_PROTOCOL: &str = "wallet payment";
 const BASKET_INSERTION_PROTOCOL: &str = "basket insertion";
+
+/// A payment at rest small enough for D1 is read into memory to be judged,
+/// and those bytes are the ones stored.
+const _: () = assert!(crate::r2::THRESHOLD as u64 <= UNCOUNTED_MAX_BYTES);
 
 // =============================================================================
 // Spent-input marking SQL (rust-wallet-infra #22 / btc-relay #16)
@@ -667,17 +673,43 @@ pub async fn inline_script_check<H: crate::services::chaintracker::HeaderService
     }
 }
 
+/// Whether the scripts the judgment of the BEEF `bytes` runs are ordinary
+/// (`crate::door::scripts`).
+fn ordinary_beef(bytes: &[u8]) -> bool {
+    let mut scripts = Scripts::new();
+    scripts.beef(bytes);
+    scripts.ordinary()
+}
+
+/// The judgment of a payment at rest, `named` bytes long.
+async fn judge_at_rest<S: bsv_sdk::transaction::AsyncByteSource>(
+    source: &mut S,
+    headers: &crate::services::chaintracker::HeaderProvider,
+    named: u64,
+) -> Result<crate::beef_at_rest::AtRestReading> {
+    Ok(crate::beef_at_rest::read_at_rest(
+        source,
+        Some(headers),
+        named,
+        crate::beef_at_rest::Roots::Checked,
+        crate::beef_at_rest::TipFrom::Headers,
+    )
+    .await?)
+}
+
 // =============================================================================
 // Main Implementation
 // =============================================================================
 
 impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'a, B> {
     /// The caller's user, looked up (and written, when new) before a payment
-    /// of `bytes` is read; `None` for a payment that is counted
+    /// of `bytes` is read; `None` for a payment its bytes count
     /// ([`StorageD1::admit_heavy`]), whose user is looked up once it is
-    /// judged, so that a wait writes nothing.
+    /// judged, so that its wait writes nothing. A smaller payment counted by
+    /// its scripts has its user looked up here: a wait of a new caller's
+    /// leaves that caller's user row, and nothing else.
     async fn user_unless_counted(&self, auth: &AuthId, bytes: u64) -> Result<Option<i64>> {
-        match crate::door::rate::heavy_binding(bytes) {
+        match heavy_binding(bytes) {
             Some(_) => Ok(None),
             None => Ok(Some(self.resolve_auth(auth).await?.0)),
         }
@@ -766,8 +798,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
         // The local script check (#72, #50), before any write and any
         // broadcast. Its scripts, the spent coins' among them, are the
-        // payment's own bytes, each output spent once: the count's weight.
-        self.admit_heavy(weight).await?;
+        // payment's own bytes, each output spent once: the count's weight,
+        // and what a small payment's class is read from.
+        self.admit_heavy(call_binding(weight, || ordinary_beef(&args.tx)))
+            .await?;
         inline_script_check(
             &args.tx,
             &subject.txid,
@@ -820,19 +854,25 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             )
         })?;
         // The head is held to the reference, so the size it names is the
-        // object's: the count's weight, before a byte of the body is read.
+        // object's: the count's weight. An object its size counts is counted
+        // before a byte of its body is read; a smaller one is read once into
+        // memory, its class read from those bytes, and the same bytes judged.
         crate::beef_at_rest::hold_head(store, &reference, caller).await?;
-        self.admit_heavy(reference.size).await?;
+        let by_size = heavy_binding(reference.size);
+        self.admit_heavy(by_size).await?;
         let object = crate::beef_at_rest::open_held(store, &reference, caller).await?;
         let mut source = crate::beef_at_rest::body_of(&object)?;
-        let reading = crate::beef_at_rest::read_at_rest(
-            &mut source,
-            Some(headers),
-            reference.size,
-            crate::beef_at_rest::Roots::Checked,
-            crate::beef_at_rest::TipFrom::Headers,
-        )
-        .await?;
+        let (reading, bytes) = if by_size.is_none() {
+            let read = crate::beef_at_rest::InHand::read(&mut source, reference.size).await;
+            let bytes = read.bytes();
+            self.admit_heavy(call_binding(reference.size, || ordinary_beef(&bytes)))
+                .await?;
+            let reading = judge_at_rest(&mut read.replay(), headers, reference.size).await?;
+            (reading, bytes)
+        } else {
+            let reading = judge_at_rest(&mut source, headers, reference.size).await?;
+            (reading, Vec::new())
+        };
         drop(source);
         drop(object);
         let subject = Subject {
@@ -848,9 +888,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             None => self.resolve_auth(auth).await?.0,
         };
         if reference.size <= crate::r2::THRESHOLD as u64 {
-            // Small enough for D1: verified above, stored and broadcast the
-            // inline way.
-            let bytes = crate::beef_at_rest::read_small(store, &reference, caller).await?;
+            // Small enough for D1: the bytes verified above, stored and
+            // broadcast the inline way.
             return self
                 .internalize_subject(user_id, &args, subject, BeefBlob::Inline(&bytes), false)
                 .await;

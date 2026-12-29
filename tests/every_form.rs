@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use bsv_sdk::transaction::beef_stream::{ChainTip, Verdict};
 use bsv_sdk::transaction::{ChainTracker, ChainTrackerError};
 use rust_wallet_infra::beef_at_rest::{
-    other_readings_run, read_at_rest, take_readings_spent, ReadingsSpent, Roots, TipFrom,
+    other_readings_run, read_at_rest, take_readings_spent, InHand, ReadingsSpent, Roots, TipFrom,
 };
 use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::{NodeWord, SCRIPT_WORK_FIGURE};
@@ -175,7 +175,24 @@ fn inline(bytes: &[u8], tip: impl Into<Option<u32>>) -> (A, u64, ReadingsSpent) 
 }
 
 /// The at-rest door, its source read `size` bytes at a time.
+/// Every form is judged too from the bytes read once into memory, as a small
+/// payment at rest is (`InHand`): the same answer.
 fn at_rest(bytes: &[u8], tip: impl Into<Option<u32>>, size: usize) -> (A, u64, ReadingsSpent) {
+    let tip = tip.into();
+    let named = bytes.len() as u64;
+    let in_hand = block_on(async {
+        let mut source = Chunked { inner: bytes, size };
+        let read = InHand::read(&mut source, named).await;
+        assert_eq!(read.bytes(), bytes);
+        read_at_rest(
+            &mut read.replay(),
+            Some(&EveryRoot),
+            named,
+            Roots::Checked,
+            TipFrom::Held(tip_at(tip)),
+        )
+        .await
+    });
     let before = other_readings_run();
     take_readings_spent();
     let a = match block_on(read_at_rest(
@@ -188,7 +205,13 @@ fn at_rest(bytes: &[u8], tip: impl Into<Option<u32>>, size: usize) -> (A, u64, R
         Ok(_) => A::Taken,
         Err(e) => A::of(&e.into()),
     };
-    (a, other_readings_run() - before, take_readings_spent())
+    let in_hand = match in_hand {
+        Ok(_) => A::Taken,
+        Err(e) => A::of(&e.into()),
+    };
+    let spent = (other_readings_run() - before, take_readings_spent());
+    assert_eq!(in_hand, a, "the bytes in memory answer as the object");
+    (a, spent.0, spent.1)
 }
 
 struct Tracker(Option<ChainTip>);

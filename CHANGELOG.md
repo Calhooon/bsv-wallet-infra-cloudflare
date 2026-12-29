@@ -4,6 +4,19 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11+p5, 2026-12-29
+
+- A call of at most 16,384 bytes whose scripts are ordinary operations, at most
+  1,024 of them, is never counted; any other is counted by the caller's
+  address. A small call that is counted is counted with those of at most
+  102,400 bytes, 30 a minute, and over the count it meets the same signed 429.
+- A call's scripts are those of the inputs this server judges: each unlocking
+  script and the locking script it spends. They are read before any of them
+  runs. The ordinary operations are one list, `door::scripts::is_ordinary`; a
+  push is no operation, except in an input that checks a multi-signature.
+- `GET /` says what is counted, as `counted`.
+- No verdict, no setting, no binding and no table changes.
+
 ## 0.8.11+p4, 2026-12-29
 
 - Built on the key library's 0.9.16.

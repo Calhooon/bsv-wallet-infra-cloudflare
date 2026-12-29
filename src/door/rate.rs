@@ -12,7 +12,8 @@
 //! outage of the counter is never an outage of the door.
 //!
 //! Two more count, by the caller's address alone, the calls whose scripts are
-//! large ([`HeavyCount`]): `RATE_LIMIT_MEDIUM` and `RATE_LIMIT_LARGE`.
+//! large, or are not ordinary ([`call_binding`], [`HeavyCount`]):
+//! `RATE_LIMIT_MEDIUM` and `RATE_LIMIT_LARGE`.
 
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -31,13 +32,14 @@ pub const MEDIUM_BINDING: &str = "RATE_LIMIT_MEDIUM";
 pub const LARGE_BINDING: &str = "RATE_LIMIT_LARGE";
 
 /// The most bytes of scripts a call may have this server run and never be
-/// counted: 16,384.
+/// counted, when they are ordinary (`super::scripts`): 16,384.
 pub const UNCOUNTED_MAX_BYTES: u64 = 16_384;
 
 /// The most bytes of the medium class, 102,400; more is the large class.
 pub const MEDIUM_MAX_BYTES: u64 = 102_400;
 
-/// The binding that counts a call weighing `bytes`; `None`: not counted.
+/// The binding that counts a call by the `bytes` it weighs; `None`: its bytes
+/// do not count it.
 pub fn heavy_binding(bytes: u64) -> Option<&'static str> {
     if bytes <= UNCOUNTED_MAX_BYTES {
         None
@@ -46,6 +48,14 @@ pub fn heavy_binding(bytes: u64) -> Option<&'static str> {
     } else {
         Some(LARGE_BINDING)
     }
+}
+
+/// The binding that counts a call: the one its `bytes` name, or, where they
+/// name none, the medium one for a call whose scripts are not `ordinary`
+/// (`super::scripts`). `ordinary` is asked only of a call its bytes do not
+/// count. `None`: not counted.
+pub fn call_binding(bytes: u64, ordinary: impl FnOnce() -> bool) -> Option<&'static str> {
+    heavy_binding(bytes).or_else(|| (!ordinary()).then_some(MEDIUM_BINDING))
 }
 
 /// The description of the answer over either count: a wait, never a verdict.
@@ -73,12 +83,10 @@ impl<'a> HeavyCount<'a> {
         }
     }
 
-    /// Count a call weighing `bytes` in its class. Over the count the call
-    /// ends here, and [`waiting`](Self::waiting) names the binding.
-    pub async fn admit(&self, bytes: u64) -> crate::error::Result<()> {
-        let Some(binding) = heavy_binding(bytes) else {
-            return Ok(());
-        };
+    /// Count a call on `binding`, its class ([`call_binding`]). Over the
+    /// count the call ends here, and [`waiting`](Self::waiting) names the
+    /// binding.
+    pub async fn admit(&self, binding: &'static str) -> crate::error::Result<()> {
         if admit(self.env, binding, self.ip_key.to_string()).await {
             return Ok(());
         }
@@ -214,6 +222,9 @@ pub fn binding_state(env: &worker::Env, binding: &str) -> &'static str {
     }
 }
 
+/// What the two counts of scripts count, as `GET /` says it to a caller.
+pub const COUNTED_TEXT: &str = "A call of at most 16384 bytes whose scripts are ordinary operations, at most 1024 of them, is never counted. Any other is counted by the caller's address: 30 a minute up to 102400 bytes, 1 a minute above. Over a count the answer is 429 ERR_RATE_LIMITED: wait 60 seconds and present the same call again.";
+
 /// The four limits as `GET /` reports them, each `bound` or `absent`, so a
 /// Worker deployed without a binding (and so not limited) shows it.
 pub fn surface(env: &worker::Env) -> serde_json::Value {
@@ -305,6 +316,29 @@ mod tests {
         assert_eq!(heavy_binding(102_400), Some(MEDIUM_BINDING));
         assert_eq!(heavy_binding(102_401), Some(LARGE_BINDING));
         assert_eq!(heavy_binding(u64::MAX), Some(LARGE_BINDING));
+    }
+
+    #[test]
+    fn the_text_of_the_counts_names_the_figures_in_force() {
+        let figures = [
+            UNCOUNTED_MAX_BYTES,
+            super::super::scripts::UNCOUNTED_MAX_STEPS,
+            MEDIUM_MAX_BYTES,
+        ];
+        for figure in figures {
+            assert!(COUNTED_TEXT.contains(&figure.to_string()), "{figure}");
+        }
+    }
+
+    #[test]
+    fn a_small_call_is_counted_when_its_scripts_are_not_ordinary() {
+        assert_eq!(call_binding(16_384, || true), None);
+        assert_eq!(call_binding(0, || false), Some(MEDIUM_BINDING));
+        assert_eq!(call_binding(16_384, || false), Some(MEDIUM_BINDING));
+        // Counted by its bytes: its scripts are not read.
+        let unread = || -> bool { panic!("read") };
+        assert_eq!(call_binding(16_385, unread), Some(MEDIUM_BINDING));
+        assert_eq!(call_binding(102_401, unread), Some(LARGE_BINDING));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use super::StorageD1;
 use crate::coin_era::COIN_ERA_UNSETTLED;
 use crate::d1::{batch::BatchCollector, QVal, Query};
+use crate::door::scripts::Scripts;
 use crate::error::{Error, Result};
 use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
 
@@ -170,6 +171,37 @@ pub async fn judgment_before_send(
 pub(super) struct SendBundle {
     bytes: Vec<u8>,
     highest: Option<u32>,
+}
+
+impl SendBundle {
+    /// The scripts [`judge_bundle`] runs, read into the call's.
+    pub(super) fn read_into(&self, scripts: &mut Scripts) {
+        scripts.beef(&self.bytes);
+    }
+}
+
+/// The coins the one-input check of a stored transaction judges it against
+/// ([`script_refusal`]), one for each of its inputs.
+pub(super) struct LocalCoins(Vec<Coin>);
+
+impl LocalCoins {
+    /// The scripts [`script_refusal`] runs for `raw`, read into the call's:
+    /// the inputs whose coin has a stored proof. `raw` decoded when its coins
+    /// were read.
+    pub(super) fn read_into(&self, raw: &[u8], scripts: &mut Scripts) {
+        let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
+            return;
+        };
+        for (input, coin) in tx.inputs().iter().zip(&self.0) {
+            if coin.proven_height.is_some() {
+                let unlock = input.unlocking_script.as_ref();
+                scripts.input(
+                    &unlock.map(|s| s.to_binary()).unwrap_or_default(),
+                    &coin.output.locking_script.to_binary(),
+                );
+            }
+        }
+    }
 }
 
 /// The stored input BEEF with the signed transaction merged, cut to the
@@ -388,19 +420,31 @@ pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value
 impl<B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'_, B> {
     /// The one-input check of the caller's own `raw` transaction, where no
     /// input BEEF is judged ([`judgment_before_send`]): each input against
-    /// the caller's own stored parent. Only locally stored parents are read,
-    /// never a network index or explorer. A parent's proven height is its
-    /// txid's stored proof (`proven_txs`); with none the coin's era is not
-    /// known and it is not judged ([`script_refusal`]). `weighed` is what
+    /// its coin ([`local_coins`](Self::local_coins)). No coins: no verdict.
+    pub(super) async fn local_script_refusal(
+        &self,
+        raw: &[u8],
+        coins: Option<LocalCoins>,
+    ) -> Option<ScriptRefusal> {
+        let LocalCoins(coins) = coins?;
+        let word = NodeWord::of_this_server(self.header_provider).await;
+        script_refusal(&word, raw, &coins)
+    }
+
+    /// The coins [`local_script_refusal`](Self::local_script_refusal) judges
+    /// `raw` against, from the caller's own stored parents: never a network
+    /// index or explorer. A parent's proven height is its txid's stored proof
+    /// (`proven_txs`); with none the coin's era is not known and it is not
+    /// judged ([`script_refusal`]). `weighed` is what
     /// [`local_script_weight`](Self::local_script_weight) answered for `raw`
     /// in this call: scripts of more bytes, of a parent stored since, are not
     /// run, and are no verdict, as the parent's bytes missing are none.
-    pub(super) async fn local_script_refusal(
+    pub(super) async fn local_coins(
         &self,
         user_id: i64,
         raw: &[u8],
         weighed: u64,
-    ) -> Result<Option<ScriptRefusal>> {
+    ) -> Result<Option<LocalCoins>> {
         let Ok(tx) = bsv_sdk::transaction::Transaction::from_binary(raw) else {
             return Ok(None);
         };
@@ -450,8 +494,7 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
         if (raw.len() + run) as u64 > weighed {
             return Ok(None);
         }
-        let word = NodeWord::of_this_server(self.header_provider).await;
-        Ok(script_refusal(&word, raw, &coins))
+        Ok(Some(LocalCoins(coins)))
     }
 
     /// An upper bound of the scripts' bytes that
@@ -542,20 +585,6 @@ impl<B: crate::services::BroadcastService + crate::services::ProofService> Stora
     pub(super) async fn judge_bundle(&self, bundle: &SendBundle) -> SendJudgment {
         judge_bundle(
             bundle,
-            &NodeWord::of_this_server(self.header_provider).await,
-        )
-        .await
-    }
-
-    /// [`judgment_before_send`] under this server's word.
-    pub(super) async fn judgment_before_send(
-        &self,
-        input_beef: &[u8],
-        raw_tx: &[u8],
-    ) -> Option<SendJudgment> {
-        judgment_before_send(
-            input_beef,
-            raw_tx,
             &NodeWord::of_this_server(self.header_provider).await,
         )
         .await
@@ -764,6 +793,82 @@ mod tests {
             matches!(r, Some(ScriptRefusal::NotJudged { input: 0, ref not_judged }) if not_judged.cause == COIN_ERA_UNSETTLED),
             "{r:?}"
         );
+    }
+
+    /// A failing script off the ordinary list, in each place of a stored
+    /// transaction and its coins: read exactly when the check runs it.
+    #[test]
+    fn a_stored_transactions_scripts_are_read_where_the_check_runs_them() {
+        // `OP_1 OP_2MUL OP_1 OP_EQUALVERIFY OP_1`.
+        const FAILS: &[u8] = &[0x51, 0x8d, 0x51, 0x88, 0x51];
+        let read = |unlock: &[u8], coin: Coin| {
+            let mut scripts = Scripts::new();
+            LocalCoins(vec![coin]).read_into(&subject(unlock), &mut scripts);
+            scripts.ordinary()
+        };
+        for (unlock, lock) in [(&[][..], FAILS), (FAILS, &[0x51][..])] {
+            assert!(matches!(check(unlock, lock), Some(ScriptRefusal::Fails(_))));
+            assert!(!read(unlock, coin(lock)));
+            // With no proof of the coin held, the input is not run.
+            let mut unproven = coin(lock);
+            unproven.proven_height = None;
+            let refusal =
+                script_refusal(&NodeWord::at(None), &subject(unlock), &[unproven.clone()]);
+            assert!(matches!(refusal, Some(ScriptRefusal::NotJudged { .. })));
+            assert!(read(unlock, unproven));
+        }
+        assert!(read(&[], coin(&[0x51])));
+    }
+
+    /// What a send judges, the action's own or a companion's, is its stored
+    /// BEEF cut to its ancestry: a script outside the cut is not read.
+    #[tokio::test]
+    async fn a_bundle_is_read_as_it_is_judged() {
+        use bsv_sdk::transaction::{Beef, MerklePath, MerklePathLeaf};
+        const FAILS: &[u8] = &[0x51, 0x8d, 0x51, 0x88, 0x51];
+        let output = |lock: &[u8]| TransactionOutput {
+            satoshis: Some(1000),
+            locking_script: LockingScript::from_binary(lock).unwrap(),
+            change: false,
+        };
+        let spend = |of: &Transaction, vout: u32| TransactionInput {
+            source_txid: Some(of.txid()),
+            source_output_index: vout,
+            unlocking_script: Some(UnlockingScript::from_binary(&[]).unwrap()),
+            sequence: u32::MAX,
+            ..Default::default()
+        };
+        // The parent's two outputs: output 0 or output 1 fails; the subject
+        // spends output 0.
+        for (locks, fails) in [([FAILS, &[0x51]], true), ([&[0x51], FAILS], false)] {
+            let mut root = Transaction::from_binary(&subject(&[])).unwrap();
+            root = Transaction::with_params(
+                1,
+                root.inputs().to_vec(),
+                locks.iter().map(|l| output(l)).collect(),
+                0,
+            );
+            // Beside it, a transaction the subject does not reach.
+            let other =
+                Transaction::with_params(1, vec![spend(&root, 1)], vec![output(&[0x51])], 0);
+            let own = Transaction::with_params(1, vec![spend(&root, 0)], vec![output(&[0x51])], 0);
+            let mut beef = Beef::new();
+            let leaf = MerklePathLeaf::new_txid(0, root.txid().to_string().parse().unwrap());
+            let at = beef.merge_bump(MerklePath::new(AFTER_CHRONICLE, vec![vec![leaf]]).unwrap());
+            beef.merge_raw_tx(root.to_binary(), Some(at)).unwrap();
+            beef.merge_raw_tx(other.to_binary(), None).unwrap();
+            let bundle = bundle_to_send(&beef.to_binary().unwrap(), &own.to_binary()).unwrap();
+            let mut scripts = Scripts::new();
+            bundle.read_into(&mut scripts);
+            assert_eq!(!scripts.ordinary(), fails);
+            let judged = judge_bundle(&bundle, &NodeWord::at(None)).await;
+            assert_eq!(
+                matches!(judged, SendJudgment::Refused(_)),
+                fails,
+                "{judged:?}"
+            );
+            assert_eq!(matches!(judged, SendJudgment::Taken), !fails, "{judged:?}");
+        }
     }
 
     #[test]

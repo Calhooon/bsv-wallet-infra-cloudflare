@@ -12,6 +12,7 @@
     "allowOrigin": "*",
     "body": {
       "broadcaster": "arc",
+      "counted": "A call of at most 16384 bytes whose scripts are ordinary operations, at most 1024 of them, is never counted. Any other is counted by the caller's address: 30 a minute up to 102400 bytes, 1 a minute above. Over a count the answer is 429 ERR_RATE_LIMITED: wait 60 seconds and present the same call again.",
       "max_payment_bytes": 614400,
       "rate_limits": {
         "RATE_LIMIT_IDENTITY": "absent",

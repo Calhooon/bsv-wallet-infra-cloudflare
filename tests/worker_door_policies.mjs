@@ -185,7 +185,7 @@ print(json.dumps(statements))
     const root = await fetch(new URL('/', base))
     assert.equal(root.status, 200)
     const rootBody = await root.json()
-    assert.deepEqual(rootBody, { status: 'ok', service: 'wallet-infra', broadcaster: 'arc', rate_limits: { RATE_LIMIT_IP: 'bound', RATE_LIMIT_IDENTITY: 'bound', RATE_LIMIT_MEDIUM: 'absent', RATE_LIMIT_LARGE: 'absent' }, max_payment_bytes: 614400 })
+    assert.deepEqual(rootBody, { status: 'ok', service: 'wallet-infra', broadcaster: 'arc', rate_limits: { RATE_LIMIT_IP: 'bound', RATE_LIMIT_IDENTITY: 'bound', RATE_LIMIT_MEDIUM: 'absent', RATE_LIMIT_LARGE: 'absent' }, counted: "A call of at most 16384 bytes whose scripts are ordinary operations, at most 1024 of them, is never counted. Any other is counted by the caller's address: 30 a minute up to 102400 bytes, 1 a minute above. Over a count the answer is 429 ERR_RATE_LIMITED: wait 60 seconds and present the same call again.", max_payment_bytes: 614400 })
     say(`GET /: ${JSON.stringify(rootBody)}`)
     const { ratelimits, ...unbound } = options
     const bare = new Miniflare(unbound)

@@ -1,7 +1,9 @@
 // How often one address may have this server run large scripts, on the compiled
 // Worker, fully local: a call that can have it run more than 16,384 bytes of scripts
 // is counted by the caller's address in one of two classes (RATE_LIMIT_MEDIUM, at most
-// 102,400 bytes; RATE_LIMIT_LARGE, more). The limits are wrangler.toml's; the period
+// 102,400 bytes; RATE_LIMIT_LARGE, more). A smaller call is never counted when its
+// scripts are ordinary operations, at most 1,024 of them; any other is counted by
+// RATE_LIMIT_MEDIUM, by what it has run on each road. The limits are wrangler.toml's; the period
 // here is the binding's 10 seconds, so a window passes inside a check.
 //
 // worker-build --release
@@ -15,7 +17,7 @@ import assert from 'node:assert/strict'
 import { postedTxid } from './support/posted_txid.mjs'
 
 const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
-const { AuthFetch, ProtoWallet, PrivateKey } = await import(process.env.BSV_SDK_MODULE ?? '@bsv/sdk')
+const { AuthFetch, ProtoWallet, PrivateKey, Transaction, P2PKH, LockingScript, UnlockingScript, TransactionSignature } = await import(process.env.BSV_SDK_MODULE ?? '@bsv/sdk')
 
 const wrangler = readFileSync('wrangler.toml', 'utf8')
 const limitOf = name => {
@@ -81,6 +83,10 @@ const outbound = async request => {
     let body = null
     try { body = Buffer.from(await request.arrayBuffer()) } catch { /* the race's loser, cancelled */ }
     return json({ txid: postedTxid(body), txStatus: 'SEEN_ON_NETWORK' })
+  }
+  // The network holds every payment a door takes, at rest too.
+  if (url.host === 'api.whatsonchain.com' && url.pathname.endsWith('/txs/status') && request.method === 'POST') {
+    return json(JSON.parse(await request.text()).txids.map(txid => ({ txid })))
   }
   return new Response('not found', { status: 404 })
 }
@@ -152,6 +158,126 @@ const left = () => PERIOD * 1000 - Date.now() % (PERIOD * 1000)
 const windowWith = async ms => { if (left() < ms) await sleep(left() + 50) }
 const nextWindow = () => sleep(left() + 50)
 
+// ---- payments by their scripts --------------------------------------------------
+const OP_TRUE = Buffer.from([0x51])
+// OP_1 OP_1 OP_MUL: one operation off the list, and it passes.
+const OFF_LIST = Buffer.from([0x51, 0x51, 0x95])
+const nops = n => Buffer.concat([Buffer.alloc(n, 0x61), OP_TRUE])
+const lockScript = b => LockingScript.fromBinary([...b])
+const coinbaseLike = outputs => {
+  const t = new Transaction()
+  t.addInput({ sourceTXID: display(prevOf()), sourceOutputIndex: 0, unlockingScript: new UnlockingScript(), sequence: 0xffffffff })
+  for (const lock of outputs) t.addOutput({ satoshis: 1000, lockingScript: lock })
+  return t
+}
+// `inputs` ({ lock, unlock? }) as a payment: a proven root pays each lock and the subject spends
+// them; with `middle`, the root pays an unproven parent and that parent pays each lock.
+const pay = (inputs, middle = false) => {
+  const locks = inputs.map(i => i.lock)
+  const root = coinbaseLike(middle ? [lockScript(OP_TRUE)] : locks)
+  let parent = root
+  if (middle) {
+    parent = new Transaction()
+    parent.addInput({ sourceTransaction: root, sourceOutputIndex: 0, unlockingScript: new UnlockingScript(), sequence: 0xffffffff })
+    for (const lock of locks) parent.addOutput({ satoshis: 0, lockingScript: lock })
+  }
+  const subject = new Transaction()
+  inputs.forEach(({ unlock }, vout) => subject.addInput({ sourceTransaction: parent, sourceOutputIndex: vout, unlockingScript: new UnlockingScript(), sequence: 0xffffffff, unlock }))
+  subject.addOutput({ satoshis: 0, lockingScript: lockScript(OP_TRUE) })
+  subject.inputs.forEach((input, vin) => { if (input.unlock) input.unlockingScript = input.unlock(subject, vin) })
+  const raw = t => Buffer.from(t.toBinary())
+  return { root: raw(root), parent: raw(parent), child: raw(subject), middle: middle ? raw(parent) : null }
+}
+const over = lock => pay([{ lock: lockScript(lock) }])
+// The input BEEF of a payment (without its subject), and the whole as an AtomicBEEF.
+const inputBeef = ({ root, middle }) => {
+  const beef = proven(root)
+  if (!middle) return beef
+  // The one BUMP, then two transactions: the root naming it, and the parent.
+  const at = beef.length - root.length - 3
+  return Buffer.concat([beef.subarray(0, at), Buffer.from([2]), beef.subarray(at + 1), Buffer.from([0]), middle])
+}
+const whole = p => {
+  const beef = inputBeef(p)
+  const at = beef.length - p.root.length - 3 - (p.middle ? p.middle.length + 1 : 0)
+  return Buffer.concat([u32(0x01010101), hash(p.child), beef.subarray(0, at), Buffer.from([p.middle ? 3 : 2]), beef.subarray(at + 1), Buffer.from([0]), p.child])
+}
+const spending = lock => whole(over(lock))
+const owner = PrivateKey.fromRandom(), others = [PrivateKey.fromRandom(), PrivateKey.fromRandom()]
+const SIGHASH = TransactionSignature.SIGHASH_ALL | TransactionSignature.SIGHASH_FORKID
+const signed = (key, subject, vin) => {
+  const { sourceTransaction, sourceOutputIndex, sequence } = subject.inputs[vin]
+  const source = sourceTransaction.outputs[sourceOutputIndex]
+  const preimage = TransactionSignature.format({ sourceTXID: sourceTransaction.id('hex'), sourceOutputIndex, sourceSatoshis: source.satoshis, transactionVersion: subject.version, otherInputs: subject.inputs.filter((_, i) => i !== vin), inputIndex: vin, outputs: subject.outputs, inputSequence: sequence, subscript: source.lockingScript, lockTime: subject.lockTime, scope: SIGHASH })
+  const s = key.sign([...sha(Buffer.from(preimage))])
+  return Buffer.from(new TransactionSignature(s.r, s.s, SIGHASH).toChecksigFormat())
+}
+const push = b => Buffer.concat([b.length < 0x4c ? Buffer.from([b.length]) : b.length < 0x100 ? Buffer.from([0x4c, b.length]) : Buffer.from([0x4d, b.length & 0xff, b.length >> 8]), b])
+const unlockScript = (...pushes) => UnlockingScript.fromBinary([...Buffer.concat(pushes)])
+const publicKey = key => Buffer.from(key.toPublicKey().encode(true))
+const toKey = Buffer.from(new P2PKH().lock(owner.toPublicKey().toHash()).toBinary())
+const byKey = { unlock: (t, vin) => unlockScript(push(signed(owner, t, vin)), push(publicKey(owner))) }
+// Each kind of payment that is never counted, no payment twice, the largest of at most `room` bytes.
+const ordinaryPayments = (room = UNCOUNTED) => {
+  const keyed = (n, middle) => pay(Array.from({ length: n }, () => ({ lock: lockScript(toKey), ...byKey })), middle)
+  // The most inputs that fit.
+  const most = middle => { for (let n = 90; ; n--) { const p = keyed(n, middle); if (whole(p).length <= room) return [n, p] } }
+  const [[full, fullProven], [fullOver, fullUnproven]] = [most(false), most(true)]
+  assert.ok(full >= 85 && fullOver >= 85, `${full} ${fullOver}`)
+  const multisig = Buffer.concat([Buffer.from([0x52]), ...[owner, ...others].map(k => push(publicKey(k))), Buffer.from([0x53, 0xae])])
+  const token = Buffer.concat([push(publicKey(owner)), Buffer.from([0xac]), push(Buffer.alloc(4, 1)), push(Buffer.alloc(300, 2)), push(Buffer.alloc(71, 3)), Buffer.from([0x6d, 0x75])])
+  const envelope = Buffer.concat([toKey, Buffer.from([0x00, 0x63]), push(Buffer.from('ord')), Buffer.from([0x51]), push(Buffer.from('text/plain')), Buffer.from([0x00]), push(Buffer.alloc(2000, 0x41)), Buffer.from([0x68])])
+  return [
+    { name: '1 input over a proven parent', ...keyed(1, false) }, { name: '1 input over an unproven parent', ...keyed(1, true) },
+    { name: '5 inputs over a proven parent', ...keyed(5, false) }, { name: '5 inputs over an unproven parent', ...keyed(5, true) },
+    { name: `${full} inputs over a proven parent`, ...fullProven }, { name: `${fullOver} inputs over an unproven parent`, ...fullUnproven },
+    { name: 'a 2 of 3 multi-signature', ...pay([{ lock: lockScript(multisig), unlock: (t, vin) => unlockScript(Buffer.from([0]), push(signed(owner, t, vin)), push(signed(others[0], t, vin))) }]) },
+    { name: 'a token pushed and dropped', ...pay([{ lock: lockScript(token), unlock: (t, vin) => unlockScript(push(signed(owner, t, vin))) }]) },
+    { name: "an inscription's envelope", ...pay([{ lock: lockScript(envelope), ...byKey }]) },
+  ]
+}
+const upload = async (bucket, who, beef) => {
+  const key = `small-${++made}`
+  const object = await bucket.put(key, new Uint8Array(beef), { customMetadata: { 'recipient-identity-key': who.identity } })
+  return { r2Key: key, size: beef.length, etag: object.etag, bucket: BUCKET }
+}
+// The roads a caller's payment is judged on.
+const COMPANION = 'as a sendWith companion'
+const ROADS = ['inline', 'at rest', 'processAction over its input BEEF', 'processAction over the stored parents', COMPANION, 'a status call']
+// A companion is weighed with the action that sends it: 500 bytes are left for that.
+const roomOn = road => road === COMPANION ? UNCOUNTED - 500 : UNCOUNTED
+let ref = 0
+// The caller's own rows for the subject of `p`: its stored parents, their proof held, or its input BEEF.
+const stored = async ({ user, exec }, p, status, beef, withRaw) => {
+  const reference = `ordinary-${++ref}`
+  const txid = txidOf(p.child)
+  if (!beef) {
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'parent', ?, ?)", user, `parent-${reference}`, txidOf(p.parent), p.parent)
+    await exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)', txidOf(p.parent), HEIGHT, '00'.repeat(32), txidOf(p.parent), Buffer.from([0]), p.parent)
+  }
+  await exec('INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, input_beef) VALUES (?, ?, ?, 1, ?, ?, ?, ?)', user, reference, status, 'an action', withRaw ? txid : null, withRaw ? p.child : null, beef ? inputBeef(p) : null)
+  return { reference, txid }
+}
+const ownAction = async (at, p, beef = true) => {
+  const { reference, txid } = await stored(at, p, 'unsigned', beef, false)
+  return (more = {}) => at.me.call('processAction', [{}, { isNewTx: true, isSendWith: false, isNoSend: !beef, isDelayed: false, reference, txid, rawTx: [...p.child], sendWith: [], ...more }])
+}
+const heldTx = async (at, p) => {
+  const { txid } = await stored(at, p, 'nosend', true, true)
+  await at.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, input_beef, status) VALUES (?, ?, ?, 'nosend')", txid, p.child, inputBeef(p))
+  return txid
+}
+// The payment `p` ready to be judged on `road`: what makes the call.
+const onRoad = async (at, road, p) => {
+  if (road === 'inline') return () => at.me.internalize(whole(p))
+  if (road === 'at rest') { const r = await at.atRestFor(at.me, whole(p)); return () => at.me.internalize(r) }
+  if (road === 'processAction over its input BEEF') return ownAction(at, p)
+  if (road === 'processAction over the stored parents') return ownAction(at, p, false)
+  if (road === COMPANION) { const held = await heldTx(at, p); const own = await ownAction(at, over(OP_TRUE)); return () => own({ isSendWith: true, sendWith: [held] }) }
+  const { txid } = await stored(at, p, 'sending', false, true)
+  await at.exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'sending')", txid, p.child)
+  return () => at.me.call('updateTransactionStatusAfterBroadcast', [txid, false, { notes: [] }])
+}
 let failed = 0, ran = 0
 const check = async (name, f) => { ran++; try { await f(); console.log(`PASS ${name}`) } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`) } }
 
@@ -179,6 +305,7 @@ try {
     assert.deepEqual(await state(), before)
     assert.equal(posts.length, sent, 'something was sent')
   }
+  const atRestFor = (me, beef) => upload(atRest, me, beef)
   const userOf = async me => (await me.call('findOrInsertUser', [me.identity])).body.result.user.userId
   const idOf = async reference => (await db.prepare('SELECT transaction_id FROM transactions WHERE reference = ?').bind(reference).first()).transaction_id
   // An action to be signed: a parent of `data` bytes of data, its child, and the parent proven
@@ -377,7 +504,108 @@ try {
     const history = (await db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(byParent).first()).history
     assert.equal(JSON.parse(history).notes.filter(n => n.what === 'a note').length, 1)
   })
+
+  await check('GET / says what is counted', async () => {
+    const { counted } = await (await fetch(new URL('/', base))).json()
+    assert.equal(counted, "A call of at most 16384 bytes whose scripts are ordinary operations, at most 1024 of them, is never counted. Any other is counted by the caller's address: 30 a minute up to 102400 bytes, 1 a minute above. Over a count the answer is 429 ERR_RATE_LIMITED: wait 60 seconds and present the same call again.")
+  })
+
+  await check('a small call whose scripts are not ordinary is counted: thirty are judged and the thirty-first waits, inline and at rest; an ordinary one is still judged', async () => {
+    const me = callerAt(base, '198.51.100.20')
+    accepted(await me.internalize(payment(200)))
+    const forms = [spending(OFF_LIST), await atRestFor(me, spending(OFF_LIST))]
+    await windowWith(9500)
+    for (let i = 0; i < MEDIUM.limit; i++) accepted(await me.internalize(forms[i % 2]))
+    for (const form of forms) await waitsAndWritesNothing(me, '198.51.100.20', MEDIUM, () => me.internalize(form))
+    accepted(await me.internalize(spending(OP_TRUE)))
+    await nextWindow()
+    accepted(await me.internalize(forms[0]))
+  })
+
+  await check('forty ordinary payments in one window are judged, on every road', async () => {
+    const me = callerAt(base, '198.51.100.21')
+    const user = await userOf(me)
+    const shapes = Array.from({ length: 5 }, () => ordinaryPayments(roomOn(COMPANION))).flat().slice(0, 40)
+    const calls = []
+    for (const [i, shape] of shapes.entries()) calls.push(await onRoad({ me, user, exec, atRestFor }, ROADS[i % ROADS.length], shape))
+    await windowWith(9800)
+    const opened = Math.floor(Date.now() / (PERIOD * 1000))
+    for (const call of calls) judged(await call())
+    assert.equal(Math.floor(Date.now() / (PERIOD * 1000)), opened, 'the calls passed a window')
+  })
 } finally { await mf.dispose() }
+
+// Both counts' bindings fault on every question, which admits the call and is logged: a
+// call that logs nothing asked no count.
+const asking = await boot({ workers: [
+  { name: 'main', ...worker, wrappedBindings: { RATE_LIMIT_MEDIUM: { scriptName: 'asked' }, RATE_LIMIT_LARGE: { scriptName: 'asked' } } },
+  { name: 'asked', modules: true, script: "class Ratelimit { async limit() { throw new Error('asked') } }\nexport default function () { return new Ratelimit() }" },
+] })
+try {
+  const db = asking.db, atRest = await asking.mf.getR2Bucket('BEEF_AT_REST')
+  const exec = (sql, ...args) => db.prepare(sql).bind(...args.map(a => Buffer.isBuffer(a) ? new Uint8Array(a) : a)).run()
+  const me = callerAt(asking.base, '198.51.100.22')
+  const user = (await me.call('findOrInsertUser', [me.identity])).body.result.user.userId
+  const at = { me, user, exec, atRestFor: (who, beef) => upload(atRest, who, beef) }
+  const askedOf = () => ({ medium: logs.filter(l => l.startsWith('rate limit RATE_LIMIT_MEDIUM')).length, large: logs.filter(l => l.startsWith('rate limit RATE_LIMIT_LARGE')).length })
+  // How often `f` asks each count. A call that must ask comes after it, so its log is the
+  // sign that every earlier one has arrived.
+  const asks = async f => {
+    const before = askedOf()
+    const answer = await f()
+    accepted(await me.internalize(spending(OFF_LIST)))
+    const until = Date.now() + 5000
+    while (askedOf().medium === before.medium && Date.now() < until) await sleep(5)
+    await sleep(20)
+    const after = askedOf()
+    return { answer, medium: after.medium - before.medium - 1, large: after.large - before.large }
+  }
+
+  for (const road of ROADS) {
+    await check(`an ordinary payment asks no count, ${road}: 1, 5 and the most inputs to a key, over proven and unproven parents, a multi-signature, a token, an inscription`, async () => {
+      for (const shape of ordinaryPayments(roomOn(road))) {
+        const call = await onRoad(at, road, shape)
+        const { answer, medium, large } = await asks(call)
+        judged(answer)
+        assert.deepEqual({ medium, large }, { medium: 0, large: 0 }, shape.name)
+      }
+    })
+    await check(`one operation more than the figure, or one off the list, asks the medium count once, ${road}`, async () => {
+      for (const [lock, count] of [[nops(1024), 0], [nops(1025), 1], [OFF_LIST, 1]]) {
+        const { answer, medium, large } = await asks(await onRoad(at, road, { name: 'one lock', ...over(lock) }))
+        judged(answer)
+        assert.deepEqual({ medium, large }, { medium: count, large: 0 }, `${road} ${lock.length} bytes`)
+      }
+    })
+  }
+
+  await check('a small payment refused by its script, resting on nothing, asks no count', async () => {
+    const { answer, medium, large } = await asks(() => me.internalize(spending(Buffer.from([0x00]))))
+    assert.equal(answer.body.error?.data?.code, 'ERR_SPEND_REFUSED', JSON.stringify(answer.body).slice(0, 400))
+    assert.deepEqual({ medium, large }, { medium: 0, large: 0 })
+  })
+
+  await check('sendWith is read whole: two companions of 600 operations each ask the count, one does not, and one named twice does', async () => {
+    const send = async names => {
+      const a = await ownAction(at, over(OP_TRUE))
+      return asks(() => a({ isSendWith: true, sendWith: names }))
+    }
+    const held = []
+    for (let i = 0; i < 4; i++) held.push(await heldTx(at, over(nops(600))))
+    for (const [names, count] of [[[held[0]], 0], [[held[1], held[2]], 1], [[held[3], held[3]], 1]]) {
+      const { answer, medium, large } = await send(names)
+      judged(answer)
+      assert.deepEqual({ medium, large }, { medium: count, large: 0 }, names.join())
+    }
+  })
+
+  await check('bytes at rest that cannot be read to their end ask the medium count', async () => {
+    const whole = spending(OP_TRUE)
+    const { answer, medium, large } = await asks(async () => me.internalize(await at.atRestFor(me, whole.subarray(0, whole.length - 1))))
+    assert.ok(answer.body.error, JSON.stringify(answer.body).slice(0, 400))
+    assert.deepEqual({ medium, large }, { medium: 1, large: 0 })
+  })
+} finally { await asking.mf.dispose() }
 
 // The large count's binding answers every question with a fault.
 await check('a limiter that faults admits', async () => {

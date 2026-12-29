@@ -97,14 +97,17 @@ impl<'a, B: BroadcastService + ProofService> StorageD1<'a, B> {
     }
 
     /// The one door before every script a caller's request has this server
-    /// run, passed once a call, before the call's first script and its first
-    /// write. `bytes` is an upper bound of the scripts' bytes the call can
-    /// have run. At most `crate::door::rate::UNCOUNTED_MAX_BYTES`: never
-    /// counted.
-    pub(crate) async fn admit_heavy(&self, bytes: u64) -> crate::error::Result<()> {
-        match self.heavy_count {
-            Some(count) => count.admit(bytes).await,
-            None => Ok(()),
+    /// run, passed once a call, before the call's first script. `binding` is
+    /// the call's class (`crate::door::rate::call_binding`), of an upper bound
+    /// of the scripts' bytes it can have run and, for a small one, of the
+    /// scripts themselves. `None`: not counted.
+    pub(crate) async fn admit_heavy(
+        &self,
+        binding: Option<&'static str>,
+    ) -> crate::error::Result<()> {
+        match (self.heavy_count, binding) {
+            (Some(count), Some(binding)) => count.admit(binding).await,
+            _ => Ok(()),
         }
     }
 

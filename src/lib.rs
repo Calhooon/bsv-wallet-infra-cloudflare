@@ -192,8 +192,8 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
 
     // Health check (no auth). Surfaces the active broadcaster selection so a deploy
     // can be gate-checked (and a BROADCASTER typo is visible here, not just in logs),
-    // each rate-limit binding as `bound` or `absent` (#22), and the payment figure
-    // in force, in bytes.
+    // each rate-limit binding as `bound` or `absent` (#22), what the counts of
+    // scripts count, and the payment figure in force, in bytes.
     if req.path() == "/" && req.method() == Method::Get {
         let broadcaster = match crate::services::selected::BroadcasterChoice::parse(
             env_value(&env, "BROADCASTER").as_deref(),
@@ -207,6 +207,7 @@ pub async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response>
             "service": "wallet-infra",
             "broadcaster": broadcaster,
             "rate_limits": door::rate::surface(&env),
+            "counted": door::rate::COUNTED_TEXT,
             "max_payment_bytes": budget
         }))?;
         return Ok(add_cors_headers(response));

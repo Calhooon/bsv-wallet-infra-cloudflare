@@ -2253,25 +2253,64 @@ pub async fn copy_to(
     Ok(())
 }
 
-/// The referenced object's bytes, read whole: for an object no larger than
-/// the blob store keeps in D1 (`r2.rs`, 4,096 bytes), which goes the inline
-/// way once it has been verified.
-pub async fn read_small(
-    store: &AtRestBucket<'_>,
-    r: &BeefAtRest,
-    caller: &str,
-) -> Result<Vec<u8>, Error> {
-    let object = open(store, r, caller).await?;
-    let mut source = body_of(&object)?;
-    let mut bytes = Vec::with_capacity(r.size as usize);
-    while let Some(chunk) = source
-        .next_chunk()
-        .await
-        .map_err(|e| Error::InternalError(format!("beefAtRest: {e}")))?
-    {
-        bytes.extend_from_slice(&chunk);
+/// A source read once into memory, no further than the length its reference
+/// names is passed: its chunks as they came, and the error it ended on. Read
+/// again as a source ([`InHand::replay`]) it answers as it did.
+pub struct InHand {
+    chunks: Vec<Vec<u8>>,
+    error: Option<io::Error>,
+}
+
+impl InHand {
+    /// Read `source`, `named` bytes long.
+    pub async fn read<S: AsyncByteSource>(source: &mut S, named: u64) -> Self {
+        let mut read = Self {
+            chunks: Vec::new(),
+            error: None,
+        };
+        let mut len = 0u64;
+        while len <= named {
+            match source.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    len += chunk.len() as u64;
+                    read.chunks.push(chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    read.error = Some(e);
+                    break;
+                }
+            }
+        }
+        read
     }
-    Ok(bytes)
+
+    /// Every byte read.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.chunks.concat()
+    }
+
+    /// The bytes again, chunk by chunk as they came.
+    pub fn replay(&self) -> Replay<'_> {
+        Replay { of: self, at: 0 }
+    }
+}
+
+/// [`InHand::replay`].
+pub struct Replay<'a> {
+    of: &'a InHand,
+    at: usize,
+}
+
+impl AsyncByteSource for Replay<'_> {
+    async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let chunk = self.of.chunks.get(self.at).cloned();
+        self.at += 1;
+        match (&chunk, &self.of.error) {
+            (None, Some(e)) => Err(io::Error::new(e.kind(), e.to_string())),
+            _ => Ok(chunk),
+        }
+    }
 }
 
 #[cfg(test)]
