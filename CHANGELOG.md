@@ -26,7 +26,8 @@ are named by their program and their date, and the manifest then read 0.1.0.
   A result posted by `updateTransactionStatusAfterBroadcast` for a
   transaction with no stored proof is weighed by its bytes whatever the result.
 - `GET /` says what is counted, as `counted`.
-- No verdict, no setting, no binding and no table changes.
+- No setting, no binding and no table changes. No verdict of a payment or an
+  action changes but for the refusal named above.
 
 ## 0.8.11+p5, 2026-12-29
 
