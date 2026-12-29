@@ -133,6 +133,16 @@ const COMPENSATE_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
      ) SELECT ?, 'invalid', 0, '{}', '{}', 0, ?, NULL, ?, ? \
        WHERE NOT EXISTS (SELECT 1 FROM proven_tx_reqs WHERE txid = ?)";
 
+/// The request of a `failed` row presented again with a proof: put where the
+/// monitor's recovery reads it (`unfail`), written there when none stands. A
+/// request in any other state than refused is left as it is.
+/// Binds: txid, raw_tx, created_at, updated_at.
+const LOOK_AGAIN_SQL: &str = "INSERT INTO proven_tx_reqs ( \
+        txid, status, attempts, history, notify, notified, raw_tx, input_beef, created_at, updated_at \
+     ) VALUES (?, 'unfail', 0, '{}', '{}', 0, ?, NULL, ?, ?) \
+     ON CONFLICT(txid) DO UPDATE SET status = 'unfail', updated_at = excluded.updated_at \
+       WHERE status IN ('invalid', 'doubleSpend')";
+
 /// A refusal held on the request for its txid: the refusal's words, kept
 /// under the history's own `refusalHeld` key (the notes, which keep the
 /// newest 32, are not where it lives). Never on a `completed` request.
@@ -984,8 +994,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         if let Some(ref etx) = existing_tx {
             match validate_merge_status(&etx.status) {
                 // The caller's own row failed: its transaction was refused.
+                // A proof in the bundle is a reason for the monitor to look;
+                // the answer is the same with it and without it.
                 Err(_) if matches!(etx.status, TransactionStatus::Failed) => {
-                    return Err(self.tx_refused(&txid).await);
+                    let refused = self.tx_refused(&txid).await;
+                    if has_proof {
+                        self.ask_the_monitor_to_look(&txid, &raw_tx).await;
+                    }
+                    return Err(refused);
                 }
                 other => other?,
             }
@@ -2358,6 +2374,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             row.as_ref().and_then(|r| r.outcome.as_deref()),
         );
         tx_refused_error(txid, member)
+    }
+
+    /// Has the monitor's recovery ask for the proof of `txid`
+    /// (`LOOK_AGAIN_SQL`). It credits, offers and completes nothing; an error
+    /// is logged, never answered.
+    async fn ask_the_monitor_to_look(&self, txid: &str, raw_tx: &[u8]) {
+        let now = Utc::now();
+        if let Err(e) = Query::new(LOOK_AGAIN_SQL)
+            .bind(txid)
+            .bind(raw_tx)
+            .bind(now)
+            .bind(now)
+            .execute(self.db)
+            .await
+        {
+            worker::console_error!("internalize: {} not put to the monitor: {}", txid, e);
+        }
     }
 
     async fn compensate_rejected_internalize(
@@ -4935,6 +4968,45 @@ mod tests {
         assert_eq!(c["previous"], "attempted");
         assert_eq!(c["refusal"]["secondSource"], "unknown");
         assert_eq!(c["refusal"]["outcome"], "invalidTx");
+    }
+
+    /// A failed row presented again with a proof: its request is put to the
+    /// monitor's recovery, written where none stands; one in any other state
+    /// is left as it is, and nothing else is written.
+    #[test]
+    fn a_proof_presented_again_puts_the_request_to_the_monitor_and_nothing_else() {
+        let look = |conn: &rusqlite::Connection| {
+            conn.execute(LOOK_AGAIN_SQL, rusqlite::params!["t", X_RAW, "tn", "tn"])
+                .unwrap()
+        };
+        const X_RAW: [u8; 1] = [7];
+        let conn = one_db();
+        assert_eq!(look(&conn), 1);
+        let read = |conn: &rusqlite::Connection| -> (String, Vec<u8>, String) {
+            conn.query_row(
+                "SELECT status, raw_tx, history FROM proven_tx_reqs WHERE txid = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(read(&conn), ("unfail".into(), vec![7], "{}".into()));
+        for (status, after) in [
+            ("invalid", "unfail"),
+            ("doubleSpend", "unfail"),
+            ("unfail", "unfail"),
+            ("unmined", "unmined"),
+            ("unsent", "unsent"),
+            ("completed", "completed"),
+        ] {
+            conn.execute(
+                "UPDATE proven_tx_reqs SET status = ?, raw_tx = X'09', history = 'kept'",
+                [status],
+            )
+            .unwrap();
+            assert_eq!(look(&conn), usize::from(status != after), "{status}");
+            assert_eq!(read(&conn), (after.into(), vec![9], "kept".into()));
+        }
     }
 
     // =========================================================================

@@ -4,6 +4,17 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11+p8, 2026-12-29
+
+- A received payment that was marked failed is completed when this server has
+  checked its proof against its own headers; its outputs are offered once and
+  its record carries the label `recovered by its proof`.
+- The repair of a row's link offers its outputs and marks its inputs in the
+  same write.
+- A broadcast request is kept while a received row that needs it reads failed.
+- `RECEIVED_RECOVERY` (`off`, `dry`, `on`; off when absent) runs a one-time
+  look at received rows that read failed; it writes a record for every row.
+
 ## 0.8.11+p7, 2026-12-29
 
 - A `true` result posted by `updateTransactionStatusAfterBroadcast` is not

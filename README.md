@@ -208,6 +208,16 @@ credited, the caller keeps it.
 | none: a refused argument (`-32602`) | nothing | The bytes are not a payment this server reads, a proof's root is not one the header source confirms, a transaction the bundle needs is not in it, it carries one the payment does not rest on, or it carries an unproven transaction of the node's confiscation form: present the payment again once it is whole, never a new payment for the same purchase. Or an entry of the call's `outputs` is refused (an index the transaction does not have or named twice, a remittance missing, a protocol not known): correct the argument and present the same payment again. |
 | none: an internal error (`-32603`) | the payment may be | Treat it as no answer: present the same payment again, and do not pay a second time. |
 
+A received payment that was marked failed answers `ERR_TX_REFUSED`. Presented
+again with its proof it answers the same, and the monitor is asked to look for
+the proof. Once this server has checked the proof against its own headers, the
+record reads `completed`, its outputs are offered once, and it carries the
+label `recovered by its proof`, which `listActions` finds; the same payment
+presented after that is accepted as a merge. Presented without its proof,
+nothing is written. A broadcast request is kept while a received row that needs
+it reads failed. The witness is
+[tests/worker_received_recovery.mjs](tests/worker_received_recovery.mjs).
+
 A payment past the byte figure is `ERR_PAYMENT_SIZE`, told above. The messages
 in the table of [tests/refusal_messages.rs](tests/refusal_messages.rs) are
 pinned: each is part of the wire, and changes only with that table and a
@@ -233,6 +243,19 @@ in read it differently and `beforeGenesis` where they do not. The code also
 reads
 `ARCADE_URL`, `WOC_API_KEY`, `ARCADE_CALLBACK_TOKEN`, `MONITOR_TRIGGER_KEY` and
 `SERVER_PRIVATE_KEY` when they are set as secrets.
+
+`RECEIVED_RECOVERY` is an optional variable: `off`, `dry` or `on`, and `off`
+when it is absent or any other word, which is logged. Set to `on`, each monitor
+run looks once at up to nineteen transactions whose received rows read failed.
+It asks for the proof, checks it against the header service, 100 blocks deep or
+more, checks the stored outputs against the transaction's bytes, and asks a
+second source that no output is spent. A row that passes is completed, offered
+and labelled as above; any other is left as it is. Every row gets a record in
+`monitor_events` (`received_recovery`) with its verdict, written in the same
+batch as the row, and the last run writes `received_recovery_end` with the
+sums. A source that gives no answer is asked in three runs. Set to `dry`, it
+makes the same checks and writes the records alone (`received_recovery_dry`,
+`received_recovery_dry_end`). A look that is over is not started again.
 
 The JSON-RPC `migrate` writes nothing: it answers the stored chain, as the
 reference ignores it. The operator initializes the `settings` row once, after
