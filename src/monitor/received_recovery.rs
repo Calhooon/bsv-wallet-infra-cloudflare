@@ -6,9 +6,10 @@
 //! mined is completed only when every check of [`judge`] passes: its proof's
 //! root is the header service's own at that height, [`DEPTH`] blocks or more
 //! below the header service's own tip, its bytes hash to its txid, every
-//! output of the rows it would complete is in them, and no source says that
-//! one it would offer, or one that reads offered, is spent. Any other row is
-//! left exactly as it is. What was judged is what is written: a batch whose
+//! output of the rows it would complete is in them, every received one it
+//! would offer holds what it is signed with (`missing!`), and no source says
+//! that one it would offer, or one that reads offered, is spent. Any other row
+//! is left exactly as it is. What was judged is what is written: a batch whose
 //! rows are not as they were read writes nothing ([`GUARD_SQL`]).
 //!
 //! The record is one `monitor_events` row for each transactions row, written
@@ -156,13 +157,31 @@ const ROW_BYTES_SQL: &str =
 const REQ_BYTES_SQL: &str =
     "SELECT hex(substr(raw_tx, ?, ?)) AS part FROM proven_tx_reqs WHERE proven_tx_req_id = ?";
 
+/// Which of the columns a received output is signed with an output (`o`) does
+/// not hold, absent or empty: their names, a comma after each.
+macro_rules! missing {
+    () => {
+        "(CASE WHEN COALESCE(length(o.sender_identity_key), 0) = 0 \
+               THEN 'sender_identity_key,' ELSE '' END \
+          || CASE WHEN COALESCE(length(o.derivation_prefix), 0) = 0 \
+               THEN 'derivation_prefix,' ELSE '' END \
+          || CASE WHEN COALESCE(length(o.derivation_suffix), 0) = 0 \
+               THEN 'derivation_suffix,' ELSE '' END)"
+    };
+}
+
 /// Every output of the transaction's `failed` rows; `live`, whether it reads
-/// offered or the recovery would offer it. Binds: txid.
+/// offered or the recovery would offer it; `missing`, of a received one in a
+/// basket, what it is signed with and does not hold. Binds: txid.
 const OUTPUTS_SQL: &str = concat!(
     "SELECT o.output_id AS output_id, o.vout AS vout, o.satoshis AS satoshis, \
             hex(o.locking_script) AS script, (o.spendable = 1 OR (",
     recoverable!(),
-    ")) AS live \
+    ")) AS live, t.transaction_id AS of_row, \
+            CASE WHEN t.is_outgoing = 0 AND o.purpose = 'receive' \
+                      AND o.basket_id IS NOT NULL THEN ",
+    missing!(),
+    " ELSE '' END AS missing \
      FROM transactions t JOIN outputs o ON o.transaction_id = t.transaction_id \
      WHERE t.txid = ? AND t.status = 'failed'"
 );
@@ -171,12 +190,16 @@ const OUTPUTS_SQL: &str = concat!(
 /// everything a judgment rests on, with the time of each one's last write.
 macro_rules! as_stored {
     () => {
-        "(SELECT json_group_array(json(one)) FROM ( \
+        concat!(
+            "(SELECT json_group_array(json(one)) FROM ( \
             SELECT json_array(t.transaction_id, t.user_id, t.is_outgoing, t.updated_at, \
                 o.output_id, o.vout, o.satoshis, o.spendable, o.spent_by, o.basket_id, \
-                o.purpose, o.change, o.custom_instructions IS NULL, o.updated_at) AS one \
+                o.purpose, o.change, o.custom_instructions IS NULL, o.updated_at, ",
+            missing!(),
+            ") AS one \
             FROM transactions t LEFT JOIN outputs o ON o.transaction_id = t.transaction_id \
             WHERE t.txid = ?1 AND t.status = 'failed' ORDER BY t.transaction_id, o.output_id))"
+        )
     };
 }
 
@@ -324,6 +347,7 @@ enum Verdict {
     NoCheckedProof,
     TooShallow,
     BytesDoNotMatch,
+    LacksSigningData,
     SpentElsewhere,
     NotWritten,
 }
@@ -340,6 +364,7 @@ impl Verdict {
             Verdict::NoCheckedProof => "noCheckedProof",
             Verdict::TooShallow => "tooShallow",
             Verdict::BytesDoNotMatch => "bytesDoNotMatch",
+            Verdict::LacksSigningData => "lacksSigningData",
             Verdict::SpentElsewhere => "spentElsewhere",
             Verdict::NotWritten => "notWritten",
         }
@@ -382,13 +407,16 @@ impl Finding {
 }
 
 /// An output of a row the recovery would complete, as stored; `live`, whether
-/// it reads offered once the row is completed.
+/// it reads offered once the row is completed; `missing`, the columns it is
+/// signed with that it does not hold (`missing!`).
 #[derive(Debug, Clone)]
 struct Held {
+    row: i64,
     vout: u32,
     satoshis: u64,
     script: Option<Vec<u8>>,
     live: bool,
+    missing: String,
 }
 
 /// What this server stores of a transaction: each copy of its bytes, every
@@ -461,8 +489,22 @@ fn outputs_match(raw: &[u8], held: &[Held]) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// The received outputs a recovery would leave offered without what they are
+/// signed with: the row, the output and the names of the columns.
+fn unsigned(held: &[Held]) -> Option<String> {
+    let lacking = held.iter().filter(|o| o.live && !o.missing.is_empty());
+    let named: Vec<String> = lacking
+        .map(|o| {
+            let columns = o.missing.trim_end_matches(',').replace(',', ", ");
+            format!("row {} output {} lacks {columns}", o.row, o.vout)
+        })
+        .collect();
+    (!named.is_empty()).then(|| named.join("; "))
+}
+
 /// Every check of a transaction a network source calls mined. `headers` is the
-/// header service alone, and `tip` its tip.
+/// header service alone, and `tip` its tip. What the store alone answers comes
+/// first: no later look finds it otherwise.
 async fn judge<P: ProofService, H: HeaderService>(
     proofs: &P,
     headers: &H,
@@ -470,6 +512,9 @@ async fn judge<P: ProofService, H: HeaderService>(
     txid: &str,
     stored: &Stored,
 ) -> std::result::Result<Proven, Finding> {
+    if let Some(why) = unsigned(&stored.held) {
+        return Err(Finding::new(Verdict::LacksSigningData, why));
+    }
     let none = |why: String| Finding::new(Verdict::NoCheckedProof, why);
     let proof = match proofs.get_proof(txid).await {
         Ok(Some(proof)) => proof,
@@ -733,6 +778,8 @@ struct HeldRow {
     satoshis: f64,
     script: Option<String>,
     live: f64,
+    of_row: f64,
+    missing: String,
 }
 
 /// What this server stores of the transaction; `None` where no received row
@@ -776,12 +823,14 @@ async fn read_stored(db: &D1Database, blobs: &Bucket, txid: &str) -> Result<Opti
             .filter(|h| !h.is_empty())
             .and_then(|h| hex::decode(h).ok());
         stored.held.push(Held {
+            row: row.of_row as i64,
             vout: row.vout as u32,
             satoshis: row.satoshis as u64,
             script: store
                 .get("outputs", row.output_id as i64, "locking_script", in_row)
                 .await?,
             live: row.live != 0.0,
+            missing: row.missing,
         });
     }
     Ok(Some(stored))
@@ -1032,10 +1081,12 @@ mod tests {
         let stored = Stored {
             bytes: vec![raw.clone()],
             held: vec![Held {
+                row: 1,
                 vout: 0,
                 satoshis: 1000,
                 script: Some(vec![0x51]),
                 live: true,
+                missing: String::new(),
             }],
             state: String::new(),
         };
@@ -1610,6 +1661,124 @@ mod tests {
         assert!(sources.asked.borrow().is_empty());
     }
 
+    /// The judged outputs of the transaction, as the store's statement tells
+    /// them.
+    fn held_of(conn: &Connection, txid: &str) -> Vec<Held> {
+        conn.prepare(OUTPUTS_SQL)
+            .unwrap()
+            .query_map([txid], |r| {
+                Ok(Held {
+                    vout: r.get("vout")?,
+                    satoshis: r.get::<_, i64>("satoshis")? as u64,
+                    script: Some(hex::decode(r.get::<_, String>("script")?).unwrap()),
+                    live: r.get("live")?,
+                    row: r.get("of_row")?,
+                    missing: r.get("missing")?,
+                })
+            })
+            .unwrap()
+            .map(|o| o.unwrap())
+            .collect()
+    }
+
+    /// A received row of outputs 0 and 1, in the bytes both; `lack` is run on
+    /// the store, where each holds all it is signed with.
+    async fn judged_with(offered: i64, lack: &str) -> (Option<Finding>, usize) {
+        let (_, _, mut sources, _, _) = payment();
+        let mut raw = vec![1, 0, 0, 0, 1];
+        raw.extend([0x22; 32]);
+        raw.extend([0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 2]);
+        for _ in 0..2 {
+            raw.extend(1000u64.to_le_bytes());
+            raw.extend([1, 0x51]);
+        }
+        raw.extend([0; 4]);
+        let mut id = bsv_sdk::sha256d(&raw).to_vec();
+        id.reverse();
+        let txid = hex::encode(id);
+        let (path, root) = path(&txid);
+        sources.path = Ok(Some(path));
+        let conn = db();
+        let row = Row {
+            id: 1,
+            user: 1,
+            status: "failed",
+            outgoing: false,
+            txid: &txid,
+            raw_tx: &raw,
+        };
+        transaction(&conn, &row);
+        output(&conn, &row, 0, "payment");
+        output(&conn, &row, 1, "payment");
+        conn.execute_batch(&format!(
+            "UPDATE outputs SET sender_identity_key = 'k', derivation_prefix = 'p', \
+                 derivation_suffix = 's';
+             UPDATE outputs SET spendable = {offered} WHERE vout = 1;
+             {lack}"
+        ))
+        .unwrap();
+        let stored = Stored {
+            bytes: vec![raw.clone()],
+            held: held_of(&conn, &txid),
+            state: state(&conn, &txid),
+        };
+        let judged = judge(&sources, &Headers(Some(root)), TIP, &txid, &stored).await;
+        let asked = sources.asked.borrow().len();
+        (judged.err(), asked)
+    }
+
+    #[tokio::test]
+    async fn a_received_output_without_what_it_is_signed_with_leaves_its_row_at_the_first_look() {
+        for offered in [0, 1] {
+            assert_eq!(judged_with(offered, "").await, (None, 2));
+            for column in [
+                "sender_identity_key",
+                "derivation_prefix",
+                "derivation_suffix",
+            ] {
+                for value in ["NULL", "''"] {
+                    let lack = format!("UPDATE outputs SET {column} = {value} WHERE vout = 1");
+                    let (finding, asked) = judged_with(offered, &lack).await;
+                    let finding = finding.unwrap_or_else(|| panic!("{lack}: passed"));
+                    assert_eq!(finding.verdict, Verdict::LacksSigningData, "{lack}");
+                    assert_eq!(
+                        finding.why.unwrap(),
+                        format!("row 1 output 1 lacks {column}")
+                    );
+                    assert!(!finding.verdict.asked_again());
+                    assert_eq!(asked, 0, "{lack}");
+                }
+            }
+        }
+        // Every one that lacks something is named, with all it lacks.
+        let (finding, _) = judged_with(
+            0,
+            "UPDATE outputs SET derivation_prefix = NULL;
+             UPDATE outputs SET sender_identity_key = '' WHERE vout = 1",
+        )
+        .await;
+        assert_eq!(
+            finding.unwrap().why.unwrap(),
+            "row 1 output 0 lacks derivation_prefix; \
+             row 1 output 1 lacks sender_identity_key, derivation_prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_output_the_look_does_not_offer_is_not_asked_what_it_is_signed_with() {
+        let bare = "UPDATE outputs SET sender_identity_key = NULL, derivation_prefix = NULL, \
+                        derivation_suffix = NULL WHERE vout = 1;";
+        // Given up; spent; an own row's.
+        for (change, asked) in [
+            ("UPDATE outputs SET basket_id = NULL WHERE vout = 1", 1),
+            ("UPDATE outputs SET spent_by = 1 WHERE vout = 1", 1),
+            ("UPDATE transactions SET is_outgoing = 1", 2),
+        ] {
+            let judged = judged_with(0, &format!("{bare} {change}")).await;
+            assert_eq!(judged, (None, asked), "{change}");
+        }
+    }
+
     #[test]
     fn the_outputs_judged_are_all_of_the_failed_rows_and_the_live_ones_are_told() {
         let (raw, txid) = raw_tx(0x22, 1000);
@@ -1641,6 +1810,7 @@ mod tests {
             "UPDATE outputs SET satoshis = 7 WHERE output_id = 3",
             "UPDATE outputs SET updated_at = 'x' WHERE output_id = 5",
             "UPDATE outputs SET basket_id = 1 WHERE output_id = 2",
+            "UPDATE outputs SET derivation_suffix = 's' WHERE output_id = 1",
             // The received rows left `failed` and an own row stays.
             "UPDATE transactions SET status = 'unproven' WHERE is_outgoing = 0",
             // Another user's row joins them.

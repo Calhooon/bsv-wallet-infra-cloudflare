@@ -357,8 +357,13 @@ await check('q1 a thousand kept requests made long ago, all due: a young one is 
   assert.deepEqual(await w.read(p), { ...RECOVERED, req: 'completed' })
 }))
 
-// The one-time look. A store with a control (a stored proof 100 blocks deep or more).
-const looked = async (recovery, f) => using(recovery, async w => {
+// What a received output is signed with, written on its row: the sender's key, the prefix, the suffix.
+const signedWith = { sender_identity_key: '02' + '11'.repeat(32), derivation_prefix: 'cHJlZml4', derivation_suffix: 'c3VmZml4' }
+const sign = (w, output, but = {}) => w.exec('UPDATE outputs SET sender_identity_key = ?, derivation_prefix = ?, derivation_suffix = ? WHERE output_id = ?', ...Object.values({ ...signedWith, ...but }), output)
+// The one-time look. A store with a control (a stored proof 100 blocks deep or more), whose
+// payments hold what they are signed with.
+const looked = async (recovery, f) => using(recovery, async booted => {
+  const w = { ...booted, payment: async (to, options) => { const p = await booted.payment(to, options); await sign(booted, p.output); return p } }
   const a = await w.user(), b = await w.user()
   const control = await w.payment(a, { status: 'completed' })
   await w.exec('UPDATE transactions SET proven_tx_id = ? WHERE transaction_id = ?', await w.prove(control), control.row)
@@ -504,10 +509,11 @@ await check('o10 off after the first run and on again: nothing written while off
   assert.deepEqual(ends[1], ends[0]); assert.equal(ends[0].counts.recovered, 13)
 })
 // A failed row with a held output and one that already reads offered.
-const twoOutputs = async (w, a, { satoshis = 1000 } = {}) => {
+const twoOutputs = async (w, a, { satoshis = 1000, offered = 1 } = {}) => {
   const tx = rawTwo(Buffer.alloc(32, 0x99), 9001), height = 899500, p = await w.payment(a, { of: { tx, height } })
   w.net.mined.set(p.txid, { ...bump(tx, height), height }); w.net.roots.set(height, p.root)
-  const second = await w.exec("INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, locking_script, script_length, created_at, updated_at) VALUES (?, ?, ?, 1, 1, 1, ?, 'storage', 'receive', 'P2PKH', ?, X'51', 1, ?, ?)", a.id, p.row, a.basket, satoshis, p.txid, LONG_AGO, LONG_AGO)
+  const second = await w.exec("INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, locking_script, script_length, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 1, ?, 'storage', 'receive', 'P2PKH', ?, X'51', 1, ?, ?)", a.id, p.row, a.basket, offered, satoshis, p.txid, LONG_AGO, LONG_AGO)
+  await sign(w, second.meta.last_row_id)
   return { p, second: second.meta.last_row_id }
 }
 for (const [name, options, set, verdict] of [
@@ -575,6 +581,57 @@ await check('o16 a row with no answer that another road completes before its nex
   assert.deepEqual((await w.events('received_recovery')).map(e => [e.verdict, e.closed, e.heldSatoshis, e.offeredSatoshis]), [['noLongerFailed', 1, 1000, 1000]])
   const [end] = await w.events('received_recovery_end')
   assert.deepEqual(end.after, { failed: 0, heldSatoshis: 0, offeredSatoshis: 1000 })
+}))
+// A row that lacks what an output is signed with: dry names it and writes nothing else, on leaves
+// every column of the row and its outputs, each record closed at its first look.
+const leftUnsigned = async (w, p, why) => {
+  const before = await w.tables(), named = e => [e.transactionId, e.verdict, e.why, e.looks, e.closed, e.offeredSatoshis]
+  const expected = [[p.row, 'lacksSigningData', why, 1, 1, 0]]
+  await w.monitor()
+  assert.deepEqual((await w.events('received_recovery_dry')).map(named), expected)
+  assert.equal(await w.tables(), before)
+  await w.setting('on')
+  await w.monitor(); await w.monitor()
+  assert.deepEqual((await w.events('received_recovery')).map(named), expected)
+  assert.equal(await w.tables(), before)
+  const strip = ({ when, ...e }) => e
+  assert.deepEqual((await w.events('received_recovery')).map(strip), (await w.events('received_recovery_dry')).map(strip))
+  const [end] = await w.events('received_recovery_end')
+  assert.deepEqual(end.verdicts, { lacksSigningData: 1 })
+}
+for (const [name, column, value] of [
+  ['no derivation suffix', 'derivation_suffix', null],
+  ['no derivation prefix', 'derivation_prefix', null],
+  ['no sender\'s key', 'sender_identity_key', null],
+  ['an empty derivation suffix', 'derivation_suffix', ''],
+]) {
+  await check(`o17 a mined payment, unspent, whose output holds ${name}: dry names it, on leaves it failed and held, closed at the first look`, () => looked('dry', async (w, a) => {
+    const p = await w.payment(a)
+    await sign(w, p.output, { [column]: value })
+    await leftUnsigned(w, p, `row ${p.row} output 0 lacks ${column}`)
+    assert.deepEqual(await w.read(p), { tx: 'failed', linked: false, offered: 0, labels: [], req: null })
+  }))
+}
+for (const offered of [0, 1]) {
+  await check(`o18 a row of two outputs, one that holds what it is signed with and one, ${offered ? 'already offered' : 'held'}, that does not: the whole row left`, () => looked('dry', async (w, a) => {
+    const { p, second } = await twoOutputs(w, a, { offered })
+    await sign(w, second, { derivation_suffix: null })
+    await leftUnsigned(w, p, `row ${p.row} output 1 lacks derivation_suffix`)
+    assert.equal((await w.read(p)).offered, 0)
+    assert.equal((await w.first('SELECT spendable FROM outputs WHERE output_id = ?', second)).spendable, offered)
+  }))
+}
+await check('o19 a payment that holds all it is signed with beside one that does not, in one run: the first completed and offered, the second left, and the end record tells both', () => looked('on', async (w, a) => {
+  const whole = await w.payment(a), bare = await w.payment(a)
+  await sign(w, bare.output, { derivation_suffix: null })
+  await w.monitor()
+  assert.deepEqual(await w.read(whole), { ...RECOVERED, req: null })
+  assert.deepEqual(await w.read(bare), { tx: 'failed', linked: false, offered: 0, labels: [], req: null })
+  await w.monitor()
+  assert.deepEqual(await verdictsOf(w, 'received_recovery'), { [whole.row]: 'recovered', [bare.row]: 'lacksSigningData' })
+  const [end] = await w.events('received_recovery_end')
+  assert.deepEqual(end.verdicts, { recovered: 1, lacksSigningData: 1 })
+  assert.deepEqual([end.before, end.after], [{ failed: 2, heldSatoshis: 2000, offeredSatoshis: 0 }, { failed: 1, heldSatoshis: 1000, offeredSatoshis: 1000 }])
 }))
 await check('g1 the hourly purge: a refused request a failed received row needs is kept; one no such row needs goes', () => using(undefined, async w => {
   const a = await w.user(), reqs = []

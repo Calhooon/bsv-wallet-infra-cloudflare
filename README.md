@@ -254,13 +254,16 @@ asks for the proof, checks it against the header service, 100 blocks deep or
 more, checks every stored output of those rows against the transaction's bytes,
 and asks a second source that none that is offered, or would be, is spent. A
 row that passes is completed, offered and labelled as above; any other is left
-as it is, and so is one that was written between the look and its batch. Every
-row gets a record in `monitor_events` (`received_recovery`) with its verdict,
-written in the same batch as the row. A row with no answer, or whose batch
-failed, is looked at three times, twelve hours apart, and then closed by name;
-one that another road took out of failed is closed as `noLongerFailed`. The last
-run writes `received_recovery_end` with the sums of the records. Set to `dry`,
-it makes the same checks and writes the records alone (`received_recovery_dry`,
+as it is, and so is one that was written between the look and its batch. A row
+with a received output that lacks the sender's key, the derivation prefix or
+the derivation suffix is left too, and closed at its first look as
+`lacksSigningData`, with the output and the columns it lacks. Every row gets a
+record in `monitor_events` (`received_recovery`) with its verdict, written in
+the same batch as the row. A row with no answer, or whose batch failed, is
+looked at three times, twelve hours apart, and then closed by name; one that
+another road took out of failed is closed as `noLongerFailed`. The last run
+writes `received_recovery_end` with the sums of the records. Set to `dry`, it
+makes the same checks and writes the records alone (`received_recovery_dry`,
 `received_recovery_dry_end`). A look that is over is not started again.
 
 The JSON-RPC `migrate` writes nothing: it answers the stored chain, as the
