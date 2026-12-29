@@ -304,12 +304,13 @@ fn walk_tx(cur: &mut Cursor<'_>, partial: &mut TxCounts) -> Option<TxCounts> {
     })
 }
 
-/// Measure a raw transaction.
+/// Measure a raw transaction: readable where the bytes are one transaction
+/// whole, with none after it.
 pub fn measure_tx(raw: &[u8]) -> (TxCounts, bool) {
     let mut cur = Cursor { bytes: raw, at: 0 };
     let mut partial = TxCounts::default();
     match walk_tx(&mut cur, &mut partial) {
-        Some(tx) => (tx, true),
+        Some(tx) => (tx, cur.at == raw.len()),
         None => (
             TxCounts {
                 bytes: cur.at as u64,
@@ -684,6 +685,17 @@ mod tests {
         let (cut, readable) = measure_tx(&raw[..raw.len() - 1]);
         assert!(!readable);
         assert_eq!((cut.inputs, cut.outputs), (3, 4));
+    }
+
+    #[test]
+    fn a_byte_after_a_raw_transaction_is_not_read_as_part_of_it() {
+        let mut raw = tx(3, 4, 10, 0);
+        raw.push(0);
+        assert!(!measure_tx(&raw).1);
+        match admit_tx(&raw, None) {
+            Err(Error::ValidationError(m)) => assert_eq!(m, TX_UNREADABLE),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

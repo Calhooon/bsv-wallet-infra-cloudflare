@@ -13,7 +13,7 @@ use rust_wallet_infra::node_word::NodeWord;
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
 use rust_wallet_infra::storage::tracker_rule::{
-    confiscation_carried, confiscation_refused, judgment_before_send, SendJudgment,
+    confiscation_carried, confiscation_refused, judgment_before_send, parents_to_ask, SendJudgment,
 };
 
 #[path = "support/beef_shapes.rs"]
@@ -246,8 +246,8 @@ fn send(stored: &[u8], raw: &[u8]) -> Result<SendJudgment, String> {
 }
 
 /// The action's own transaction, an unproven ancestor in its input BEEF, or an
-/// unproven entry it does not spend: refused, where the judgment alone would
-/// leave the last to be sent. One with its proof is not refused for it.
+/// unproven entry it does not spend: refused. One with its proof is not
+/// refused for it.
 #[test]
 fn an_action_whose_bundle_carries_a_confiscation_form_is_refused() {
     let refused = |of: &[u8]| {
@@ -270,7 +270,7 @@ fn an_action_whose_bundle_carries_a_confiscation_form_is_refused() {
         for stored in both_versions(&[coin.clone(), itself.clone()], &[0]) {
             assert_eq!(send(&stored, &after).unwrap_err(), refused(&itself));
             assert_eq!(send(&stored, &beside).unwrap_err(), refused(&itself));
-            // The judgment of the bundle refuses it as well, never "not judged".
+            // The judgment of the bundle refuses it as well.
             let word = NodeWord::at(tip());
             let judged = block_on(judgment_before_send(&stored, &after, &word));
             assert!(
@@ -284,4 +284,43 @@ fn an_action_whose_bundle_carries_a_confiscation_form_is_refused() {
             }
         }
     }
+}
+
+/// What the test cannot read it does not pass: an action's own bytes, or its
+/// input BEEF's, cut short or with a byte after them. Read whole, the test
+/// answers the parents it still asks for: those the BEEF gives neither in
+/// bytes nor by a proof.
+#[test]
+fn an_action_whose_bytes_cannot_be_read_is_not_passed() {
+    let told =
+        |raw: &[u8], stored: Option<&[u8]>| match parents_to_ask("processAction", raw, stored) {
+            Err(Error::ValidationError(words)) => Err(words),
+            Err(other) => panic!("not a refused argument: {other}"),
+            Ok(parents) => Ok(parents.into_iter().collect::<Vec<_>>()),
+        };
+    let longer = |bytes: &[u8]| [bytes, &[0]].concat();
+    let coin = coin();
+    let parent = tx(id(&coin), 0, &[(900, TRUE)]);
+    let unread = "Failed to parse the transaction: it cannot be read to its end";
+    for lock in [FORM, TRUE] {
+        let own = tx(id(&parent), 0, &[(0, lock), (800, TRUE)]);
+        for stored in both_versions(&[coin.clone(), parent.clone()], &[0]) {
+            for bytes in [&longer(&own)[..], &own[..own.len() - 1], &[]] {
+                assert_eq!(told(bytes, Some(&stored)), Err(unread.to_string()));
+                assert_eq!(told(bytes, None), Err(unread.to_string()));
+            }
+            for bytes in [&longer(&stored)[..], &stored[..stored.len() - 1], &[]] {
+                let large = "the transaction is too large to process";
+                assert_eq!(told(&own, Some(bytes)), Err(large.to_string()));
+            }
+        }
+    }
+    let own = tx(id(&parent), 0, &[(800, TRUE)]);
+    for stored in both_versions(&[coin.clone(), parent.clone()], &[0]) {
+        assert_eq!(told(&own, Some(&stored)), Ok(vec![]));
+    }
+    for stored in both_versions(std::slice::from_ref(&coin), &[0]) {
+        assert_eq!(told(&own, Some(&stored)), Ok(vec![display(&parent)]));
+    }
+    assert_eq!(told(&own, None), Ok(vec![display(&parent)]));
 }

@@ -371,14 +371,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         // path did not until the 2026-07-13 Arcade migration surfaced it, since Arcade
         // rejects bare raw txs outright instead of quietly accepting them).
         let input_beef_bytes = match tx_row.input_beef.as_deref().filter(|h| !h.is_empty()) {
-            Some(h) => hex::decode(h).ok(),
+            Some(h) => Some(hex::decode(h).map_err(|e| Error::InternalError(e.to_string()))?),
+            // A read that fails ends the call: what the BEEF carries is not known.
             None => {
                 let store = crate::r2::BlobStore::new(self.blobs);
-                store
-                    .get("transactions", tx_id, "input_beef", None)
-                    .await
-                    .ok()
-                    .flatten()
+                store.get("transactions", tx_id, "input_beef", None).await?
             }
         };
 
@@ -450,13 +447,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
         self.admit_heavy(weight).await?;
         // In every mode, before anything is judged, written or sent.
-        self.refuse_confiscation(
-            user_id,
+        let parents = super::tracker_rule::parents_to_ask(
             "processAction",
             raw_tx,
             input_beef_bytes.as_deref(),
-        )
-        .await?;
+        )?;
+        self.refuse_stored_confiscation(user_id, "processAction", &parents)
+            .await?;
         let judged = match &bundle {
             Some(bundle) => Some(self.judge_bundle(bundle).await),
             None => None,
@@ -469,9 +466,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             Some(SendJudgment::NotJudged(words)) => not_judged.push(words),
             Some(SendJudgment::Taken) | None => {}
         }
+        // The companions' stored parents are asked for once, together.
+        let mut parents = std::collections::BTreeSet::new();
         for sw_txid in companions {
             match self
-                .judge_held(user_id, sw_txid, weight_of(sw_txid))
+                .judge_held(user_id, sw_txid, weight_of(sw_txid), &mut parents)
                 .await?
             {
                 Some(SendJudgment::Refused(e)) => return Err(e),
@@ -479,6 +478,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 Some(SendJudgment::Taken) | None => {}
             }
         }
+        self.refuse_stored_confiscation(user_id, "processAction", &parents)
+            .await?;
         for words in &not_judged {
             worker::console_log!("processAction: not judged, sent: {}", words);
         }
@@ -974,7 +975,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// The judgment of the caller's held transaction `txid` as a `sendWith`
     /// sends it ([`SendJudgment`]): its stored request's bytes and input
     /// BEEF, neither carrying a transaction of the node's confiscation form
-    /// with no proof ([`refuse_confiscation`](Self::refuse_confiscation)).
+    /// with no proof ([`parents_to_ask`](super::tracker_rule::parents_to_ask),
+    /// whose answer is added to `parents` for the caller to ask for).
     /// `None` when nothing of the caller's is held under `txid`, or the
     /// request keeps no input BEEF, or the two are more bytes than
     /// `weighed`, what [`held_weights`](Self::held_weights) answered in this
@@ -984,6 +986,7 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         user_id: i64,
         txid: &str,
         weighed: u64,
+        parents: &mut std::collections::BTreeSet<String>,
     ) -> Result<Option<SendJudgment>> {
         #[derive(Deserialize)]
         struct Held {
@@ -1015,8 +1018,11 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .await?
             }
         };
-        self.refuse_confiscation(user_id, "processAction", &raw_tx, input_beef.as_deref())
-            .await?;
+        parents.extend(super::tracker_rule::parents_to_ask(
+            "processAction",
+            &raw_tx,
+            input_beef.as_deref(),
+        )?);
         Ok(match input_beef {
             Some(input_beef) if (raw_tx.len() + input_beef.len()) as u64 <= weighed => {
                 self.judgment_before_send(&input_beef, &raw_tx).await
@@ -1135,8 +1141,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             transaction_id: f64,
             raw_tx: String,
             proven: f64,
+            in_request: Option<String>,
         }
-        let row: Option<Row> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx, EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = transactions.txid) AS proven FROM transactions WHERE txid = ? AND user_id = ?")
+        let row: Option<Row> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx, EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = transactions.txid) AS proven, CASE WHEN length(raw_tx) > 0 THEN NULL ELSE (SELECT hex(r.raw_tx) FROM proven_tx_reqs r WHERE r.txid = transactions.txid) END AS in_request FROM transactions WHERE txid = ? AND user_id = ?")
             .bind(txid).bind(user_id).fetch_optional(self.db).await?;
         let Some(row) = row else {
             return Err(Error::NotFound("transaction not found for caller".into()));
@@ -1159,14 +1166,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .await?
         };
         self.admit_heavy(weighed).await?;
-        let bytes = self
-            .stored_raw_tx(row.transaction_id as i64, &row.raw_tx)
-            .await?;
+        let id = row.transaction_id as i64;
         // Before the first note, whatever the result posted; a transaction
-        // with a stored proof is not asked for.
-        if let Some(raw) = bytes.as_deref().filter(|_| row.proven == 0.0) {
-            self.refuse_confiscation(user_id, "updateTransactionStatusAfterBroadcast", raw, None)
+        // with a stored proof is not asked for. Its bytes are its row's, else
+        // its request's, and the bucket is read where neither holds them.
+        let mut read = None;
+        if row.proven == 0.0 {
+            let in_request = row.in_request.as_deref().filter(|h| !h.is_empty());
+            let in_a_row = in_request.unwrap_or(&row.raw_tx);
+            let raw = super::tracker_rule::held_bytes(id, self.stored_raw_tx(id, in_a_row).await?)?;
+            let method = "updateTransactionStatusAfterBroadcast";
+            let parents = super::tracker_rule::parents_to_ask(method, &raw, None)?;
+            self.refuse_stored_confiscation(user_id, method, &parents)
                 .await?;
+            read = in_request.is_none().then_some(raw);
         }
         for note in notes {
             let mut note = note.clone();
@@ -1184,6 +1197,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
         .await?;
         if !success {
+            let bytes = match read {
+                Some(bytes) => Some(bytes),
+                None => self.stored_raw_tx(id, &row.raw_tx).await?,
+            };
             if let Some(bytes) = bytes {
                 if compute_txid(&bytes) == txid {
                     if let Some(ScriptRefusal::Fails(reason)) =

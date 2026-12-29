@@ -1720,6 +1720,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
     /// `BroadcastService`/`ProofService` trait bounds already on `StorageD1` to
     /// call out to WoC/ARC. Caches the raw tx in `proven_tx_reqs` for future
     /// builds (best-effort INSERT OR IGNORE).
+    ///
+    /// A transaction of the node's confiscation form with no proof, and bytes
+    /// that are not one transaction, are not cached, and the build ends as for
+    /// an ancestor that is missing.
     async fn try_network_fallback(&self, txid: &str) -> Result<Option<BeefTxData>> {
         let raw_tx = match self.broadcast.get_raw_tx(txid).await {
             Ok(Some(bytes)) => bytes,
@@ -1736,6 +1740,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
             raw_tx.len()
         );
 
+        // The merkle proof, if there is one — don't fail if none available.
+        let merkle_path = match self.broadcast.get_proof(txid).await {
+            Ok(Some(proof)) => Some(proof.merkle_path_binary),
+            _ => None,
+        };
+
+        let taken = match super::tracker_rule::confiscating(&raw_tx) {
+            Ok(None) => true,
+            Ok(Some(of_the_form)) => self.proves(&of_the_form, merkle_path.as_deref()).await,
+            Err(_) => false,
+        };
+        if !taken {
+            return Err(Error::ValidationError(format!(
+                "inputBEEF: BEEF structure is invalid (missing_inputs={:?})",
+                [txid]
+            )));
+        }
+
         // Cache for future builds (best-effort — don't fail the build if cache insert fails).
         let now = Utc::now();
         let _ = Query::new(
@@ -1750,16 +1772,23 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         .execute(self.db)
         .await;
 
-        // Also try to fetch a merkle proof — don't fail if none available.
-        let merkle_path = match self.broadcast.get_proof(txid).await {
-            Ok(Some(proof)) => Some(proof.merkle_path_binary),
-            _ => None,
-        };
-
         Ok(Some(BeefTxData {
             raw_tx,
             merkle_path,
         }))
+    }
+
+    /// Whether `merkle_path` proves `txid`, its root the header service's at
+    /// its height where one is configured.
+    async fn proves(&self, txid: &str, merkle_path: Option<&[u8]>) -> bool {
+        use crate::services::chaintracker::HeaderService;
+        let Some((height, root)) = merkle_path.and_then(|path| root_proving(txid, path)) else {
+            return false;
+        };
+        match self.header_provider {
+            Some(headers) => headers.is_valid_root_for_height(&root, height).await == Ok(true),
+            None => true,
+        }
     }
 }
 
@@ -1884,6 +1913,16 @@ fn named_inputs_short(named: u64, outputs: u64, fee: u64) -> Error {
         "createAction: the named inputs ({named} sats) do not cover the outputs ({outputs} sats) \
          and the fee (~{fee} sats); options.namedInputsOnly adds no other input"
     ))
+}
+
+/// The height and the root of `merkle_path`, if it holds `txid`.
+fn root_proving(txid: &str, merkle_path: &[u8]) -> Option<(u32, String)> {
+    let path = MerklePath::from_binary(merkle_path).ok()?;
+    let txid = Txid::from_hex(txid)
+        .ok()
+        .filter(|txid| path.contains(*txid))?;
+    let root = path.compute_root(Some(txid)).ok()?;
+    Some((path.block_height, root.to_string()))
 }
 
 /// The first three ids as text, for a refusal's words.

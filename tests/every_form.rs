@@ -1377,9 +1377,8 @@ const CONFISCATION: [u8; 7] = [0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78];
 /// input BEEF is refused by the form before its judgment. Where none does, no
 /// answer names the form. Each transaction of the form is asked alone too, as
 /// a stored parent and a companion's own transaction are. The same bundles
-/// with the marker's last byte moved are answered as well: how many of them a
-/// door takes is how many the form alone refuses. So that a door would take
-/// many, one set in two is plain: every other lock passes in every era, every
+/// with the marker's last byte moved, near the form and not of it, are counted
+/// beside. One set in two is plain: every other lock passes in every era, every
 /// proof is carried and after Genesis, no coin is from outside, each
 /// transaction spends a proven coin beside its own, and each is written once,
 /// named where it is proven, one of the form named or not.
@@ -1509,11 +1508,11 @@ fn no_door_takes_stores_or_sends_an_unproven_transaction_of_the_confiscation_for
         let twin = inline(&near.write().bytes, tip).0 == A::Taken;
         let subject_is = of_the_form.contains(&last);
         tell(
-            "the form alone refuses: the subject",
+            "near the form, taken: the subject",
             unproven && twin && subject_is,
         );
         tell(
-            "the form alone refuses: another",
+            "near the form, taken: another",
             unproven && twin && !subject_is,
         );
         let (stored, subject) = near.stored();
@@ -1521,10 +1520,7 @@ fn no_door_takes_stores_or_sends_an_unproven_transaction_of_the_confiscation_for
             signer(&stored, &subject, tip),
             Some(SendJudgment::Refused(_))
         );
-        tell(
-            "the form alone keeps an action from its send",
-            carries && sent,
-        );
+        tell("near the form, an action not refused", carries && sent);
     }
     println!("{count} forms: {tally:?}; {} wrong", wrong.len());
     assert!(

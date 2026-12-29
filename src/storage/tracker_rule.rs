@@ -2,17 +2,18 @@
 //! A post result is a hint. Missing bytes never fail a tx; a spend the
 //! server did not judge is no verdict, never a failed script.
 use bsv_sdk::transaction::{
-    Beef, InputRefusal, SpendingTransaction, Transaction, TransactionOutput,
+    Beef, InputRefusal, MerkleHash, SpendingTransaction, Transaction, TransactionOutput, Txid,
 };
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::StorageD1;
-use crate::beef_at_rest::{confiscation_words, is_confiscation_form};
+use crate::beef_at_rest::{confiscation_marker_sql, confiscation_words, is_confiscation_form};
 use crate::coin_era::COIN_ERA_UNSETTLED;
 use crate::d1::{batch::BatchCollector, QVal, Query};
+use crate::door::beef_measure::{TX_TOO_LARGE, TX_UNREADABLE};
 use crate::error::{Error, Result};
 use crate::node_word::{NodeWord, NotJudged, SCRIPT_WORK_BUDGET};
 
@@ -125,29 +126,125 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
     not_judged
 }
 
-/// The txid of the transaction `raw`, if it is of the node's confiscation form
+/// `raw` as the one transaction it must be, or the refusal of bytes that are
+/// not: what the test below cannot read it does not pass.
+fn readable(raw: &[u8]) -> Result<Transaction> {
+    Transaction::from_binary(raw).map_err(|_| Error::ValidationError(TX_UNREADABLE.to_string()))
+}
+
+/// The txid of `tx`, if it is of the node's confiscation form
 /// ([`is_confiscation_form`]).
-fn confiscating(raw: &[u8]) -> Option<String> {
-    let tx = Transaction::from_binary(raw).ok()?;
+fn of_the_form(tx: &Transaction) -> Option<String> {
     let first = tx.outputs().first().map(|o| o.locking_script.to_binary());
     is_confiscation_form(first.as_deref()).then(|| tx.id())
+}
+
+/// The txid of the transaction `raw`, if it is of the node's confiscation
+/// form; bytes that are not one transaction are refused.
+pub fn confiscating(raw: &[u8]) -> Result<Option<String>> {
+    readable(raw).map(|tx| of_the_form(&tx))
+}
+
+/// Each txid a BUMP of `beef` holds, with that BUMP's place.
+fn proofs_of(beef: &Beef) -> HashSet<(MerkleHash, usize)> {
+    let of_one = |(at, bump): (usize, &bsv_sdk::transaction::MerklePath)| {
+        let leaves = bump.path.first().into_iter().flatten();
+        leaves
+            .filter_map(|leaf| leaf.hash())
+            .map(|hash| (hash, at))
+            .collect::<Vec<_>>()
+    };
+    beef.bumps().iter().enumerate().flat_map(of_one).collect()
+}
+
+/// `txid` as a leaf of a BUMP.
+fn leaf(txid: Txid) -> MerkleHash {
+    MerkleHash::from_display_bytes(txid.to_display_bytes())
 }
 
 /// The first transaction of the node's confiscation form that an action
 /// carries with no proof: the action's own transaction `raw_tx`, or an entry
 /// of its input BEEF, whether or not the action spends it, that names no BUMP
 /// carrying it. The whole input BEEF is read, as the whole of it is sent.
+/// Bytes of `raw_tx` that are not one transaction are for the caller to refuse
+/// ([`parents_to_ask`] does); a BEEF holds no entry of such bytes.
 pub fn confiscation_carried(raw_tx: &[u8], input_beef: Option<&Beef>) -> Option<String> {
     let of_the_beef = |beef: &Beef| {
+        let proofs = proofs_of(beef);
         beef.txs()
             .iter()
             .filter(|entry| {
-                let named = entry.bump_index().and_then(|i| beef.bumps().get(i));
-                !named.is_some_and(|bump| bump.contains(entry.txid()))
+                let named = entry.bump_index();
+                !named.is_some_and(|at| proofs.contains(&(leaf(entry.txid()), at)))
             })
-            .find_map(|entry| confiscating(entry.raw_tx()?))
+            .find_map(|entry| confiscating(entry.raw_tx()?).ok().flatten())
     };
-    confiscating(raw_tx).or_else(|| input_beef.and_then(of_the_beef))
+    let own = confiscating(raw_tx).ok().flatten();
+    own.or_else(|| input_beef.and_then(of_the_beef))
+}
+
+/// Refuses, for `method`, an action that carries a transaction of the node's
+/// confiscation form with no proof ([`confiscation_carried`]) or bytes this
+/// server cannot read, its own or its input BEEF's, and answers the txids
+/// whose stored bytes are still to be asked for: those it spends, or its input
+/// BEEF names, where the BEEF holds neither their bytes nor their proof.
+pub fn parents_to_ask(
+    method: &str,
+    raw_tx: &[u8],
+    input_beef: Option<&[u8]>,
+) -> Result<BTreeSet<String>> {
+    let tx = readable(raw_tx)?;
+    let beef = input_beef
+        .map(Beef::from_binary)
+        .transpose()
+        .map_err(|_| Error::ValidationError(TX_TOO_LARGE.to_string()))?;
+    if let Some(txid) = confiscation_carried(raw_tx, beef.as_ref()) {
+        return Err(confiscation_refused(method, &txid));
+    }
+    let mut named: HashSet<Txid> = tx.inputs().iter().filter_map(|i| i.source_txid).collect();
+    if let Some(beef) = &beef {
+        let proven: HashSet<_> = proofs_of(beef).into_iter().map(|(hash, _)| hash).collect();
+        named.extend(beef.txs().iter().map(|entry| entry.txid()));
+        named.retain(|txid| {
+            beef.find_txid(*txid).is_none_or(|e| e.is_txid_only()) && !proven.contains(&leaf(*txid))
+        });
+    }
+    Ok(named.iter().map(|txid| txid.to_string()).collect())
+}
+
+/// A stored transaction's bytes, read whole: none kept anywhere is the
+/// server's internal error, as a failed read is.
+pub(super) fn held_bytes(transaction_id: i64, read: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    read.ok_or_else(|| {
+        Error::InternalError(format!(
+            "R2 object transactions/{transaction_id}/raw_tx not found"
+        ))
+    })
+}
+
+/// The most txids one statement asks for, as one bound JSON array: under
+/// D1's 2 MB to a bound value.
+const ASKED_AT_ONCE: usize = 10_000;
+
+/// The most rows of [`stored_parents_sql`] read at once.
+const ROWS_AT_ONCE: usize = 20;
+
+/// Of the caller's stored transactions among the txids asked, with no stored
+/// proof, those whose bytes hold the form's marker or are in no row: the
+/// transaction's row, else its broadcast request's. The `+` keeps the lookup
+/// on the txids, not on every row of the caller's. Binds: user_id, the txids.
+fn stored_parents_sql(asked: &str) -> String {
+    format!(
+        "WITH parents AS (SELECT t.transaction_id, t.txid, \
+            CASE WHEN length(t.raw_tx) > 0 THEN t.raw_tx \
+                 ELSE (SELECT r.raw_tx FROM proven_tx_reqs r WHERE r.txid = t.txid) END AS raw_tx \
+            FROM transactions t WHERE +t.user_id = ? AND {asked} \
+              AND NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = t.txid)) \
+         SELECT transaction_id, txid, hex(raw_tx) AS raw_tx FROM parents \
+         WHERE coalesce(length(raw_tx), 0) = 0 OR instr(CAST(raw_tx AS BLOB), {}) > 0 \
+         ORDER BY txid, transaction_id LIMIT {ROWS_AT_ONCE}",
+        confiscation_marker_sql()
+    )
 }
 
 /// The refusal by `method` of an action that carries `txid`, a transaction of
@@ -421,60 +518,48 @@ pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value
 }
 
 impl<B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'_, B> {
-    /// Refuses, for `method`, an action that carries a transaction of the
-    /// node's confiscation form with no proof ([`confiscation_carried`]): its
-    /// own transaction `raw_tx`, an entry of its input BEEF, or a transaction
-    /// the caller has stored with no stored proof, where the action spends it
-    /// or its input BEEF names it and the BEEF holds neither its bytes nor its
-    /// proof. A transaction whose bytes are not held is no refusal. Reads
-    /// only.
-    pub(super) async fn refuse_confiscation(
+    /// Refuses, for `method`, an action one of whose `parents`
+    /// ([`parents_to_ask`]) the caller has stored, with no stored proof, and is
+    /// of the node's confiscation form, or keeps bytes that cannot be read. A
+    /// txid the caller has not stored is no refusal. Reads only: one statement,
+    /// and one more for each [`ROWS_AT_ONCE`] rows whose bytes hold the form's
+    /// marker; the bucket only for a transaction whose bytes are in no row.
+    pub(super) async fn refuse_stored_confiscation(
         &self,
         user_id: i64,
         method: &str,
-        raw_tx: &[u8],
-        input_beef: Option<&[u8]>,
+        parents: &BTreeSet<String>,
     ) -> Result<()> {
-        let beef = input_beef.and_then(|b| Beef::from_binary(b).ok());
-        if let Some(txid) = confiscation_carried(raw_tx, beef.as_ref()) {
-            return Err(confiscation_refused(method, &txid));
-        }
-        let mut named: HashSet<_> = Transaction::from_binary(raw_tx)
-            .map(|tx| tx.inputs().iter().filter_map(|i| i.source_txid).collect())
-            .unwrap_or_default();
-        if let Some(beef) = &beef {
-            named.extend(beef.txs().iter().map(|entry| entry.txid()));
-            named.retain(|txid| {
-                beef.find_txid(*txid).is_none_or(|e| e.is_txid_only())
-                    && beef.find_bump(*txid).is_none()
-            });
-        }
-        let mut named: Vec<String> = named.iter().map(|txid| txid.to_string()).collect();
-        named.sort_unstable();
         #[derive(Deserialize)]
         struct Stored {
             transaction_id: f64,
+            txid: String,
             raw_tx: String,
         }
-        for some in crate::d1::chunks::bind_chunks(&named, 1) {
-            let mut query = Query::new(format!(
-                "SELECT t.transaction_id, hex(t.raw_tx) AS raw_tx FROM transactions t \
-                 WHERE t.user_id = ? AND t.txid IN ({}) \
-                   AND NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = t.txid) \
-                 ORDER BY t.txid, t.transaction_id",
-                crate::d1::chunks::placeholders(some.len())
-            ))
-            .bind(user_id);
-            for txid in some {
-                query = query.bind(txid.as_str());
-            }
-            for row in query.fetch_all::<Stored>(self.db).await? {
-                let raw = self
-                    .stored_raw_tx(row.transaction_id as i64, &row.raw_tx)
+        let parents: Vec<QVal> = parents.iter().cloned().map(QVal::Text).collect();
+        for mut asked in parents.chunks(ASKED_AT_ONCE) {
+            while !asked.is_empty() {
+                let (among, txids) = crate::d1::chunks::json_in("t.txid", asked);
+                let rows: Vec<Stored> = Query::new(stored_parents_sql(&among))
+                    .bind(user_id)
+                    .bind(txids)
+                    .fetch_all(self.db)
                     .await?;
-                if let Some(txid) = raw.as_deref().and_then(confiscating) {
-                    return Err(confiscation_refused(method, &txid));
+                for row in &rows {
+                    let id = row.transaction_id as i64;
+                    let raw = held_bytes(id, self.stored_raw_tx(id, &row.raw_tx).await?)?;
+                    if let Some(txid) = confiscating(&raw)? {
+                        return Err(confiscation_refused(method, &txid));
+                    }
                 }
+                // The txids after the last one read.
+                asked = match rows.last() {
+                    Some(last) if rows.len() == ROWS_AT_ONCE => {
+                        let read = |v: &QVal| matches!(v, QVal::Text(t) if *t <= last.txid);
+                        &asked[asked.partition_point(read)..]
+                    }
+                    _ => &[],
+                };
             }
         }
         Ok(())

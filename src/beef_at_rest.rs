@@ -77,6 +77,13 @@ pub fn is_confiscation_form(first_script: Option<&[u8]>) -> bool {
     first_script.is_some_and(|script| script.starts_with(&CONFISCATION_FORM))
 }
 
+/// The marker as an SQL blob literal: a statement leaves out the stored bytes
+/// that hold it nowhere, which cannot be of the form, and
+/// [`is_confiscation_form`] tests the rest.
+pub(crate) fn confiscation_marker_sql() -> String {
+    format!("X'{}'", hex::encode(CONFISCATION_FORM))
+}
+
 /// What a refusal says of `txid` (display order), a transaction of the node's
 /// confiscation form that a call carries with no proof.
 pub fn confiscation_words(txid: &str) -> String {
