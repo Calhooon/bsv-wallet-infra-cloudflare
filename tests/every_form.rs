@@ -35,6 +35,8 @@
 //!   not there to spend, in every order of each payment: refused where the
 //!   payment rests on every spend that takes it, not judged where one is a
 //!   transaction's it does not rest on, and never taken.
+//! - `no_door_takes_stores_or_sends_an_unproven_transaction_of_the_confiscation_form`:
+//!   the node's confiscation form drawn into the same forms at every place.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -47,7 +49,9 @@ use rust_wallet_infra::error::Error;
 use rust_wallet_infra::node_word::{NodeWord, SCRIPT_WORK_FIGURE};
 use rust_wallet_infra::services::chaintracker::HeaderService;
 use rust_wallet_infra::storage::internalize_action::inline_script_check;
-use rust_wallet_infra::storage::tracker_rule::{judgment_before_send, SendJudgment};
+use rust_wallet_infra::storage::tracker_rule::{
+    confiscation_carried, judgment_before_send, SendJudgment,
+};
 
 #[path = "support/beef_shapes.rs"]
 mod beef_shapes;
@@ -1358,6 +1362,181 @@ fn every_form_answers_as_its_usual_form() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// The front of the node's confiscation form.
+const CONFISCATION: [u8; 7] = [0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78];
+
+/// The property: no door takes, stores or sends a call whose bundle carries an
+/// unproven transaction of the node's confiscation form. The forms are
+/// `every_form_answers_as_its_usual_form`'s, with one transaction or two of
+/// each set made of the form: the subject, a parent, an ancestor further up or
+/// one beside. Where a copy of one carries no proof, both payment doors answer
+/// the refusal of the form (read 13 bytes at a time, that or an earlier
+/// refusal, never a take), and an action over the same bundle as its stored
+/// input BEEF is refused by the form before its judgment. Where none does, no
+/// answer names the form. Each transaction of the form is asked alone too, as
+/// a stored parent and a companion's own transaction are. The same bundles
+/// with the marker's last byte moved are answered as well: how many of them a
+/// door takes is how many the form alone refuses. So that a door would take
+/// many, one set in two is plain: every other lock passes in every era, every
+/// proof is carried and after Genesis, no coin is from outside, each
+/// transaction spends a proven coin beside its own, and each is written once,
+/// named where it is proven, one of the form named or not.
+#[test]
+fn no_door_takes_stores_or_sends_an_unproven_transaction_of_the_confiscation_form() {
+    const WORDS: &str = "is of the node's confiscation form";
+    let named = |a: &A| matches!(a, A::Form(m) if m.contains(WORDS));
+    let count = forms_count();
+    let mut r = Rng(form_seed() ^ 0x6366_7478);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut tally: BTreeMap<&str, u64> = BTreeMap::new();
+    for n in 0..count {
+        let mut set = draw_set(&mut r);
+        let plain = r.below(2) == 0;
+        if plain {
+            // The proven coins that stand beside, one for each transaction.
+            let coins = set.len();
+            for t in &mut set {
+                t.locks.fill(ANY_ERA.to_vec());
+                (t.carried, t.outside) = (true, false);
+                t.spends.iter_mut().for_each(|(p, _)| *p += coins);
+            }
+            for (k, t) in set.iter_mut().enumerate() {
+                t.spends.push((k, 0));
+            }
+            let beside = (0..coins).map(|_| t(&[], &[ANY_ERA], Some(800_000)));
+            set.splice(0..0, beside);
+            // Each proof in a block of its own.
+            for (h, t) in (800_000..).zip(&mut set) {
+                t.mined = t.mined.map(|_| h);
+            }
+        }
+        let last = set.len() - 1;
+        let mut of_the_form = HashSet::new();
+        for _ in 0..1 + r.below(2) {
+            // One in three the subject; else a transaction whose first output
+            // no other spends, where the draw meets one.
+            let mut k = last;
+            if r.below(3) != 0 {
+                for _ in 0..8 {
+                    k = r.below(last as u64) as usize;
+                    if !set.iter().any(|t| t.spends.contains(&(k, 0))) {
+                        break;
+                    }
+                }
+            }
+            of_the_form.insert(k);
+        }
+        let mut near = set.clone();
+        for k in &of_the_form {
+            let mut lock = CONFISCATION.to_vec();
+            lock.extend(std::iter::repeat_n(0x51, r.below(3) as usize));
+            set[*k].locks[0].clone_from(&lock);
+            lock[6] ^= 1;
+            near[*k].locks[0] = lock;
+        }
+        let mut form = draw_form(&set, &mut r, n as u32);
+        if plain {
+            // Each transaction once, named where it is proven; one of the
+            // form named or not.
+            form.copies.sort_by_key(|(k, _)| *k);
+            form.copies.dedup_by_key(|(k, _)| *k);
+            for (k, name) in &mut form.copies {
+                *name = match set[*k].mined {
+                    Some(_) if !of_the_form.contains(k) || r.below(2) == 0 => Name::Named,
+                    _ => Name::Unnamed,
+                };
+            }
+        }
+        let tip = if plain {
+            Some(NOW)
+        } else {
+            draw_tip(&set, &mut r)
+        };
+        let near = Form {
+            set: &near,
+            salt: form.salt,
+            copies: form.copies.clone(),
+            version: form.version,
+        };
+        let no_proof = |k: usize, name: Name| {
+            of_the_form.contains(&k) && matches!(name, Name::Unnamed | Name::Wrong(_))
+        };
+        let unproven = form.copies.iter().any(|(k, name)| no_proof(*k, *name));
+        let in_the_store = form
+            .copies
+            .iter()
+            .any(|(k, name)| *k != last && no_proof(*k, *name));
+
+        let bytes = form.write().bytes;
+        let doors = [
+            ("inline", inline(&bytes, tip).0, true),
+            ("at rest", at_rest(&bytes, tip, 1 << 16).0, true),
+            ("at rest, 13 bytes", at_rest(&bytes, tip, 13).0, false),
+        ];
+        for (door, a, whole) in &doors {
+            let right = match (unproven, whole) {
+                (true, true) => named(a),
+                (true, false) => *a != A::Taken,
+                (false, _) => !named(a),
+            };
+            if !right {
+                wrong.push(format!("form {n}, {door}: {}", a.short()));
+            }
+        }
+
+        let (stored, subject) = form.stored();
+        let beef = bsv_sdk::transaction::Beef::from_binary(&stored).ok();
+        let refused = confiscation_carried(&subject, beef.as_ref()).is_some();
+        let carries = of_the_form.contains(&last) || (beef.is_some() && in_the_store);
+        if refused != carries {
+            wrong.push(format!("form {n}, the action: refused {refused}"));
+        }
+        for (k, raw) in raws(&set, form.salt).iter().enumerate() {
+            if confiscation_carried(raw, None).is_some() != of_the_form.contains(&k) {
+                wrong.push(format!("form {n}, transaction {k} alone"));
+            }
+        }
+
+        let mut tell = |what: &'static str, is: bool| {
+            *tally.entry(what).or_default() += u64::from(is);
+        };
+        tell("an unproven transaction of the form", unproven);
+        tell("only proven ones", !unproven);
+        tell("only proven ones, taken", doors[0].1 == A::Taken);
+        tell("an action that carries one", carries);
+        let twin = inline(&near.write().bytes, tip).0 == A::Taken;
+        let subject_is = of_the_form.contains(&last);
+        tell(
+            "the form alone refuses: the subject",
+            unproven && twin && subject_is,
+        );
+        tell(
+            "the form alone refuses: another",
+            unproven && twin && !subject_is,
+        );
+        let (stored, subject) = near.stored();
+        let sent = !matches!(
+            signer(&stored, &subject, tip),
+            Some(SendJudgment::Refused(_))
+        );
+        tell(
+            "the form alone keeps an action from its send",
+            carries && sent,
+        );
+    }
+    println!("{count} forms: {tally:?}; {} wrong", wrong.len());
+    assert!(
+        wrong.is_empty(),
+        "{} wrong; the first ten:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(10)].join("\n")
+    );
+    if count >= 1_000 {
+        assert!(tally.values().all(|n| *n > 0), "{tally:?}");
+        assert_eq!(tally.len(), 7);
+    }
 }
 
 /// The spend's height is one value for a payment: every proof is checked

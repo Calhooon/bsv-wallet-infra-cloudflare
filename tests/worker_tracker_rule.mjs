@@ -1820,6 +1820,91 @@ try {
     assert.equal((await rowsOf('SELECT status FROM transactions WHERE transaction_id = ?', s.actionId))[0].status, 'unproven')
     assert.deepEqual(await coinRow(coin), { spendable: 0, spent_by: s.actionId })
   })
+
+  // An action that carries, with no proof, a transaction of the node's confiscation form (its first
+  // output's script begins with the seven bytes): refused as a refused argument before any write, in
+  // every mode; nothing reaches the broadcaster.
+  const FORM = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78])
+  const NEAR = Buffer.from([0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x79])
+  const plain = (prev, vout = 0) => ({ prev, vout, script: Buffer.alloc(0), sequence: 0xffffffff })
+  const grand = n => tx([plain(Buffer.alloc(32, 0xd0), n)], [TRUE, TRUE], 0)
+  // A parent of two outputs, the first locked by `lock`, over a proven one; the child spends the second.
+  const parentOf = (n, lock) => tx([plain(hash(grand(n))), plain(hash(grand(n)), 1)], [lock, TRUE], 0)
+  const childOf = parent => tx([plain(hash(parent), 1)], [TRUE], 0)
+  const bundleOf = (n, ...entries) => Buffer.concat([bumped(grand(n), 700000 + n), Buffer.from([1 + entries.length, 1, 0]), grand(n), ...entries])
+  const whole = raw => Buffer.concat([Buffer.from([0]), raw]), byId = raw => Buffer.concat([Buffer.from([2]), hash(raw)])
+  const MODES = [{}, { isDelayed: true }, { isNoSend: true }]
+  const rowsNow = async () => JSON.stringify([await rowsOf('SELECT transaction_id, txid, status, hex(raw_tx) AS raw, updated_at FROM transactions ORDER BY transaction_id'), await rowsOf('SELECT txid, status, attempts, history, updated_at FROM proven_tx_reqs ORDER BY txid'), await rowsOf('SELECT output_id, txid, spendable, spent_by FROM outputs ORDER BY output_id')])
+  const refusedForForm = async (of, call) => {
+    const before = await rowsNow(), posts = signerPosts
+    const r = await call()
+    assert.ok(r.error, JSON.stringify(r)); assert.equal(r.error.code, -32602, JSON.stringify(r.error))
+    assert.equal(r.error.data?.code, undefined, JSON.stringify(r.error))
+    assert.ok(r.error.message.includes(`the first output of ${txid(of)} is of the node's confiscation form`), r.error.message)
+    assert.equal(signerPosts, posts, 'posted'); assert.equal(await rowsNow(), before, 'a row moved')
+  }
+  const sentAsBefore = async a => {
+    const posts = signerPosts, r = await processIt(a)
+    assert.ok('result' in r, JSON.stringify(r)); assert.equal(signerPosts, posts + 1, 'not posted')
+    assert.equal((await state(a)).tx, 'unproven')
+  }
+  await check('cf1 an action whose own transaction is of the confiscation form, with its input BEEF and with none, sent, delayed or held: refused, nothing written, nothing posted', async () => {
+    for (const [n, beefHeight] of [[301, 800301], [302, null]]) {
+      const a = await action(n, { beefHeight, outputs: [FORM] })
+      for (const mode of MODES) await refusedForForm(a.child, () => processIt(a, mode))
+    }
+  })
+  await check('cf2 an action whose input BEEF carries an unproven one, a parent it spends or an entry it does not: refused, nothing written, nothing posted', async () => {
+    const parent = parentOf(303, FORM)
+    const spends = await action(303, { parent, inputBeef: bundleOf(303, whole(parent)), sign: childOf })
+    const other = parentOf(304, FORM), mine = parentOf(304, TRUE)
+    const beside = await action(304, { parent: mine, inputBeef: bundleOf(304, whole(mine), whole(other)), sign: childOf })
+    for (const mode of MODES) {
+      await refusedForForm(parent, () => processIt(spends, mode))
+      await refusedForForm(other, () => processIt(beside, mode))
+    }
+  })
+  await check('cf3 an action whose stored parent is one with no stored proof, with no input BEEF or one that gives it by its id alone: refused, nothing written, nothing posted', async () => {
+    for (const [n, inputBeef] of [[305, null], [306, bundleOf(306, byId(parentOf(306, FORM)))]]) {
+      const parent = parentOf(n, FORM)
+      const a = await action(n, { parent, beefHeight: null, inputBeef, sign: childOf })
+      for (const mode of MODES) await refusedForForm(parent, () => processIt(a, mode))
+    }
+  })
+  await check('cf4 an action sending a held one with it (sendWith) that is of the form, or whose input BEEF or stored parent is: refused, nothing written, nothing posted, the held one still held', async () => {
+    const carrier = await action(307, {})
+    const itself = await action(308, { outputs: [FORM] })
+    const above = parentOf(309, FORM), stored = parentOf(310, FORM)
+    const spends = await action(309, { parent: above, sign: childOf })
+    await sexec('UPDATE proven_tx_reqs SET input_beef = ? WHERE txid = ?', bundleOf(309, whole(above)), spends.txid)
+    const rests = await action(310, { parent: stored, sign: childOf })
+    for (const [held, of] of [[itself, itself.child], [spends, above], [rests, stored]]) {
+      await sexec("UPDATE transactions SET status = 'nosend' WHERE transaction_id = ?", held.childId)
+      await sexec("UPDATE proven_tx_reqs SET status = 'nosend' WHERE txid = ?", held.txid)
+      await refusedForForm(of, () => processIt(carrier, { isSendWith: true, sendWith: [held.txid] }))
+    }
+    await sentAsBefore(carrier)
+  })
+  await check('cf5 updateTransactionStatusAfterBroadcast, true or false, for a stored transaction of the form or one whose stored parent is, neither with a stored proof: refused, nothing written', async () => {
+    const itself = await action(311, { outputs: [FORM] })
+    const parent = parentOf(312, FORM), spends = await action(312, { parent, sign: childOf })
+    for (const success of [true, false]) {
+      for (const [a, of] of [[itself, itself.child], [spends, parent]]) {
+        await refusedForForm(of, () => srpc('updateTransactionStatusAfterBroadcast', [{ identityKey: '' }, a.txid, success]))
+      }
+    }
+  })
+  await check('cf6 the form with a proof, in the input BEEF or stored, is not refused for it, and neither is an action near the form: sent as before', async () => {
+    const proven = parentOf(313, FORM)
+    await sentAsBefore(await action(313, { parent: proven, beefHeight: 700313, sign: childOf }))
+    const kept = await action(314, { parent: parentOf(314, FORM), beefHeight: null, provenHeight: 700314, sign: childOf })
+    await sentAsBefore(kept)
+    const r = await srpc('updateTransactionStatusAfterBroadcast', [{ identityKey: '' }, kept.txid, true])
+    assert.equal(r.error, undefined, JSON.stringify(r))
+    const near = parentOf(315, NEAR)
+    await sentAsBefore(await action(315, { parent: near, inputBeef: bundleOf(315, whole(near)), sign: childOf }))
+    await sentAsBefore(await action(316, { outputs: [NEAR] }))
+  })
 } finally { await signer.mf.dispose() }
 console.log(`Tracker Worker witnesses: ${ran - failed} passed; ${failed} failed`)
 if (failed) process.exitCode = 1

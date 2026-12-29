@@ -1,13 +1,16 @@
 //! The server's script verdict and request history (#72, #73).
 //! A post result is a hint. Missing bytes never fail a tx; a spend the
 //! server did not judge is no verdict, never a failed script.
-use bsv_sdk::transaction::{InputRefusal, SpendingTransaction, TransactionOutput};
+use bsv_sdk::transaction::{
+    Beef, InputRefusal, SpendingTransaction, Transaction, TransactionOutput,
+};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::StorageD1;
+use crate::beef_at_rest::{confiscation_words, is_confiscation_form};
 use crate::coin_era::COIN_ERA_UNSETTLED;
 use crate::d1::{batch::BatchCollector, QVal, Query};
 use crate::error::{Error, Result};
@@ -122,6 +125,37 @@ pub fn script_refusal(word: &NodeWord, raw_tx: &[u8], coins: &[Coin]) -> Option<
     not_judged
 }
 
+/// The txid of the transaction `raw`, if it is of the node's confiscation form
+/// ([`is_confiscation_form`]).
+fn confiscating(raw: &[u8]) -> Option<String> {
+    let tx = Transaction::from_binary(raw).ok()?;
+    let first = tx.outputs().first().map(|o| o.locking_script.to_binary());
+    is_confiscation_form(first.as_deref()).then(|| tx.id())
+}
+
+/// The first transaction of the node's confiscation form that an action
+/// carries with no proof: the action's own transaction `raw_tx`, or an entry
+/// of its input BEEF, whether or not the action spends it, that names no BUMP
+/// carrying it. The whole input BEEF is read, as the whole of it is sent.
+pub fn confiscation_carried(raw_tx: &[u8], input_beef: Option<&Beef>) -> Option<String> {
+    let of_the_beef = |beef: &Beef| {
+        beef.txs()
+            .iter()
+            .filter(|entry| {
+                let named = entry.bump_index().and_then(|i| beef.bumps().get(i));
+                !named.is_some_and(|bump| bump.contains(entry.txid()))
+            })
+            .find_map(|entry| confiscating(entry.raw_tx()?))
+    };
+    confiscating(raw_tx).or_else(|| input_beef.and_then(of_the_beef))
+}
+
+/// The refusal by `method` of an action that carries `txid`, a transaction of
+/// the node's confiscation form with no proof: a refused argument.
+pub fn confiscation_refused(method: &str, txid: &str) -> Error {
+    Error::ValidationError(format!("{method}: {}", confiscation_words(txid)))
+}
+
 /// The judgment of a transaction `processAction` is about to send, before
 /// anything is written ([`judgment_before_send`]).
 #[derive(Debug)]
@@ -206,7 +240,8 @@ async fn judge_bundle(bundle: &SendBundle, word: &NodeWord) -> SendJudgment {
         Err(
             e @ (AtRestError::SpendRefused { .. }
             | AtRestError::NotFinal { .. }
-            | AtRestError::ImmatureCoinbase { .. }),
+            | AtRestError::ImmatureCoinbase { .. }
+            | AtRestError::ConfiscationForm { .. }),
         ) => {
             let message = format!("processAction: {}", e.verdict_words());
             SendJudgment::Refused(e.into_error(message))
@@ -386,6 +421,81 @@ pub(crate) async fn append_note(db: &worker::D1Database, txid: &str, note: Value
 }
 
 impl<B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'_, B> {
+    /// Refuses, for `method`, an action that carries a transaction of the
+    /// node's confiscation form with no proof ([`confiscation_carried`]): its
+    /// own transaction `raw_tx`, an entry of its input BEEF, or a transaction
+    /// the caller has stored with no stored proof, where the action spends it
+    /// or its input BEEF names it and the BEEF holds neither its bytes nor its
+    /// proof. A transaction whose bytes are not held is no refusal. Reads
+    /// only.
+    pub(super) async fn refuse_confiscation(
+        &self,
+        user_id: i64,
+        method: &str,
+        raw_tx: &[u8],
+        input_beef: Option<&[u8]>,
+    ) -> Result<()> {
+        let beef = input_beef.and_then(|b| Beef::from_binary(b).ok());
+        if let Some(txid) = confiscation_carried(raw_tx, beef.as_ref()) {
+            return Err(confiscation_refused(method, &txid));
+        }
+        let mut named: HashSet<_> = Transaction::from_binary(raw_tx)
+            .map(|tx| tx.inputs().iter().filter_map(|i| i.source_txid).collect())
+            .unwrap_or_default();
+        if let Some(beef) = &beef {
+            named.extend(beef.txs().iter().map(|entry| entry.txid()));
+            named.retain(|txid| {
+                beef.find_txid(*txid).is_none_or(|e| e.is_txid_only())
+                    && beef.find_bump(*txid).is_none()
+            });
+        }
+        let mut named: Vec<String> = named.iter().map(|txid| txid.to_string()).collect();
+        named.sort_unstable();
+        #[derive(Deserialize)]
+        struct Stored {
+            transaction_id: f64,
+            raw_tx: String,
+        }
+        for some in crate::d1::chunks::bind_chunks(&named, 1) {
+            let mut query = Query::new(format!(
+                "SELECT t.transaction_id, hex(t.raw_tx) AS raw_tx FROM transactions t \
+                 WHERE t.user_id = ? AND t.txid IN ({}) \
+                   AND NOT EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = t.txid) \
+                 ORDER BY t.txid, t.transaction_id",
+                crate::d1::chunks::placeholders(some.len())
+            ))
+            .bind(user_id);
+            for txid in some {
+                query = query.bind(txid.as_str());
+            }
+            for row in query.fetch_all::<Stored>(self.db).await? {
+                let raw = self
+                    .stored_raw_tx(row.transaction_id as i64, &row.raw_tx)
+                    .await?;
+                if let Some(txid) = raw.as_deref().and_then(confiscating) {
+                    return Err(confiscation_refused(method, &txid));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A stored transaction's bytes: its row's (`in_row`, as hex), else the
+    /// bucket's; `None` where neither holds them.
+    pub(super) async fn stored_raw_tx(
+        &self,
+        transaction_id: i64,
+        in_row: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let inline = hex::decode(in_row).map_err(|e| Error::InternalError(e.to_string()))?;
+        if !inline.is_empty() {
+            return Ok(Some(inline));
+        }
+        crate::r2::BlobStore::new(self.blobs)
+            .get("transactions", transaction_id, "raw_tx", None)
+            .await
+    }
+
     /// The one-input check of the caller's own `raw` transaction, where no
     /// input BEEF is judged ([`judgment_before_send`]): each input against
     /// the caller's own stored parent. Only locally stored parents are read,

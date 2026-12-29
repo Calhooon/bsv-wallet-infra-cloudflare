@@ -449,6 +449,14 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .await?;
         }
         self.admit_heavy(weight).await?;
+        // In every mode, before anything is judged, written or sent.
+        self.refuse_confiscation(
+            user_id,
+            "processAction",
+            raw_tx,
+            input_beef_bytes.as_deref(),
+        )
+        .await?;
         let judged = match &bundle {
             Some(bundle) => Some(self.judge_bundle(bundle).await),
             None => None,
@@ -965,8 +973,10 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
     /// The judgment of the caller's held transaction `txid` as a `sendWith`
     /// sends it ([`SendJudgment`]): its stored request's bytes and input
-    /// BEEF. `None` when nothing of the caller's is held under `txid`, or
-    /// the request keeps no input BEEF, or the two are more bytes than
+    /// BEEF, neither carrying a transaction of the node's confiscation form
+    /// with no proof ([`refuse_confiscation`](Self::refuse_confiscation)).
+    /// `None` when nothing of the caller's is held under `txid`, or the
+    /// request keeps no input BEEF, or the two are more bytes than
     /// `weighed`, what [`held_weights`](Self::held_weights) answered in this
     /// call (0: nothing was held then).
     async fn judge_held(
@@ -1005,6 +1015,8 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                     .await?
             }
         };
+        self.refuse_confiscation(user_id, "processAction", &raw_tx, input_beef.as_deref())
+            .await?;
         Ok(match input_beef {
             Some(input_beef) if (raw_tx.len() + input_beef.len()) as u64 <= weighed => {
                 self.judgment_before_send(&input_beef, &raw_tx).await
@@ -1122,8 +1134,9 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         struct Row {
             transaction_id: f64,
             raw_tx: String,
+            proven: f64,
         }
-        let row: Option<Row> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx FROM transactions WHERE txid = ? AND user_id = ?")
+        let row: Option<Row> = Query::new("SELECT transaction_id, hex(raw_tx) AS raw_tx, EXISTS (SELECT 1 FROM proven_txs p WHERE p.txid = transactions.txid) AS proven FROM transactions WHERE txid = ? AND user_id = ?")
             .bind(txid).bind(user_id).fetch_optional(self.db).await?;
         let Some(row) = row else {
             return Err(Error::NotFound("transaction not found for caller".into()));
@@ -1146,6 +1159,15 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 .await?
         };
         self.admit_heavy(weighed).await?;
+        let bytes = self
+            .stored_raw_tx(row.transaction_id as i64, &row.raw_tx)
+            .await?;
+        // Before the first note, whatever the result posted; a transaction
+        // with a stored proof is not asked for.
+        if let Some(raw) = bytes.as_deref().filter(|_| row.proven == 0.0) {
+            self.refuse_confiscation(user_id, "updateTransactionStatusAfterBroadcast", raw, None)
+                .await?;
+        }
         for note in notes {
             let mut note = note.clone();
             note.as_object_mut()
@@ -1162,13 +1184,6 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         )
         .await?;
         if !success {
-            let bytes = if inline.is_empty() {
-                crate::r2::BlobStore::new(self.blobs)
-                    .get("transactions", row.transaction_id as i64, "raw_tx", None)
-                    .await?
-            } else {
-                Some(inline)
-            };
             if let Some(bytes) = bytes {
                 if compute_txid(&bytes) == txid {
                     if let Some(ScriptRefusal::Fails(reason)) =
