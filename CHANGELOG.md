@@ -11,10 +11,10 @@ are named by their program and their date, and the manifest then read 0.1.0.
   each read before it runs: with a stored parent not held it runs none.
 - A transaction with a stored proof is not counted: no script of it is run, and
   a result posted for it is noted.
-- Where the bucket alone holds a stored transaction's bytes, they are weighed by
-  their length before they are read. A transaction whose bytes are held nowhere
-  is not counted. A read of its bytes that fails ends the call before the first
-  note.
+- Where the bucket alone holds a stored transaction's bytes and they are more
+  than 102,400, they are weighed by their length before they are read. A
+  transaction whose bytes are held nowhere is not counted. A read of its bytes
+  that fails ends the call before the first note.
 
 ## 0.8.11+p6, 2026-12-29
 

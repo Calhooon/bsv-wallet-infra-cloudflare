@@ -77,13 +77,13 @@ and each `sendWith` companion with its own; a result `false` posted by
 `updateTransactionStatusAfterBroadcast` by the stored transaction and the stored
 parents it spends. A result `true` runs no script and is not counted, nor is any
 result for a transaction whose proof is stored, or one that spends a parent not
-held; bytes that the bucket alone holds are weighed by their length before they
-are read. A small call's scripts are those of the inputs this server judges, each
-unlocking script and the locking script it spends, each read before it runs; an
-input of a transaction with a proof is not judged. A `processAction` refused
-before a script that counts it is read is answered by that refusal and is not
-counted. A read of the stored payment that fails is answered as itself and is no
-reason to count.
+held; bytes of more than 102,400 that the bucket alone holds are weighed by
+their length before they are read. A small call's scripts are those of the
+inputs this server judges, each unlocking script and the locking script it
+spends, each read before it runs; an input of a transaction with a proof is not
+judged. A `processAction` refused before a script that counts it is read is
+answered by that refusal and is not counted. A read of the stored payment that
+fails is answered as itself and is no reason to count.
 The ordinary operations are one list (`door::scripts::is_ordinary`): the
 pushes, the flow and stack operations, comparisons, addition and subtraction,
 bitwise operations and shifts, splitting, hashes and signature checks; payments
@@ -99,11 +99,13 @@ callers behind one address share its count, and calls from Workers on another
 zone arrive under the platform's one shared address. The window is 60 seconds:
 `RATE_LIMIT_MEDIUM` admits 30 calls of at most 102,400 bytes, the small ones
 counted by their scripts among them, and `RATE_LIMIT_LARGE` 1 larger call, so
-the first large call of a window is always judged; the two are separate. Over a
-count the answer is the signed 429 `ERR_RATE_LIMITED` with `Retry-After: 60`
-and the draft-8 headers: not judged yet, present the same payment again after
-60 seconds and do not pay again. It is no verdict, it writes nothing, and it adds
-nothing to the count. `GET /` says what is counted, as `counted`.
+the first large call of a window is always judged; the two are separate. Like
+the first two bindings, these two are approximate by the platform's own design:
+a count is kept where a call arrives. Over a count the answer is the signed 429
+`ERR_RATE_LIMITED` with `Retry-After: 60` and the draft-8 headers: not judged
+yet, present the same payment again after 60 seconds and do not pay again. It is
+no verdict, it writes nothing, and it adds nothing to the count. `GET /` says
+what is counted, as `counted`.
 
 ### A payment's bytes
 
