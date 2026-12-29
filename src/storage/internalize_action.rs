@@ -681,6 +681,20 @@ fn ordinary_beef(bytes: &[u8]) -> bool {
     scripts.ordinary()
 }
 
+/// A payment at rest of the caller's, held to its reference and read once
+/// into memory, with its bytes.
+async fn small_in_hand(
+    store: &AtRestBucket<'_>,
+    reference: &BeefAtRest,
+    caller: &str,
+) -> Result<(crate::beef_at_rest::InHand, Vec<u8>)> {
+    let object = crate::beef_at_rest::open(store, reference, caller).await?;
+    let mut source = crate::beef_at_rest::body_of(&object)?;
+    let read = crate::beef_at_rest::InHand::read(&mut source, reference.size).await;
+    let bytes = read.bytes();
+    Ok((read, bytes))
+}
+
 /// The judgment of a payment at rest, `named` bytes long.
 async fn judge_at_rest<S: bsv_sdk::transaction::AsyncByteSource>(
     source: &mut S,
@@ -703,11 +717,9 @@ async fn judge_at_rest<S: bsv_sdk::transaction::AsyncByteSource>(
 
 impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> StorageD1<'a, B> {
     /// The caller's user, looked up (and written, when new) before a payment
-    /// of `bytes` is read; `None` for a payment its bytes count
+    /// of `bytes` is judged; `None` for a payment its bytes count
     /// ([`StorageD1::admit_heavy`]), whose user is looked up once it is
-    /// judged, so that its wait writes nothing. A smaller payment counted by
-    /// its scripts has its user looked up here: a wait of a new caller's
-    /// leaves that caller's user row, and nothing else.
+    /// judged. Asked after the count, so that a wait writes nothing.
     async fn user_unless_counted(&self, auth: &AuthId, bytes: u64) -> Result<Option<i64>> {
         match heavy_binding(bytes) {
             Some(_) => Ok(None),
@@ -715,18 +727,13 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         }
     }
 
-    /// Internalize an external transaction — the core payment acceptance flow.
-    pub async fn internalize_action(
-        &self,
-        auth: &AuthId,
-        args: InternalizeActionArgs,
-    ) -> Result<StorageInternalizeActionResult> {
-        let weight = args.tx.len() as u64;
-        let user = self.user_unless_counted(auth, weight).await?;
+    /// The subject of the AtomicBEEF `bytes`, read and its roots checked: the
+    /// inline door's steps before any script runs. It writes nothing.
+    async fn inline_subject(&self, bytes: &[u8]) -> Result<Subject> {
         // Step 1: Parse and validate the AtomicBEEF: at most the payment
         // figure of it (`crate::door::payment`), then measured, then parsed.
-        crate::door::payment::admit(args.tx.len() as u64, self.payment_budget())?;
-        let beef = parse_inline_beef(&args.tx)?;
+        crate::door::payment::admit(bytes.len() as u64, self.payment_budget())?;
+        let beef = parse_inline_beef(bytes)?;
 
         let subject_id = beef.atomic_txid.ok_or_else(|| {
             Error::ValidationError("BEEF is not AtomicBEEF (missing atomic_txid)".to_string())
@@ -759,49 +766,63 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
 
         // Extract ALL data from the transaction before any await points.
         // Transaction contains RefCell which is not Send.
-        let subject = {
-            let tx = beef_tx.tx().ok_or_else(|| {
-                Error::ValidationError(format!("Transaction {} is txid-only in BEEF", txid))
-            })?;
+        let tx = beef_tx.tx().ok_or_else(|| {
+            Error::ValidationError(format!("Transaction {} is txid-only in BEEF", txid))
+        })?;
 
-            // A subject that carries no proof of its own is internalized only
-            // with the parent of each of its inputs: the reference's BEEF
-            // validity (`validateAtomicBeef`) refuses one that lacks a parent,
-            // before any write and any broadcast.
-            let parents: Vec<Txid> = tx
-                .inputs()
+        // A subject that carries no proof of its own is internalized only
+        // with the parent of each of its inputs: the reference's BEEF
+        // validity (`validateAtomicBeef`) refuses one that lacks a parent,
+        // before any write and any broadcast.
+        let parents: Vec<Txid> = tx
+            .inputs()
+            .iter()
+            .filter_map(|i| i.get_source_txid().ok())
+            .collect();
+        if unproven_subject_lacks_a_parent(&beef, subject_id, &parents) {
+            return Err(Error::ValidationError(VALID_ATOMIC_BEEF_TEXT.to_string()));
+        }
+
+        let raw_tx = tx.to_binary();
+        Ok(Subject {
+            outputs: tx
+                .outputs()
                 .iter()
-                .filter_map(|i| i.get_source_txid().ok())
-                .collect();
-            if unproven_subject_lacks_a_parent(&beef, subject_id, &parents) {
-                return Err(Error::ValidationError(VALID_ATOMIC_BEEF_TEXT.to_string()));
-            }
+                .map(|o| (o.satoshis.unwrap_or(0), o.locking_script.to_binary()))
+                .collect(),
+            version: tx.version(),
+            lock_time: tx.lock_time(),
+            has_proof: crate::beef_at_rest::bump_proves_subject(
+                &raw_tx,
+                beef.find_bump(subject_id).is_some(),
+            ),
+            raw_tx,
+            txid,
+        })
+    }
 
-            let raw_tx = tx.to_binary();
-            Subject {
-                outputs: tx
-                    .outputs()
-                    .iter()
-                    .map(|o| (o.satoshis.unwrap_or(0), o.locking_script.to_binary()))
-                    .collect(),
-                version: tx.version(),
-                lock_time: tx.lock_time(),
-                has_proof: crate::beef_at_rest::bump_proves_subject(
-                    &raw_tx,
-                    beef.find_bump(subject_id).is_some(),
-                ),
-                raw_tx,
-                txid,
-            }
-        };
-        drop(beef);
+    /// Internalize an external transaction — the core payment acceptance flow.
+    pub async fn internalize_action(
+        &self,
+        auth: &AuthId,
+        args: InternalizeActionArgs,
+    ) -> Result<StorageInternalizeActionResult> {
+        let weight = args.tx.len() as u64;
+        let subject = self.inline_subject(&args.tx).await;
+        // The count, before the call's first script and its first write, the
+        // caller's own user row among them. The scripts, the spent coins'
+        // among them, are the payment's own bytes, each output spent once:
+        // the count's weight, and what a small payment's class is read from.
+        // A payment refused above runs none and is not counted.
+        if subject.is_ok() {
+            self.admit_heavy(call_binding(weight, || ordinary_beef(&args.tx)))
+                .await?;
+        }
+        let user = self.user_unless_counted(auth, weight).await?;
+        let subject = subject?;
 
-        // The local script check (#72, #50), before any write and any
-        // broadcast. Its scripts, the spent coins' among them, are the
-        // payment's own bytes, each output spent once: the count's weight,
-        // and what a small payment's class is read from.
-        self.admit_heavy(call_binding(weight, || ordinary_beef(&args.tx)))
-            .await?;
+        // The local script check (#72, #50), before any write of the payment
+        // and any broadcast.
         inline_script_check(
             &args.tx,
             &subject.txid,
@@ -838,6 +859,20 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
         reference: BeefAtRest,
     ) -> Result<StorageInternalizeActionResult> {
         let caller = auth.identity_key.as_str();
+        // A payment its size does not count is read once into memory, its
+        // class read from those bytes, and the same bytes judged. It is
+        // counted before the call's first write, the caller's own user row
+        // among them; one that could not be opened runs no script, is not
+        // counted, and ends the call below.
+        let by_size = heavy_binding(reference.size);
+        let small = match (by_size, self.beef_at_rest, self.header_provider) {
+            (None, Some(store), Some(_)) => Some(small_in_hand(store, &reference, caller).await),
+            _ => None,
+        };
+        if let Some(Ok((_, bytes))) = &small {
+            self.admit_heavy(call_binding(reference.size, || ordinary_beef(bytes)))
+                .await?;
+        }
         let user = self.user_unless_counted(auth, reference.size).await?;
         // At most the payment figure of a payment is read
         // (`crate::door::payment`): the length the reference names, which the
@@ -853,28 +888,24 @@ impl<'a, B: crate::services::BroadcastService + crate::services::ProofService> S
                 "beefAtRest: no header service is configured to verify the roots".to_string(),
             )
         })?;
-        // The head is held to the reference, so the size it names is the
-        // object's: the count's weight. An object its size counts is counted
-        // before a byte of its body is read; a smaller one is read once into
-        // memory, its class read from those bytes, and the same bytes judged.
-        crate::beef_at_rest::hold_head(store, &reference, caller).await?;
-        let by_size = heavy_binding(reference.size);
-        self.admit_heavy(by_size).await?;
-        let object = crate::beef_at_rest::open_held(store, &reference, caller).await?;
-        let mut source = crate::beef_at_rest::body_of(&object)?;
-        let (reading, bytes) = if by_size.is_none() {
-            let read = crate::beef_at_rest::InHand::read(&mut source, reference.size).await;
-            let bytes = read.bytes();
-            self.admit_heavy(call_binding(reference.size, || ordinary_beef(&bytes)))
-                .await?;
-            let reading = judge_at_rest(&mut read.replay(), headers, reference.size).await?;
-            (reading, bytes)
-        } else {
-            let reading = judge_at_rest(&mut source, headers, reference.size).await?;
-            (reading, Vec::new())
+        let (reading, bytes) = match small {
+            Some(small) => {
+                let (read, bytes) = small?;
+                let reading = judge_at_rest(&mut read.replay(), headers, reference.size).await?;
+                (reading, bytes)
+            }
+            None => {
+                // The head is held to the reference, so the size it names is
+                // the object's: the count's weight, asked before a byte of
+                // the body is read.
+                crate::beef_at_rest::hold_head(store, &reference, caller).await?;
+                self.admit_heavy(by_size).await?;
+                let object = crate::beef_at_rest::open_held(store, &reference, caller).await?;
+                let mut source = crate::beef_at_rest::body_of(&object)?;
+                let reading = judge_at_rest(&mut source, headers, reference.size).await?;
+                (reading, Vec::new())
+            }
         };
-        drop(source);
-        drop(object);
         let subject = Subject {
             txid: reading.txid,
             raw_tx: reading.raw_tx,

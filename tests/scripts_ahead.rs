@@ -15,7 +15,9 @@
 //!   as its object does;
 //! - `a_call_of_ordinary_scripts_past_the_figure_is_medium`: 1,024 operations
 //!   and 1,025, in one input or over several, the pushes of an input that
-//!   checks a multi-signature among them;
+//!   checks a multi-signature among them, and an operation that puts two or
+//!   three elements counted as two or three;
+//! - `an_operation_counts_the_elements_it_puts`: what each of the 256 counts;
 //! - `a_reading_that_cannot_tell_is_counted`: bytes cut short anywhere, a
 //!   trailing byte, a push of more bytes than its script has;
 //! - `the_shapes_of_ordinary_payments_are_ordinary`: payments to a key, a
@@ -26,7 +28,7 @@ use rust_wallet_infra::beef_at_rest::{
     read_at_rest, AtRestError, InHand, Roots, SliceSource, SpendRule, TipFrom,
 };
 use rust_wallet_infra::door::rate::{call_binding, MEDIUM_BINDING, UNCOUNTED_MAX_BYTES};
-use rust_wallet_infra::door::scripts::{is_ordinary, Scripts, UNCOUNTED_MAX_STEPS};
+use rust_wallet_infra::door::scripts::{is_ordinary, steps_of, Scripts, UNCOUNTED_MAX_STEPS};
 use rust_wallet_infra::services::chaintracker::HeaderService;
 
 #[path = "support/beef_shapes.rs"]
@@ -616,6 +618,34 @@ fn a_call_of_ordinary_scripts_past_the_figure_is_medium() {
                 ]
             }),
         ),
+        (
+            "2DUP",
+            Box::new(|more| vec![(none(), [vec![0x6e; 512], nops(more)].concat())]),
+        ),
+        (
+            "2OVER, in an unlock",
+            Box::new(|more| vec![(vec![0x70; 512], nops(more))]),
+        ),
+        (
+            "SPLIT",
+            Box::new(|more| vec![(none(), [vec![0x7f; 512], nops(more)].concat())]),
+        ),
+        (
+            "3DUP",
+            Box::new(|more| vec![(none(), [vec![0x6f; 341], nops(1 + more)].concat())]),
+        ),
+        (
+            "3DUP in a multi-signature's input, 2DUP and 2OVER in another",
+            Box::new(|more| {
+                let (unlock, lock) = multisig(more);
+                vec![
+                    // 300 threes and the multi-signature's 12.
+                    ([unlock, vec![0x6f; 300]].concat(), lock),
+                    // 56 twos.
+                    (vec![0x6e; 28], [vec![0x70; 28], nops(0)].concat()),
+                ]
+            }),
+        ),
     ];
     for (name, inputs) in &rows {
         for (more, counted) in [(0, None), (1, Some(MEDIUM_BINDING))] {
@@ -634,6 +664,26 @@ fn a_call_of_ordinary_scripts_past_the_figure_is_medium() {
     assert!(call.ordinary());
     call.beef(&half);
     assert_eq!((call.steps(), call.ordinary()), (1_026, false));
+}
+
+#[test]
+fn an_operation_counts_the_elements_it_puts() {
+    for op in 0..=u8::MAX {
+        let elements = match op {
+            0x6e => 2, // 2DUP
+            0x6f => 3, // 3DUP
+            0x70 => 2, // 2OVER
+            0x7f => 2, // SPLIT
+            _ => 1,
+        };
+        assert_eq!(steps_of(op), elements, "{op:#04x}");
+        // As a script of it alone is read.
+        if is_ordinary(op) && !matches!(op, 0x00..=0x60) {
+            let mut scripts = Scripts::new();
+            scripts.input(&[], &[op]);
+            assert_eq!(scripts.steps(), elements, "{op:#04x}");
+        }
+    }
 }
 
 #[test]

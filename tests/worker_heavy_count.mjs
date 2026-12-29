@@ -163,6 +163,8 @@ const OP_TRUE = Buffer.from([0x51])
 // OP_1 OP_1 OP_MUL: one operation off the list, and it passes.
 const OFF_LIST = Buffer.from([0x51, 0x51, 0x95])
 const nops = n => Buffer.concat([Buffer.alloc(n, 0x61), OP_TRUE])
+// `rounds` of OP_2DUP OP_2DROP, 3 each, over two elements, then an OP_DROP: 3 * rounds + 1, and it passes.
+const copies = rounds => Buffer.concat([OP_TRUE, OP_TRUE, Buffer.from('6e6d'.repeat(rounds), 'hex'), Buffer.from([0x75])])
 const lockScript = b => LockingScript.fromBinary([...b])
 const coinbaseLike = outputs => {
   const t = new Transaction()
@@ -522,6 +524,35 @@ try {
     accepted(await me.internalize(forms[0]))
   })
 
+  await check("a new caller's small call that waits writes nothing, its user row included, inline and at rest; judged after the wait, the row is there; an ordinary call and a refused one are answered as ever", async () => {
+    const address = '198.51.100.23', me = callerAt(base, address)
+    accepted(await me.internalize(payment(200)))
+    const counted = spending(OFF_LIST), again = spending(OFF_LIST)
+    const inline = callerAt(base, address), stored = callerAt(base, address)
+    const waiting = [[inline, spending(OFF_LIST)], [stored, await atRestFor(stored, spending(OFF_LIST))]]
+    const plain = callerAt(base, address), plainStored = callerAt(base, address)
+    const served = [[plain, spending(OP_TRUE)], [plainStored, await atRestFor(plainStored, spending(OP_TRUE))]]
+    const cut = callerAt(base, address), absent = callerAt(base, address)
+    const refused = [[cut, counted.subarray(0, counted.length - 1)], [absent, { ...await atRestFor(absent, counted), r2Key: 'no-such-key' }]]
+    const rows = who => db.prepare('SELECT COUNT(*) AS n FROM users WHERE identity_key = ?').bind(who.identity).first('n')
+    await windowWith(9500)
+    const opened = Math.floor(Date.now() / (PERIOD * 1000))
+    for (let i = 0; i < MEDIUM.limit; i++) accepted(await me.internalize(again))
+    for (const [who, form] of waiting) {
+      await waitsAndWritesNothing(who, address, MEDIUM, () => who.internalize(form))
+      assert.equal(await rows(who), 0)
+    }
+    for (const [who, form] of served) { accepted(await who.internalize(form)); assert.equal(await rows(who), 1) }
+    for (const [who, form] of refused) {
+      const { status, body } = await who.internalize(form)
+      assert.deepEqual([status, body.error?.code], [200, -32602], JSON.stringify(body).slice(0, 400))
+      assert.equal(await rows(who), 1)
+    }
+    assert.equal(Math.floor(Date.now() / (PERIOD * 1000)), opened, 'the calls passed a window')
+    await nextWindow()
+    for (const [who, form] of waiting) { accepted(await who.internalize(form)); assert.equal(await rows(who), 1) }
+  })
+
   await check('forty ordinary payments in one window are judged, on every road', async () => {
     const me = callerAt(base, '198.51.100.21')
     const user = await userOf(me)
@@ -571,7 +602,7 @@ try {
       }
     })
     await check(`one operation more than the figure, or one off the list, asks the medium count once, ${road}`, async () => {
-      for (const [lock, count] of [[nops(1024), 0], [nops(1025), 1], [OFF_LIST, 1]]) {
+      for (const [lock, count] of [[nops(1024), 0], [nops(1025), 1], [copies(341), 0], [Buffer.concat([copies(341), Buffer.from([0x61])]), 1], [OFF_LIST, 1]]) {
         const { answer, medium, large } = await asks(await onRoad(at, road, { name: 'one lock', ...over(lock) }))
         judged(answer)
         assert.deepEqual({ medium, large }, { medium: count, large: 0 }, `${road} ${lock.length} bytes`)

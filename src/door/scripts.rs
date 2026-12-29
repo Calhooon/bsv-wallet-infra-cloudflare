@@ -15,8 +15,9 @@ use bsv_sdk::transaction::beef_stream::{Hash32, Step, TxBody};
 use bsv_sdk::transaction::{BeefDecoder, Element};
 
 /// The most operations the scripts of a call may hold and never be counted,
-/// over all its inputs: 1,024. A push is not one of them, except in an input
-/// that checks a multi-signature, where each push of both scripts is.
+/// over all its inputs: 1,024. An operation that puts two or three elements on
+/// a stack is two or three ([`steps_of`]). A push is not one of them, except in
+/// an input that checks a multi-signature, where each push of both scripts is.
 pub const UNCOUNTED_MAX_STEPS: u64 = 1_024;
 
 const OP_PUSHDATA1: u8 = 0x4c;
@@ -58,10 +59,23 @@ const fn is_push(op: u8) -> bool {
     matches!(op, 0x00..=0x4f | 0x51..=0x60)
 }
 
+/// What one operation that is no push counts: the elements it puts on a stack
+/// where they are more than one, else 1. One that only moves elements is 1.
+pub const fn steps_of(op: u8) -> u64 {
+    match op {
+        // 2DUP, 2OVER; SPLIT.
+        0x6e | 0x70 | 0x7f => 2,
+        // 3DUP.
+        0x6f => 3,
+        _ => 1,
+    }
+}
+
 /// What one script holds, read to the end of what can run.
 #[derive(Default)]
 struct Walk {
     pushes: u64,
+    /// Every other operation, by [`steps_of`].
     others: u64,
     multisig: bool,
 }
@@ -102,7 +116,7 @@ fn walk(script: &[u8]) -> Option<Walk> {
             }
             continue;
         }
-        read.others += 1;
+        read.others += steps_of(op);
         match op {
             0x63..=0x66 => depth += 1,
             0x68 => depth -= 1,
