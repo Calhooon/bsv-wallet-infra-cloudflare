@@ -115,7 +115,8 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     return { id, rpc, basket: (await first("SELECT basket_id FROM output_baskets WHERE user_id = ? AND name = 'default'", id)).basket_id }
   }
   let marker = 0
-  // A payment of `to`: its row, its held output and, where `req` names a status, its request.
+  // A payment of `to`: its row, its output, held by the write that failed the row or since it was
+  // written, and, where `req` names a status, its request.
   const payment = async (to, { status = 'failed', req = null, height = DEEP, mined = true, outgoing = 0, satoshis = 1000, script = 0x51, basket = to.basket, change = 1, purpose = 'receive', of = null } = {}) => {
     const n = ++marker
     const tx = of?.tx ?? raw(Buffer.alloc(32, 1 + n % 250), n), txid = display(hash(tx))
@@ -124,7 +125,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     const b = bump(tx, at)
     if (!of && mined) { net.mined.set(txid, { ...b, height: at }); net.roots.set(at, b.root) }
     const row = await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx, satoshis, updated_at) VALUES (?, ?, ?, ?, 'a payment', ?, ?, 1000, ?)", to.id, `ref-${n}`, status, outgoing, txid, tx, LONG_AGO)
-    const output = await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, locking_script, script_length, created_at, updated_at) VALUES (?, ?, ?, 0, ?, 0, ?, 'storage', ?, 'P2PKH', ?, ?, 1, '2026-01-01T00:00:00.000+00:00', ?)", to.id, row.meta.last_row_id, basket, change, satoshis, purpose, txid, Buffer.from([script]), LONG_AGO)
+    const output = await exec("INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, locking_script, script_length, created_at, updated_at) VALUES (?, ?, ?, 0, ?, 0, ?, 'storage', ?, 'P2PKH', ?, ?, 1, ?, ?)", to.id, row.meta.last_row_id, basket, change, satoshis, purpose, txid, Buffer.from([script]), status === 'failed' ? '2026-01-01T00:00:00.000+00:00' : LONG_AGO, LONG_AGO)
     if (req) await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status, updated_at) VALUES (?, ?, ?, ?)", txid, tx, req, LONG_AGO)
     return { tx, txid, height: at, ...b, row: row.meta.last_row_id, output: output.meta.last_row_id, to }
   }
@@ -188,7 +189,7 @@ await using(undefined, async w => {
     const p = await w.payment(a)
     const prev = Buffer.from(p.tx.subarray(5, 37)).reverse().toString('hex')
     const coin = await w.payment(b, { status: 'completed' })
-    await w.exec('UPDATE outputs SET txid = ?, spendable = 1 WHERE output_id = ?', prev, coin.output)
+    await w.exec('UPDATE outputs SET txid = ?, spendable = 1 WHERE output_id = ?', prev, coin.output); await w.exec('UPDATE transactions SET txid = ? WHERE transaction_id = ?', prev, coin.row)
     await w.prove(p)
     await w.monitor()
     assert.equal((await w.read(coin)).offered, 0, 'its input is still offered')
@@ -198,7 +199,7 @@ await using(undefined, async w => {
     const p = await w.payment(a, { req: 'completed' })
     const prev = Buffer.from(p.tx.subarray(5, 37)).reverse().toString('hex')
     const coin = await w.payment(b, { status: 'completed' })
-    await w.exec('UPDATE outputs SET txid = ?, spendable = 1 WHERE output_id = ?', prev, coin.output)
+    await w.exec('UPDATE outputs SET txid = ?, spendable = 1 WHERE output_id = ?', prev, coin.output); await w.exec('UPDATE transactions SET txid = ? WHERE transaction_id = ?', prev, coin.row)
     const proof = await w.prove(p)
     await w.exec('UPDATE proven_tx_reqs SET proven_tx_id = ? WHERE txid = ?', proof, p.txid)
     await w.exec('UPDATE transactions SET proven_tx_id = ? WHERE transaction_id = ?', proof, p.row)
@@ -220,6 +221,75 @@ await using(undefined, async w => {
     await w.prove(p)
     await w.monitor()
     assert.deepEqual(await w.read(p), { ...RECOVERED, labels: [], req: null })
+  })
+  // A coin held, and then a transaction of another user that spends it proven in this store; then
+  // its own row completed by each road. An insertion without instructions: what only the row's own
+  // offer reaches.
+  const spentHere = async options => {
+    const p = await w.payment(a, options), n = 5000 + p.row
+    const tx = raw(hash(p.tx), n), height = 700000 + p.row, by = { tx, height, ...bump(tx, height) }
+    w.net.roots.set(height, by.root)
+    const spender = await w.payment(b, { of: by, status: 'unproven', outgoing: 1, purpose: '', change: 0, basket: null, req: 'unmined' })
+    assert.equal((await w.callback(spender)).processed, 1)
+    return p
+  }
+  for (const [road, options, go] of [
+    ['the repair of a link by a stored proof', {}, async p => { await w.prove(p); await w.monitor() }],
+    ['the repair of a link by a completed request', { req: 'completed' }, async p => {
+      const proof = await w.prove(p)
+      await w.exec('UPDATE proven_tx_reqs SET proven_tx_id = ? WHERE txid = ?', proof, p.txid)
+      await w.exec('UPDATE transactions SET proven_tx_id = ? WHERE transaction_id = ?', proof, p.row)
+      await w.monitor()
+    }],
+    ['the re-check of a refused request', { req: 'invalid' }, () => w.monitor()],
+    ['the recovery of a request held unfail', { req: 'unfail' }, () => w.monitor()],
+    ['the broadcaster\'s callback', { req: 'unmined' }, p => w.callback(p)],
+  ]) {
+    await check(`r10 ${road}: the row completed; a coin that a transaction proven here spends is not offered`, async () => {
+      const p = await spentHere({ change: 0, ...options })
+      await go(p)
+      const seen = await w.read(p)
+      assert.deepEqual([seen.tx, seen.labels, seen.offered], ['completed', [LABEL], 0])
+      const line = w.logs.some(l => l.includes(`link repair: row ${p.row}: 1 held outputs left`))
+      assert.equal(line, road.startsWith('the repair'))
+    })
+  }
+  await check('r11 a payment held on an unproven row, a wallet payment on a failed one: the repair of a link does not offer a coin that a transaction proven here spends', async () => {
+    const rows = [await spentHere({ status: 'unproven' }), await spentHere({})]
+    for (const p of rows) await w.prove(p)
+    await w.monitor()
+    for (const p of rows) { const seen = await w.read(p); assert.deepEqual([seen.tx, seen.offered], ['completed', 0]) }
+  })
+  await check('r12 a source knows a payment and none proves it: unproven, and a coin that a transaction proven here spends is not offered', async () => {
+    const p = await spentHere({ req: 'invalid', change: 0, mined: false })
+    w.net.said.set(p.txid, 'known')
+    await w.monitor()
+    const seen = await w.read(p); assert.deepEqual([seen.tx, seen.offered], ['unproven', 0])
+  })
+  await check('r13 a row whose repair fails does not keep the rows after it from theirs, and the run answers the error', async () => {
+    const [bad, good] = [await w.payment(a), await w.payment(a)]
+    for (const p of [bad, good]) await w.prove(p)
+    await w.exec(`CREATE TRIGGER stop BEFORE UPDATE OF status ON transactions WHEN NEW.transaction_id = ${bad.row} BEGIN SELECT RAISE(ABORT, 'stopped'); END`)
+    const said = await w.monitor()
+    await w.exec('DROP TRIGGER stop')
+    assert.deepEqual(await w.read(good), { ...RECOVERED, req: null })
+    assert.equal((await w.read(bad)).tx, 'failed')
+    assert.ok(said.errors.some(e => e.startsWith('review_status')), JSON.stringify(said.errors))
+    await w.monitor()
+    assert.deepEqual(await w.read(bad), { ...RECOVERED, req: null })
+  })
+  await check('r14 the repair of a link whose proof keeps a transaction of 1,200,000 bytes: completed, offered, its input marked spent', async () => {
+    const script = Buffer.alloc(1200000, 0x51), length = Buffer.alloc(5); length[0] = 0xfe; length.writeUInt32LE(script.length, 1)
+    const coin = await w.payment(b, { status: 'completed' })
+    await w.exec('UPDATE outputs SET spendable = 1 WHERE output_id = ?', coin.output)
+    const tx = Buffer.concat([u32(1), Buffer.from([1]), hash(coin.tx), u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([2]), sats(1000), Buffer.from([1, 0x51]), sats(0), length, script, u32(0)])
+    const p = await w.payment(a, { of: { tx: raw(hash(coin.tx), 8001), height: 690001 } })
+    const id = display(hash(tx))
+    await w.exec("INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 690001, 0, ?, ?, ?, ?)", id, BLOCK, p.root, p.path, tx)
+    await w.exec('UPDATE transactions SET txid = ?, raw_tx = NULL WHERE transaction_id = ?', id, p.row); await w.exec('UPDATE outputs SET txid = ? WHERE output_id = ?', id, p.output)
+    await w.monitor()
+    assert.deepEqual(await w.read({ ...p, txid: id }), { ...RECOVERED, req: null })
+    assert.equal((await w.read(coin)).offered, 0, 'its input is still offered')
   })
   // An AtomicBEEF of the payment with its own proof, or resting on its proven parent.
   const present = (to, atomic) => to.rpc('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: 'c3VmZml4', senderIdentityKey: PrivateKey.fromRandom().toPublicKey().toString() } }], description: 'a payment', labels: [], seekPermission: false }])
@@ -264,6 +334,15 @@ await using(undefined, async w => {
     assert.equal(carried, without)
   })
 })
+
+await check('p4 a payment whose request reads doubleSpend with no outcome recorded, presented twice with its proof: the same words', () => using(undefined, async w => {
+  const a = await w.user(), p = await w.payment(a, { req: 'doubleSpend' })
+  const atomic = Buffer.concat([u32(0x01010101), hash(p.tx), u32(0xefbe0002), Buffer.from([1]), p.path, Buffer.from([1, 1, 0]), p.tx])
+  const present = async () => (await a.rpc('internalizeAction', [{ identityKey: '' }, { tx: atomic.toString('hex'), outputs: [{ outputIndex: 0, protocol: 'wallet payment', paymentRemittance: { derivationPrefix: 'cHJlZml4', derivationSuffix: 'c3VmZml4', senderIdentityKey: PrivateKey.fromRandom().toPublicKey().toString() } }], description: 'a payment', labels: [], seekPermission: false }])).error
+  const first = await present()
+  assert.equal(first.data.refusal, 'doubleSpend')
+  assert.deepEqual(await present(), first)
+}))
 await check('q1 a thousand kept requests made long ago, all due: a young one is asked in the first run', () => using(undefined, async w => {
   const a = await w.user()
   await w.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)

@@ -8,8 +8,9 @@
 //! same, with the marks of the transaction's inputs.
 //!
 //! Never offered: an output in no basket, an output with a spender recorded,
-//! and an own transaction's output that is neither change nor carries
-//! instructions.
+//! an own transaction's output that is neither change nor carries
+//! instructions, and an output whose last write is not its own row's
+//! (`held_by_its_row!`).
 
 use serde::Deserialize;
 use worker::D1Database;
@@ -39,9 +40,33 @@ macro_rules! recoverable {
 }
 pub(crate) use recoverable;
 
-/// The held outputs of every row of the txid that reads `failed`, offered.
-/// Runs before the write that takes the row out of `failed`.
-/// Binds: updated_at, txid.
+/// Whether a held output's last write is its own row's (`t`): the one that
+/// wrote it held, or the one that failed the row, which stamps the row and the
+/// outputs it takes back alike. Any other write of an output leaves another
+/// stamp, a mark of its spend among them ([`MARK_SPENT_SQL`]). An own output
+/// also needs its script written.
+macro_rules! held_by_its_row {
+    () => {
+        "(outputs.updated_at = outputs.created_at \
+              OR (t.status = 'failed' AND outputs.updated_at = t.updated_at)) \
+         AND (t.is_outgoing = 0 OR outputs.locking_script IS NOT NULL \
+              OR outputs.script_length IS NOT NULL)"
+    };
+}
+
+/// What a failing write takes back of its row's outputs, and stamps: what is
+/// offered, and what is held since it was written. An output another write
+/// holds keeps that write's stamp.
+macro_rules! taken_back {
+    () => {
+        "(+outputs.spendable = 1 OR outputs.updated_at = outputs.created_at)"
+    };
+}
+pub(crate) use taken_back;
+
+/// The outputs of every row of the txid that reads `failed`, held by the row's
+/// own write, offered. Runs before the write that takes the row out of
+/// `failed`. Binds: updated_at, txid.
 pub(crate) const OFFER_RECOVERED_SQL: &str = concat!(
     "UPDATE outputs SET spendable = 1, updated_at = ? \
      WHERE transaction_id IN (SELECT transaction_id FROM transactions \
@@ -49,19 +74,64 @@ pub(crate) const OFFER_RECOVERED_SQL: &str = concat!(
        AND EXISTS (SELECT 1 FROM transactions t \
              WHERE t.transaction_id = outputs.transaction_id AND ",
     recoverable!(),
+    " AND ",
+    held_by_its_row!(),
     ")"
 );
 
-/// The held outputs of one row whose link is repaired, offered while the row
-/// is not `completed`: change and what carries instructions; what a received
-/// row holds without instructions, only while the row reads `failed`.
-/// Binds: updated_at, transaction_id.
-const LINK_OFFER_SQL: &str = "UPDATE outputs SET spendable = 1, updated_at = ? \
-     WHERE transaction_id = ? AND +spendable = 0 AND spent_by IS NULL AND basket_id IS NOT NULL \
-       AND EXISTS (SELECT 1 FROM transactions t \
-             WHERE t.transaction_id = outputs.transaction_id AND t.status != 'completed' \
-               AND (change = 1 OR custom_instructions IS NOT NULL \
-                    OR (t.status = 'failed' AND t.is_outgoing = 0 AND purpose = 'receive')))";
+/// The held outputs of one row that is not `completed`: change and what
+/// carries instructions; what a received row holds without instructions, only
+/// while the row reads `failed`. Whether the row's own write holds one is the
+/// end of the condition. Binds: transaction_id.
+macro_rules! link_held {
+    () => {
+        "WHERE transaction_id = ? AND +spendable = 0 AND spent_by IS NULL AND basket_id IS NOT NULL \
+           AND EXISTS (SELECT 1 FROM transactions t \
+                 WHERE t.transaction_id = outputs.transaction_id AND t.status != 'completed' \
+                   AND (change = 1 OR custom_instructions IS NOT NULL \
+                        OR (t.status = 'failed' AND t.is_outgoing = 0 AND purpose = 'receive')) \
+                   AND "
+    };
+}
+
+/// Those of them the row's own write holds, offered with the repair of the
+/// row's link. Binds: updated_at, transaction_id.
+const LINK_OFFER_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 1, updated_at = ? ",
+    link_held!(),
+    held_by_its_row!(),
+    ")"
+);
+
+/// How many of them another write holds: left as they are.
+/// Binds: transaction_id.
+const LINK_LEFT_SQL: &str = concat!(
+    "SELECT COUNT(*) AS n FROM outputs ",
+    link_held!(),
+    "NOT (",
+    held_by_its_row!(),
+    "))"
+);
+
+/// The mark of a coin a proven transaction spends, every user's row at the
+/// outpoint, read by the key of the transaction that made it: one that is
+/// offered, and one that is held and could be offered. `spent_by` is filled
+/// only with that user's own row for the spender, and a coin another
+/// transaction is recorded to spend is left. The stamp ([`mark_stamp`]) says
+/// that the coin's own row did not write it last.
+/// Binds: spender txid, updated_at, prev_txid, prev_vout, spender txid.
+const MARK_SPENT_SQL: &str = "UPDATE outputs SET spendable = 0, \
+        spent_by = COALESCE(spent_by, \
+            (SELECT t.transaction_id FROM transactions t \
+             WHERE t.txid = ? AND t.user_id = outputs.user_id)), \
+        updated_at = ? \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+       AND vout = ? \
+       AND (spent_by IS NULL OR (+spendable = 1 AND spent_by = \
+            (SELECT t.transaction_id FROM transactions t \
+             WHERE t.txid = ? AND t.user_id = outputs.user_id))) \
+       AND (+spendable = 1 OR (basket_id IS NOT NULL \
+            AND (change = 1 OR custom_instructions IS NOT NULL OR purpose = 'receive')))";
 
 /// The label, for each user whose row reads `failed`.
 /// Binds: created_at, updated_at, the row.
@@ -106,16 +176,51 @@ const LABEL_ROW_SQL: &str = label_row_sql!("t.transaction_id = ?");
 const LINK_ROW_SQL: &str = "UPDATE transactions \
      SET status = 'completed', proven_tx_id = ?, updated_at = ? WHERE transaction_id = ?";
 
-/// The bytes a stored proof keeps. Binds: proven_tx_id.
+/// The most bytes of a stored transaction one read answers: as hex they are
+/// twice that, inside what D1 answers in a row.
+const PART: usize = 250_000;
+
+/// A part of the bytes a stored proof keeps. Binds: from, length, proven_tx_id.
 const PROVEN_BYTES_SQL: &str =
-    "SELECT hex(raw_tx) AS raw_tx FROM proven_txs WHERE proven_tx_id = ?";
+    "SELECT hex(substr(raw_tx, ?, ?)) AS part FROM proven_txs WHERE proven_tx_id = ?";
+
+/// A row's bytes, whatever their length, read by `sql` in parts (its binds:
+/// from, length, the row's id). Empty where the row holds none.
+pub(crate) async fn read_in_parts(db: &D1Database, sql: &str, id: i64) -> Result<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct Part {
+        part: Option<String>,
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let read: Part = Query::new(sql)
+            .bind(bytes.len() as i64 + 1)
+            .bind(PART as i64)
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+        let part = hex::decode(read.part.unwrap_or_default())
+            .map_err(|e| crate::error::Error::DatabaseError(e.to_string()))?;
+        bytes.extend_from_slice(&part);
+        if part.len() < PART {
+            return Ok(bytes);
+        }
+    }
+}
 
 /// What a proof's store writes before it completes the rows of `txid`: the
 /// offer, and the label on each row that reads `failed`.
 pub(crate) fn before_completion(now: &str, txid: &str) -> Vec<Write> {
     let text = |s: &str| QVal::Text(s.to_string());
+    let mut writes = vec![(OFFER_RECOVERED_SQL, vec![text(now), text(txid)])];
+    writes.extend(labels(now, txid));
+    writes
+}
+
+/// The label on each row of `txid` that reads `failed`.
+pub(crate) fn labels(now: &str, txid: &str) -> Vec<Write> {
+    let text = |s: &str| QVal::Text(s.to_string());
     vec![
-        (OFFER_RECOVERED_SQL, vec![text(now), text(txid)]),
         (LABEL_OF_TXID_SQL, vec![text(now), text(now), text(txid)]),
         (
             LABEL_ROWS_OF_TXID_SQL,
@@ -124,17 +229,26 @@ pub(crate) fn before_completion(now: &str, txid: &str) -> Vec<Write> {
     ]
 }
 
+/// The stamp of a mark made at `now`: a microsecond later. Every other write
+/// is stamped in whole milliseconds, so no failing write's stamp equals it.
+fn mark_stamp(now: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(now)
+        .map(|at| (at + chrono::Duration::microseconds(1)).to_rfc3339())
+        .unwrap_or_else(|_| now.to_string())
+}
+
 /// The marks of the coins a proven transaction spends, read from its own
-/// bytes (`PROOF_MARK_SPENT_INPUT_SQL`).
+/// bytes ([`MARK_SPENT_SQL`]).
 pub(crate) fn input_marks(now: &str, txid: &str, raw_tx_hex: &Option<String>) -> Vec<Write> {
+    let stamp = mark_stamp(now);
     super::outpoints_spent_by(raw_tx_hex, txid)
         .into_iter()
         .map(|(prev_txid, prev_vout)| {
             (
-                super::PROOF_MARK_SPENT_INPUT_SQL,
+                MARK_SPENT_SQL,
                 vec![
                     QVal::Text(txid.to_string()),
-                    QVal::Text(now.to_string()),
+                    QVal::Text(stamp.clone()),
                     QVal::Text(prev_txid),
                     QVal::Int(prev_vout as i64),
                     QVal::Text(txid.to_string()),
@@ -197,29 +311,36 @@ pub(crate) async fn repair_link(
     txid: &str,
 ) -> Result<bool> {
     #[derive(Deserialize)]
-    struct Bytes {
-        raw_tx: Option<String>,
+    struct Left {
+        n: f64,
     }
-    let stored: Bytes = match Query::new(PROVEN_BYTES_SQL)
-        .bind(proven_tx_id)
-        .fetch_one(db)
-        .await
-    {
-        Ok(stored) => stored,
+    let raw_tx = match read_in_parts(db, PROVEN_BYTES_SQL, proven_tx_id).await {
+        Ok(bytes) => Some(hex::encode(bytes)),
         Err(e) => {
             worker::console_error!("link repair: {}: its proof's bytes not read: {}", txid, e);
             return Ok(false);
         }
     };
-    if super::raw_tx_matches_txid(&stored.raw_tx, txid) != Some(true) {
+    if super::raw_tx_matches_txid(&raw_tx, txid) != Some(true) {
         worker::console_error!(
             "link repair: {}: its proof keeps no bytes of it, no input marked",
             txid
         );
     }
+    let left: Left = Query::new(LINK_LEFT_SQL)
+        .bind(transaction_id)
+        .fetch_one(db)
+        .await?;
+    if left.n > 0.0 {
+        worker::console_log!(
+            "link repair: row {}: {} held outputs left, another write holds them",
+            transaction_id,
+            left.n
+        );
+    }
     write_with_marks(
         db,
-        input_marks(now, txid, &stored.raw_tx),
+        input_marks(now, txid, &raw_tx),
         link_writes(now, transaction_id, proven_tx_id),
     )
     .await?;
@@ -314,8 +435,8 @@ pub(crate) mod tests {
         };
         conn.execute(
             "INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, change, vout, satoshis, provided_by, \
-               purpose, type, txid, custom_instructions, spent_by, locking_script, updated_at) \
-             VALUES (?, ?, ?, 0, ?, ?, 1000, 'storage', ?, 'P2PKH', ?, ?, ?, X'51', ?)",
+               purpose, type, txid, custom_instructions, spent_by, locking_script, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, 1000, 'storage', ?6, 'P2PKH', ?7, ?8, ?9, X'51', ?10, ?10)",
             rusqlite::params![of.user, of.id, basket, change, vout, purpose, of.txid, instructions, spent_by, LONG_AGO],
         )
         .unwrap();
@@ -379,6 +500,175 @@ pub(crate) mod tests {
         .collect()
     }
 
+    /// The time of a write between the row's own and the repair.
+    const BETWEEN: &str = "2026-06-01T00:00:00.000+00:00";
+
+    /// The stores in which a coin of row 1 is held, and whether the coin's own
+    /// row holds it: what each writer of the store leaves, by its own
+    /// statement. The spender of the coin is a proven transaction.
+    fn holds(status: &str, kind: &str) -> Vec<(&'static str, Connection, i64, bool)> {
+        let (raw, spender) = raw_tx(0xaa, 900);
+        let coin = "aa".repeat(32);
+        let made = |spender_s_user: i64| {
+            let conn = db();
+            let row = Row {
+                id: 1,
+                user: 1,
+                status,
+                outgoing: false,
+                txid: &coin,
+                raw_tx: &[],
+            };
+            transaction(&conn, &row);
+            let id = output(&conn, &row, 0, kind);
+            transaction(
+                &conn,
+                &Row {
+                    id: 9,
+                    user: spender_s_user,
+                    status: "completed",
+                    outgoing: true,
+                    txid: &spender,
+                    raw_tx: &raw,
+                },
+            );
+            (conn, id)
+        };
+        let offer = |conn: &Connection| {
+            conn.execute(
+                "UPDATE outputs SET spendable = 1, updated_at = ?",
+                [BETWEEN],
+            )
+            .unwrap()
+        };
+        let fail = |conn: &Connection| {
+            conn.execute(
+                "UPDATE transactions SET status = 'failed', updated_at = ? WHERE transaction_id = 1",
+                [NOW],
+            )
+            .unwrap();
+            conn.execute(super::super::FAIL_DERECOGNIZE_CREATED_SQL, [NOW, &coin])
+                .unwrap()
+        };
+        let mark = |conn: &mut Connection| {
+            let marks = input_marks(BETWEEN, &spender, &Some(hex::encode(&raw)));
+            run(conn, &marks).unwrap()
+        };
+        let mut stores = Vec::new();
+
+        let (conn, id) = made(2);
+        stores.push(("held since it was written", conn, id, true));
+        for user in [1, 2] {
+            let (mut conn, id) = made(user);
+            assert_eq!(mark(&mut conn), 1);
+            stores.push(("held, then its spender proven", conn, id, false));
+            let (mut conn, id) = made(user);
+            offer(&conn);
+            assert_eq!(mark(&mut conn), 1);
+            stores.push(("offered, then its spender proven", conn, id, false));
+        }
+        let (conn, id) = made(2);
+        conn.execute("UPDATE outputs SET updated_at = ?", [BETWEEN])
+            .unwrap();
+        stores.push(("held by another write", conn, id, false));
+        if status == "failed" {
+            let (conn, id) = made(2);
+            offer(&conn);
+            assert_eq!(fail(&conn), 1);
+            stores.push(("offered, then its row failed", conn, id, true));
+            let (conn, id) = made(2);
+            assert_eq!(fail(&conn), 1);
+            stores.push(("held at presentation, then its row failed", conn, id, true));
+            let (mut conn, id) = made(2);
+            offer(&conn);
+            mark(&mut conn);
+            assert_eq!(fail(&conn), 0);
+            stores.push(("its spender proven, then its row failed", conn, id, false));
+        }
+        stores
+    }
+
+    #[test]
+    fn a_repair_offers_a_coin_only_where_its_own_row_s_write_held_it() {
+        for (status, kind) in [
+            ("failed", "payment"),
+            ("failed", "insertion"),
+            ("unproven", "payment"),
+            ("sending", "instructed insertion"),
+        ] {
+            for (name, mut conn, id, own) in holds(status, kind) {
+                let left: i64 = conn.query_row(LINK_LEFT_SQL, [1], |r| r.get(0)).unwrap();
+                let named: Option<i64> = one(&conn, "SELECT spent_by FROM outputs");
+                assert_eq!(left, (!own && named.is_none()) as i64, "{status}: {name}");
+                proof(&conn, 5, "p", &[]);
+                run(&mut conn, &link_writes(NOW, 1, 5)).unwrap();
+                assert_eq!(spendable(&conn, id), own as i64, "{status} {kind}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_proof_s_store_offers_a_coin_only_where_its_own_row_s_write_held_it() {
+        for kind in ["payment", "insertion"] {
+            for (name, mut conn, id, own) in holds("failed", kind) {
+                run(&mut conn, &before_completion(NOW, &"aa".repeat(32))).unwrap();
+                assert_eq!(spendable(&conn, id), own as i64, "{kind}: {name}");
+            }
+        }
+    }
+
+    /// Every statement that fails a row leaves the sign: it stamps the row and
+    /// what it takes back alike, and leaves the stamp of what another write
+    /// holds.
+    #[test]
+    fn a_failing_write_leaves_the_stamp_of_what_another_write_holds() {
+        for sql in [
+            super::super::FAIL_DERECOGNIZE_CREATED_SQL,
+            super::super::REVIEW_ZERO_OUTPUTS_SQL,
+        ] {
+            let conn = db();
+            let row = received(1, 1, "unproven");
+            transaction(&conn, &row);
+            let ids = [0, 1, 2].map(|vout| output(&conn, &row, vout, "payment"));
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, raw_tx) VALUES ('aa', 'invalid', X'00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE outputs SET spendable = (vout = 1), updated_at = ? WHERE vout > 0",
+                [BETWEEN],
+            )
+            .unwrap();
+            let of = if sql.contains("txid = ?") { "aa" } else { "1" };
+            assert_eq!(conn.execute(sql, [NOW, of]).unwrap(), 2, "{sql}");
+            let stamps = ids.map(|id| {
+                one::<String>(
+                    &conn,
+                    &format!("SELECT updated_at FROM outputs WHERE output_id = {id}"),
+                )
+            });
+            assert_eq!(stamps, [NOW, NOW, BETWEEN]);
+        }
+    }
+
+    #[test]
+    fn a_mark_is_stamped_as_no_other_write_is() {
+        assert_eq!(mark_stamp(NOW), "2026-12-29T10:00:00.000001+00:00");
+        // An output held in no basket is not marked.
+        let mut conn = db();
+        let (raw, spender) = raw_tx(0xaa, 900);
+        let coin = "aa".repeat(32);
+        let row = Row {
+            txid: &coin,
+            ..received(1, 1, "failed")
+        };
+        transaction(&conn, &row);
+        output(&conn, &row, 0, "given up");
+        let marks = input_marks(NOW, &spender, &Some(hex::encode(&raw)));
+        assert_eq!(run(&mut conn, &marks).unwrap(), 0);
+    }
+
     /// The re-check's page: 1,000 kept requests made long ago, all due, do not
     /// delay a young one; they are asked after it, the longest unasked first,
     /// and once in thirty days.
@@ -437,6 +727,30 @@ pub(crate) mod tests {
         for step in plan(&conn, super::super::REFUSED_PAGE_SQL) {
             assert!(!step.starts_with("SCAN"), "{step}");
         }
+    }
+
+    /// Bytes are read in parts of `PART`, whatever their length.
+    #[test]
+    fn stored_bytes_are_read_in_parts() {
+        let conn = db();
+        let raw: Vec<u8> = (0..2 * PART + 7).map(|n| (n % 251) as u8).collect();
+        proof(&conn, 5, "p", &raw);
+        let mut read = Vec::new();
+        loop {
+            let part: String = conn
+                .query_row(
+                    PROVEN_BYTES_SQL,
+                    rusqlite::params![read.len() as i64 + 1, PART as i64, 5],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(part.len() <= 2 * PART);
+            read.extend(hex::decode(&part).unwrap());
+            if part.len() < 2 * PART {
+                break;
+            }
+        }
+        assert_eq!(read, raw);
     }
 
     /// A statement's query plan, one line for each step.
@@ -804,13 +1118,25 @@ pub(crate) mod tests {
         for sql in [
             OFFER_RECOVERED_SQL,
             LINK_OFFER_SQL,
+            LINK_LEFT_SQL,
+            MARK_SPENT_SQL,
+            PROVEN_BYTES_SQL,
+            super::super::FAIL_DERECOGNIZE_CREATED_SQL,
+            super::super::REVIEW_ZERO_OUTPUTS_SQL,
+            super::super::WITHDRAWN_EVENT_SQL,
+            super::super::WITHDRAW_COIN_SQL,
+            super::super::OFFERED_VOUTS_SQL,
             LABEL_OF_TXID_SQL,
             LABEL_ROWS_OF_TXID_SQL,
             LABEL_OF_ROW_SQL,
             LABEL_ROW_SQL,
             super::super::PURGE_REFUSED_REQS_SQL,
         ] {
-            for step in plan(&conn, sql) {
+            let steps = plan(&conn, sql);
+            if std::env::var("SHOW_PLANS").is_ok() {
+                println!("{sql}\n  {}", steps.join("\n  "));
+            }
+            for step in steps {
                 assert!(!step.starts_with("SCAN"), "{step}: {sql}");
                 assert!(!step.contains("idx_outputs_spendable"), "{step}: {sql}");
             }

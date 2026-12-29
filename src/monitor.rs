@@ -290,9 +290,11 @@ pub(crate) const FAIL_RELEASE_INPUTS_SQL: &str =
 /// will never exist on-chain — force spendable=0 so the coin selector can
 /// never pick a phantom (Go `MarkCreatedOutputsAsNotSpendable`).
 /// Binds: (updated_at, txid).
-pub(crate) const FAIL_DERECOGNIZE_CREATED_SQL: &str =
+pub(crate) const FAIL_DERECOGNIZE_CREATED_SQL: &str = concat!(
     "UPDATE outputs SET spendable = 0, updated_at = ? \
-     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?)";
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) AND ",
+    by_proof::taken_back!()
+);
 
 /// Row type for COUNT(*) queries.
 #[derive(Debug, Deserialize)]
@@ -1648,6 +1650,13 @@ pub(crate) async fn store_proof_result<H: HeaderService>(
             )
             .map_err(|e| Error::from(e.to_string()))?;
     }
+    // And those of them that are held: marked too, so that no repair of
+    // their own row offers them.
+    for (sql, binds) in by_proof::input_marks(&now, txid, raw_tx_hex) {
+        batch
+            .add(sql, binds)
+            .map_err(|e| Error::from(e.to_string()))?;
+    }
 
     batch
         .execute()
@@ -1863,8 +1872,9 @@ const REVIEW_FREE_INPUTS_SQL: &str = concat!(
 /// The outputs a refused transaction made, no longer offered.
 /// Binds: updated_at, transaction_id.
 const REVIEW_ZERO_OUTPUTS_SQL: &str = concat!(
-    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? \
-       AND EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND ",
+    "UPDATE outputs SET spendable = 0, updated_at = ? WHERE transaction_id = ? AND ",
+    by_proof::taken_back!(),
+    " AND EXISTS (SELECT 1 FROM transactions t WHERE t.transaction_id = outputs.transaction_id AND ",
     review_still_refused!(),
     ")"
 );
@@ -1878,6 +1888,8 @@ const REVIEW_FAIL_TX_SQL: &str = concat!(
 pub async fn review_status(db: &D1Database) -> Result<u32> {
     let now = Utc::now().to_rfc3339();
     let mut count = 0u32;
+    // The first row whose repair failed: answered once every row had its turn.
+    let mut failed_repair: Option<Error> = None;
 
     // Safety net: link proven_tx_id on transactions where a matching proven_txs
     // record exists but the link was lost (D1 batch partial failure, migration, etc).
@@ -1902,11 +1914,14 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
         }
 
         let txid_str = row.txid.as_deref().unwrap_or("?");
-        let linked = by_proof::repair_link(db, &now, tx_id, pt_id, txid_str)
-            .await
-            .map_err(|e| Error::from(e.to_string()))?;
-        if !linked {
-            continue;
+        match by_proof::repair_link(db, &now, tx_id, pt_id, txid_str).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                console_error!("link repair: row {}: {}", tx_id, e);
+                failed_repair.get_or_insert(Error::from(e.to_string()));
+                continue;
+            }
         }
 
         count += 1;
@@ -1925,7 +1940,8 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
          JOIN transactions t ON t.txid = ptr.txid \
          WHERE ptr.status = 'completed' \
          AND (t.status != 'completed' OR t.proven_tx_id IS NULL) \
-         AND ptr.proven_tx_id IS NOT NULL",
+         AND ptr.proven_tx_id IS NOT NULL \
+         LIMIT 100",
     )
     .fetch_all(db)
     .await
@@ -1939,11 +1955,14 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
         }
 
         let txid_str = row.txid.as_deref().unwrap_or("?");
-        let linked = by_proof::repair_link(db, &now, tx_id, pt_id, txid_str)
-            .await
-            .map_err(|e| Error::from(e.to_string()))?;
-        if !linked {
-            continue;
+        match by_proof::repair_link(db, &now, tx_id, pt_id, txid_str).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                console_error!("link repair: row {}: {}", tx_id, e);
+                failed_repair.get_or_insert(Error::from(e.to_string()));
+                continue;
+            }
         }
 
         count += 1;
@@ -2008,7 +2027,10 @@ pub async fn review_status(db: &D1Database) -> Result<u32> {
         );
     }
 
-    Ok(count)
+    match failed_repair {
+        Some(e) => Err(e),
+        None => Ok(count),
+    }
 }
 
 // =============================================================================
@@ -2632,11 +2654,21 @@ const WITHDRAWN_EVENT_SQL: &str =
      SELECT 'coin_withdrawn', json_object('outputId', output_id, 'userId', user_id, \
               'txid', txid, 'vout', vout, 'satoshis', satoshis, 'spendingTxid', ?), \
             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
-     FROM outputs WHERE txid = ? AND vout = ? AND spendable = 1 AND spent_by IS NULL";
+     FROM outputs \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+       AND vout = ? AND +spendable = 1 AND spent_by IS NULL";
 
 /// The withdrawal itself. Binds: updated_at, txid, vout.
 const WITHDRAW_COIN_SQL: &str = "UPDATE outputs SET spendable = 0, updated_at = ? \
-     WHERE txid = ? AND vout = ? AND spent_by IS NULL";
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+       AND vout = ? AND spent_by IS NULL";
+
+/// The outputs of a recovered transaction whose spend a second source is asked
+/// about, each index once. Binds: txid.
+const OFFERED_VOUTS_SQL: &str = "SELECT DISTINCT vout FROM outputs \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions WHERE txid = ?) \
+       AND +spendable = 1 AND spent_by IS NULL \
+       AND (change = 1 OR custom_instructions IS NOT NULL OR purpose = 'receive')";
 
 /// A coin withdrawn on a second source's word, and its record.
 fn withdraw_writes(now: &str, txid: &str, vout: i64, spending_txid: &str) -> Vec<by_proof::Write> {
@@ -2786,14 +2818,11 @@ async fn store_unfail_proof<P: ProofService, H: HeaderService>(
     struct VoutRow {
         vout: Option<f64>,
     }
-    let vouts: Vec<VoutRow> = Query::new(
-        "SELECT vout FROM outputs WHERE txid = ? AND spendable = 1 AND spent_by IS NULL \
-           AND (change = 1 OR custom_instructions IS NOT NULL OR purpose = 'receive')",
-    )
-    .bind(txid)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
+    let vouts: Vec<VoutRow> = Query::new(OFFERED_VOUTS_SQL)
+        .bind(txid)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
     for v in vouts {
         let vout = v.vout.unwrap_or(-1.0) as i64;
         if vout < 0 {

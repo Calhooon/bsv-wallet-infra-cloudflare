@@ -121,10 +121,13 @@ const COMPENSATE_FAIL_TX_SQL: &str = "UPDATE transactions SET status = 'failed',
 
 /// The outputs of that row, and only while the row reads `failed`.
 /// Binds: updated_at, transaction_id, user_id.
-const COMPENSATE_ZERO_OUTPUTS_SQL: &str = "UPDATE outputs SET spendable = 0, updated_at = ? \
+const COMPENSATE_ZERO_OUTPUTS_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 0, updated_at = ? \
      WHERE transaction_id = ? AND user_id = ? \
        AND EXISTS (SELECT 1 FROM transactions t \
-             WHERE t.transaction_id = outputs.transaction_id AND t.status = 'failed')";
+             WHERE t.transaction_id = outputs.transaction_id AND t.status = 'failed') AND ",
+    crate::monitor::by_proof::taken_back!()
+);
 
 /// The canary's request for a refused txid, when none stands (review H2c).
 /// Binds: txid, raw_tx, created_at, updated_at, txid.
@@ -135,12 +138,20 @@ const COMPENSATE_REQ_SQL: &str = "INSERT INTO proven_tx_reqs ( \
 
 /// The request of a `failed` row presented again with a proof: put where the
 /// monitor's recovery reads it (`unfail`), written there when none stands. A
-/// request in any other state than refused is left as it is.
+/// request in any other state than refused is left as it is. One marked
+/// `doubleSpend` with no outcome recorded keeps it as its refusal's outcome,
+/// which is what the refusal's detail then reads.
 /// Binds: txid, raw_tx, created_at, updated_at.
 const LOOK_AGAIN_SQL: &str = "INSERT INTO proven_tx_reqs ( \
         txid, status, attempts, history, notify, notified, raw_tx, input_beef, created_at, updated_at \
      ) VALUES (?, 'unfail', 0, '{}', '{}', 0, ?, NULL, ?, ?) \
-     ON CONFLICT(txid) DO UPDATE SET status = 'unfail', updated_at = excluded.updated_at \
+     ON CONFLICT(txid) DO UPDATE SET status = 'unfail', updated_at = excluded.updated_at, \
+        history = CASE WHEN status = 'doubleSpend' AND json_valid(history) \
+             THEN CASE WHEN json_type(history) = 'object' \
+                       AND json_extract(history, '$.refusal.outcome') IS NULL \
+                  THEN json_set(history, '$.refusal', json_object('outcome', 'doubleSpend')) \
+                  ELSE history END \
+             ELSE history END \
        WHERE status IN ('invalid', 'doubleSpend')";
 
 /// A refusal held on the request for its txid: the refusal's words, kept
@@ -5007,6 +5018,65 @@ mod tests {
             assert_eq!(look(&conn), usize::from(status != after), "{status}");
             assert_eq!(read(&conn), (after.into(), vec![9], "kept".into()));
         }
+    }
+
+    /// A request marked `doubleSpend` with no outcome recorded keeps the word
+    /// its refusal is told by; a recorded one stands.
+    #[test]
+    fn a_double_spend_presented_again_keeps_its_refusal_s_word() {
+        for (history, member) in [
+            ("{}", "doubleSpend"),
+            (r#"{"notes":[1]}"#, "doubleSpend"),
+            (r#"{"refusal":{"outcome":"aborted"}}"#, "aborted"),
+        ] {
+            let conn = one_db();
+            conn.execute(
+                "INSERT INTO proven_tx_reqs (txid, status, raw_tx, history) VALUES ('t', 'doubleSpend', X'00', ?)",
+                [history],
+            )
+            .unwrap();
+            for _ in 0..2 {
+                conn.execute(LOOK_AGAIN_SQL, rusqlite::params!["t", [0u8], "tn", "tn"])
+                    .unwrap();
+                let (status, outcome): (String, Option<String>) = conn
+                    .query_row(REFUSAL_OF_REQ_SQL, ["t"], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap();
+                assert_eq!(status, "unfail");
+                assert_eq!(refusal_member(Some(&status), outcome.as_deref()), member);
+            }
+        }
+    }
+
+    /// The compensation stamps the row and what it takes back alike, and
+    /// leaves the stamp of an output another write holds.
+    #[test]
+    fn a_refused_payment_s_outputs_carry_its_row_s_stamp() {
+        let conn = held_classes_db(1);
+        conn.execute("DELETE FROM outputs", []).unwrap();
+        for vout in 0..2 {
+            conn.execute(
+                INTERNALIZE_INSERT_PAYMENT_OUTPUT_SQL,
+                rusqlite::params![1, 1, 10, "aa", vout, 1, 1, 0, "p", "s", "02cc", "t1", "t1"],
+            )
+            .unwrap();
+        }
+        conn.execute("UPDATE outputs SET updated_at = 't2' WHERE vout = 1", [])
+            .unwrap();
+        conn.execute("UPDATE transactions SET status = 'failed'", [])
+            .unwrap();
+        assert_eq!(
+            conn.execute(COMPENSATE_ZERO_OUTPUTS_SQL, rusqlite::params!["t3", 1, 1])
+                .unwrap(),
+            1
+        );
+        let stamps: String = conn
+            .query_row(
+                "SELECT group_concat(updated_at) FROM (SELECT updated_at FROM outputs ORDER BY vout)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamps, "t3,t2");
     }
 
     // =========================================================================

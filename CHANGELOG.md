@@ -10,7 +10,10 @@ are named by their program and their date, and the manifest then read 0.1.0.
   checked its proof against its own headers; its outputs are offered once and
   its record carries the label `recovered by its proof`.
 - The repair of a row's link offers its outputs and marks its inputs in the
-  same write.
+  same write. An output is offered by a repair only where the row's own write
+  held it; one that another write holds is left, with a line in the log.
+- The proof of a transaction marks the coins it spends, those that are held
+  too.
 - A broadcast request is kept while a received row that needs it reads failed.
   A kept request is asked on its schedule for thirty days and once in thirty
   days after; a request made in the last thirty days is asked first.

@@ -214,7 +214,8 @@ the proof. Once this server has checked the proof against its own headers, the
 record reads `completed`, its outputs are offered once, and it carries the
 label `recovered by its proof`, which `listActions` finds; the same payment
 presented after that is accepted as a merge. Presented without its proof,
-nothing is written. A broadcast
+nothing is written. An output is offered there only where the row's own write
+held it: a coin that a transaction proven here spends stays held. A broadcast
 request is kept while a received row that needs it reads failed: the monitor
 asks about it on its schedule for thirty days from when it was made, before any
 older one, and once in thirty days after. The witness is
