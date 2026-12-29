@@ -249,15 +249,18 @@ reads
 
 `RECEIVED_RECOVERY` is an optional variable: `off`, `dry` or `on`, and `off`
 when it is absent or any other word, which is logged. Set to `on`, each monitor
-run looks once at up to nineteen transactions whose received rows read failed.
-It asks for the proof, checks it against the header service, 100 blocks deep or
-more, checks the stored outputs against the transaction's bytes, and asks a
-second source that no output is spent. A row that passes is completed, offered
-and labelled as above; any other is left as it is. Every row gets a record in
-`monitor_events` (`received_recovery`) with its verdict, written in the same
-batch as the row, and the last run writes `received_recovery_end` with the
-sums. A source that gives no answer is asked in three runs. Set to `dry`, it
-makes the same checks and writes the records alone (`received_recovery_dry`,
+run looks at up to nineteen transactions whose received rows read failed. It
+asks for the proof, checks it against the header service, 100 blocks deep or
+more, checks every stored output of those rows against the transaction's bytes,
+and asks a second source that none that is offered, or would be, is spent. A
+row that passes is completed, offered and labelled as above; any other is left
+as it is, and so is one that was written between the look and its batch. Every
+row gets a record in `monitor_events` (`received_recovery`) with its verdict,
+written in the same batch as the row. A row with no answer, or whose batch
+failed, is looked at three times, twelve hours apart, and then closed by name;
+one that another road took out of failed is closed as `noLongerFailed`. The last
+run writes `received_recovery_end` with the sums of the records. Set to `dry`,
+it makes the same checks and writes the records alone (`received_recovery_dry`,
 `received_recovery_dry_end`). A look that is over is not started again.
 
 The JSON-RPC `migrate` writes nothing: it answers the stored chain, as the

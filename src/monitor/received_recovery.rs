@@ -5,14 +5,17 @@
 //! takes at most [`TXIDS_A_RUN`] transactions. One a network source calls
 //! mined is completed only when every check of [`judge`] passes: its proof's
 //! root is the header service's own at that height, [`DEPTH`] blocks or more
-//! below the header service's own tip, its bytes hash to its txid, each held
-//! output is in them, and no source says one is spent. Any other row is left
-//! exactly as it is.
+//! below the header service's own tip, its bytes hash to its txid, every
+//! output of the rows it would complete is in them, and no source says that
+//! one it would offer, or one that reads offered, is spent. Any other row is
+//! left exactly as it is. What was judged is what is written: a batch whose
+//! rows are not as they were read writes nothing ([`GUARD_SQL`]).
 //!
 //! The record is one `monitor_events` row for each transactions row, written
-//! in the same batch as what it records. A row with no answer is asked again
-//! on later runs, [`LOOKS`] times in all. When nothing is left one end record
-//! is written, and a run after it is one read.
+//! in the same batch as what it records. A row with no answer, or whose batch
+//! failed, is asked again on later runs, [`LOOKS`] times in all and
+//! [`HOURS_BETWEEN_LOOKS`] hours apart. When nothing is left one end record is
+//! written, and a run after it is one read.
 
 use std::collections::HashMap;
 
@@ -38,6 +41,10 @@ const DEPTH: u32 = 100;
 
 /// How often a row with no answer is asked about before it is closed.
 const LOOKS: i64 = 3;
+
+/// How long after one look at a row the next may be: its three looks span a
+/// day.
+const HOURS_BETWEEN_LOOKS: i64 = 12;
 
 /// The setting, read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,18 +96,38 @@ impl Mode {
 const STANDS_SQL: &str = "SELECT 1 AS one FROM monitor_events WHERE event = ? LIMIT 1";
 
 /// The transactions of a run: those of received rows that read `failed`, not
-/// written in the last day and not closed in this mode's record; those not
-/// asked about yet first. Binds: kind, kind, the most of them.
+/// written in the last day, not closed in this mode's record and not looked at
+/// since the given time; those not asked about yet first.
+/// Binds: kind, the time, kind, the most of them.
 const PAGE_SQL: &str = "SELECT t.txid AS txid FROM transactions t \
      WHERE t.status = 'failed' AND t.is_outgoing = 0 AND t.txid IS NOT NULL AND t.txid != '' \
        AND datetime(t.updated_at) < datetime('now', '-1 day') \
        AND t.transaction_id NOT IN (SELECT json_extract(details, '$.transactionId') \
-             FROM monitor_events WHERE event = ? AND json_extract(details, '$.closed') = 1) \
+             FROM monitor_events WHERE event = ? AND (json_extract(details, '$.closed') = 1 \
+               OR datetime(json_extract(details, '$.when')) > datetime(?))) \
      GROUP BY t.txid \
      ORDER BY MAX(t.transaction_id IN (SELECT json_extract(details, '$.transactionId') \
              FROM monitor_events WHERE event = ? AND json_extract(details, '$.closed') = 0)), \
            MIN(t.transaction_id) \
      LIMIT ?";
+
+/// Whether a row still waits for a look. Binds: kind.
+const WAITING_SQL: &str = "SELECT 1 AS one FROM monitor_events \
+     WHERE event = ? AND json_extract(details, '$.closed') = 0 LIMIT 1";
+
+/// The records of rows that another road took out of `failed`: closed under
+/// that name, with what of the outputs they held is offered now or spent
+/// since. Binds: kind.
+const TAKEN_ELSEWHERE_SQL: &str = "UPDATE monitor_events SET updated_at = CURRENT_TIMESTAMP, \
+        details = json_set(details, '$.verdict', 'noLongerFailed', '$.closed', 1, \
+            '$.offeredSatoshis', (SELECT COALESCE(SUM(o.satoshis), 0) \
+                FROM json_each(monitor_events.details, '$.heldOutputs') h \
+                CROSS JOIN outputs o ON o.output_id = h.value \
+                WHERE o.spendable = 1 OR o.spent_by IS NOT NULL)) \
+     WHERE event = ? AND json_extract(details, '$.verdict') NOT IN ('recovered', 'noLongerFailed') \
+       AND NOT EXISTS (SELECT 1 FROM transactions t \
+             WHERE t.transaction_id = json_extract(details, '$.transactionId') \
+               AND t.status = 'failed')";
 
 /// How often each transaction not closed was asked about. Binds: kind.
 const LOOKS_SQL: &str = "SELECT json_extract(details, '$.txid') AS txid, \
@@ -113,21 +140,71 @@ const LOOKS_SQL: &str = "SELECT json_extract(details, '$.txid') AS txid, \
 const CONTROL_SQL: &str = "SELECT txid FROM proven_txs \
      WHERE height <= ? AND block_hash != '' ORDER BY height DESC LIMIT 1";
 
-/// Where the bytes of a transaction's `failed` rows are. Binds: txid.
-const ROW_BYTES_SQL: &str = "SELECT transaction_id AS id, hex(raw_tx) AS raw_tx \
+/// The `failed` rows of a transaction and whose each is. Binds: txid.
+const ROWS_SQL: &str = "SELECT transaction_id AS id, is_outgoing AS own \
      FROM transactions WHERE txid = ? AND status = 'failed'";
 
-/// The bytes its request keeps. Binds: txid.
-const REQ_BYTES_SQL: &str = "SELECT proven_tx_req_id AS id, hex(raw_tx) AS raw_tx \
-     FROM proven_tx_reqs WHERE txid = ?";
+/// Its request. Binds: txid.
+const REQ_SQL: &str = "SELECT proven_tx_req_id AS id, 0 AS own FROM proven_tx_reqs WHERE txid = ?";
 
-/// The outputs the recovery would offer. Binds: txid.
-const HELD_SQL: &str = concat!(
+/// A part of the bytes such a row keeps. Binds: from, length, transaction_id.
+const ROW_BYTES_SQL: &str =
+    "SELECT hex(substr(raw_tx, ?, ?)) AS part FROM transactions WHERE transaction_id = ?";
+
+/// A part of the bytes its request keeps. Binds: from, length,
+/// proven_tx_req_id.
+const REQ_BYTES_SQL: &str =
+    "SELECT hex(substr(raw_tx, ?, ?)) AS part FROM proven_tx_reqs WHERE proven_tx_req_id = ?";
+
+/// Every output of the transaction's `failed` rows; `live`, whether it reads
+/// offered or the recovery would offer it. Binds: txid.
+const OUTPUTS_SQL: &str = concat!(
     "SELECT o.output_id AS output_id, o.vout AS vout, o.satoshis AS satoshis, \
-            hex(o.locking_script) AS script \
+            hex(o.locking_script) AS script, (o.spendable = 1 OR (",
+    recoverable!(),
+    ")) AS live \
      FROM transactions t JOIN outputs o ON o.transaction_id = t.transaction_id \
-     WHERE t.txid = ? AND t.status = 'failed' AND ",
-    recoverable!()
+     WHERE t.txid = ? AND t.status = 'failed'"
+);
+
+/// The `failed` rows of the transaction `?1` and their outputs, as one text:
+/// everything a judgment rests on, with the time of each one's last write.
+macro_rules! as_stored {
+    () => {
+        "(SELECT json_group_array(json(one)) FROM ( \
+            SELECT json_array(t.transaction_id, t.user_id, t.is_outgoing, t.updated_at, \
+                o.output_id, o.vout, o.satoshis, o.spendable, o.spent_by, o.basket_id, \
+                o.purpose, o.change, o.custom_instructions IS NULL, o.updated_at) AS one \
+            FROM transactions t LEFT JOIN outputs o ON o.transaction_id = t.transaction_id \
+            WHERE t.txid = ?1 AND t.status = 'failed' ORDER BY t.transaction_id, o.output_id))"
+    };
+}
+
+/// That text, read before anything else of the transaction. Binds: txid.
+const STATE_SQL: &str = concat!("SELECT ", as_stored!(), " AS state");
+
+/// The first statement of a recovery's batch, and of its dry record's: where
+/// the transaction's `failed` rows are not as they were judged it writes a row
+/// `monitor_events` does not take, and the batch writes nothing.
+/// Binds: txid, the text judged.
+const GUARD_SQL: &str = concat!(
+    "INSERT INTO monitor_events (event, details, created_at, updated_at) \
+     SELECT NULL, 'not as judged', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
+     WHERE EXISTS (SELECT 1 FROM transactions WHERE txid = ?1 AND status = 'failed') AND ",
+    as_stored!(),
+    " IS NOT ?2"
+);
+
+/// The offer: every output judged that is held and recoverable.
+/// Binds: updated_at, txid.
+const OFFER_JUDGED_SQL: &str = concat!(
+    "UPDATE outputs SET spendable = 1, updated_at = ? \
+     WHERE transaction_id IN (SELECT transaction_id FROM transactions \
+             WHERE txid = ? AND status = 'failed') \
+       AND EXISTS (SELECT 1 FROM transactions t \
+             WHERE t.transaction_id = outputs.transaction_id AND ",
+    recoverable!(),
+    ")"
 );
 
 /// This mode's standing records of the transaction's `failed` rows, taken out
@@ -138,33 +215,67 @@ const RECORD_CLEAR_SQL: &str = "DELETE FROM monitor_events \
 
 /// The record: one row for each received row of the transaction that reads
 /// `failed` and, where it is recovered, for an own row completed with it. The
-/// outputs' `after` is what the offer of the same batch leaves.
+/// outputs' `after` is what the offer of the same batch leaves; `lists` are
+/// what it says of single outputs.
 /// Binds: kind, verdict, why, height, root, when, looks, closed, txid.
-const RECORD_SQL: &str = concat!(
-    "INSERT INTO monitor_events (event, details, created_at, updated_at) \
-     SELECT ?1, json_object( \
-        'transactionId', t.transaction_id, 'userId', t.user_id, 'txid', t.txid, \
-        'isOutgoing', t.is_outgoing, 'verdict', ?2, 'why', ?3, \
-        'height', CAST(?4 AS INTEGER), 'root', ?5, 'when', ?6, \
-        'looks', CAST(?7 AS INTEGER), 'closed', CAST(?8 AS INTEGER), \
-        'heldSatoshis', (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
-            WHERE o.transaction_id = t.transaction_id AND ",
-    recoverable!(),
-    "), \
-        'offeredSatoshis', (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
-            WHERE o.transaction_id = t.transaction_id AND ?2 = 'recovered' AND ",
-    recoverable!(),
-    "), \
-        'outputs', json((SELECT json_group_array(json_object( \
+macro_rules! record_sql {
+    ($($lists:tt)*) => {
+        concat!(
+            "INSERT INTO monitor_events (event, details, created_at, updated_at) \
+             SELECT ?1, json_object( \
+                'transactionId', t.transaction_id, 'userId', t.user_id, 'txid', t.txid, \
+                'isOutgoing', t.is_outgoing, 'verdict', ?2, 'why', ?3, \
+                'height', CAST(?4 AS INTEGER), 'root', ?5, 'when', ?6, \
+                'looks', CAST(?7 AS INTEGER), 'closed', CAST(?8 AS INTEGER), \
+                'heldSatoshis', (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
+                    WHERE o.transaction_id = t.transaction_id AND ",
+            recoverable!(),
+            "), \
+                'offeredSatoshis', (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
+                    WHERE o.transaction_id = t.transaction_id AND ?2 = 'recovered' AND ",
+            recoverable!(),
+            "), \
+                'offeredBeforeSatoshis', (SELECT COALESCE(SUM(o.satoshis), 0) FROM outputs o \
+                    WHERE o.transaction_id = t.transaction_id AND +o.spendable = 1)",
+            $($lists)*
+            "), \
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
+             FROM transactions t \
+             WHERE t.txid = ?9 AND t.status = 'failed' \
+               AND (t.is_outgoing = 0 OR ?2 = 'recovered')"
+        )
+    };
+}
+
+/// The record in full: each output before and after; which are held and
+/// recoverable (`heldOutputs`), which of those another write than the row's
+/// own holds (`heldByAnotherWrite`), and which stay held because a spender is
+/// recorded (`spentBy`).
+const RECORD_SQL: &str = record_sql!(
+    ", 'outputs', json((SELECT json_group_array(json_object( \
             'outputId', o.output_id, 'satoshis', o.satoshis, 'before', o.spendable, \
             'after', CASE WHEN ?2 = 'recovered' AND ",
     recoverable!(),
     " THEN 1 ELSE o.spendable END)) \
-            FROM outputs o WHERE o.transaction_id = t.transaction_id))), \
-        CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
-     FROM transactions t \
-     WHERE t.txid = ?9 AND t.status = 'failed' AND (t.is_outgoing = 0 OR ?2 = 'recovered')"
+            FROM outputs o WHERE o.transaction_id = t.transaction_id)), \
+      'heldOutputs', json((SELECT json_group_array(o.output_id) FROM outputs o \
+            WHERE o.transaction_id = t.transaction_id AND ",
+    recoverable!(),
+    ")), \
+      'heldByAnotherWrite', json((SELECT json_group_array(o.output_id) FROM outputs o \
+            WHERE o.transaction_id = t.transaction_id \
+              AND o.updated_at != t.updated_at AND o.updated_at != o.created_at AND ",
+    recoverable!(),
+    ")), \
+      'spentBy', json((SELECT json_group_array(json_object( \
+            'outputId', o.output_id, 'transactionId', o.spent_by)) \
+            FROM outputs o WHERE o.transaction_id = t.transaction_id \
+              AND o.spent_by IS NOT NULL))",
 );
+
+/// The record of a batch that failed: without the lists, so that no size of
+/// them keeps it from being written.
+const RECORD_SHORT_SQL: &str = record_sql!();
 
 /// The proof, while a received row of the transaction reads `failed`; one
 /// that is stored stands. Binds: txid, height, idx, block_hash, merkle_root,
@@ -191,7 +302,8 @@ const ROWS_DONE_SQL: &str = "UPDATE transactions SET status = 'completed', \
 const SUMS_SQL: &str = "SELECT json_extract(details, '$.isOutgoing') AS own, \
         json_extract(details, '$.verdict') AS verdict, COUNT(*) AS n, \
         SUM(json_extract(details, '$.heldSatoshis')) AS held, \
-        SUM(json_extract(details, '$.offeredSatoshis')) AS offered \
+        SUM(json_extract(details, '$.offeredSatoshis')) AS offered, \
+        SUM(json_extract(details, '$.offeredBeforeSatoshis')) AS standing \
      FROM monitor_events WHERE event = ? GROUP BY 1, 2";
 
 /// The end record, once. Binds: end kind, details, end kind.
@@ -213,7 +325,11 @@ enum Verdict {
     TooShallow,
     BytesDoNotMatch,
     SpentElsewhere,
+    NotWritten,
 }
+
+/// The verdict `TAKEN_ELSEWHERE_SQL` closes a record under.
+const NO_LONGER_FAILED: &str = "noLongerFailed";
 
 impl Verdict {
     fn name(self) -> &'static str {
@@ -225,6 +341,7 @@ impl Verdict {
             Verdict::TooShallow => "tooShallow",
             Verdict::BytesDoNotMatch => "bytesDoNotMatch",
             Verdict::SpentElsewhere => "spentElsewhere",
+            Verdict::NotWritten => "notWritten",
         }
     }
 
@@ -232,7 +349,10 @@ impl Verdict {
     fn asked_again(self) -> bool {
         matches!(
             self,
-            Verdict::NotMinedYet | Verdict::NoCheckedProof | Verdict::TooShallow
+            Verdict::NotMinedYet
+                | Verdict::NoCheckedProof
+                | Verdict::TooShallow
+                | Verdict::NotWritten
         )
     }
 }
@@ -261,24 +381,29 @@ impl Finding {
     }
 }
 
-/// An output the recovery would offer, as stored.
+/// An output of a row the recovery would complete, as stored; `live`, whether
+/// it reads offered once the row is completed.
 #[derive(Debug, Clone)]
 struct Held {
     vout: u32,
     satoshis: u64,
     script: Option<Vec<u8>>,
+    live: bool,
 }
 
-/// What this server stores of a transaction: each copy of its bytes, and the
-/// outputs the recovery would offer.
+/// What this server stores of a transaction: each copy of its bytes, every
+/// output of its `failed` rows, and the text of them all (`STATE_SQL`).
 #[derive(Debug, Default, Clone)]
 struct Stored {
     bytes: Vec<Vec<u8>>,
     held: Vec<Held>,
+    state: String,
 }
 
-/// A transaction that passed every check, and what its completion writes.
+/// A transaction that passed every check, what its completion writes, and the
+/// rows as they were judged.
 struct Proven {
+    state: String,
     facts: PathFacts,
     proof: ProofResult,
     raw_tx: Vec<u8>,
@@ -315,7 +440,7 @@ async fn bytes_of<P: ProofService>(
     }
 }
 
-/// Whether each held output is in the transaction's bytes, with the same
+/// Whether each stored output is in the transaction's bytes, with the same
 /// satoshis and script.
 fn outputs_match(raw: &[u8], held: &[Held]) -> std::result::Result<(), String> {
     let tx = bsv_sdk::transaction::Transaction::from_binary(raw)
@@ -371,7 +496,8 @@ async fn judge<P: ProofService, H: HeaderService>(
     }
     outputs_match(&raw_tx, &stored.held)
         .map_err(|why| Finding::new(Verdict::BytesDoNotMatch, why).at(&facts))?;
-    let mut vouts: Vec<u32> = stored.held.iter().map(|o| o.vout).collect();
+    let live = stored.held.iter().filter(|o| o.live);
+    let mut vouts: Vec<u32> = live.map(|o| o.vout).collect();
     vouts.sort_unstable();
     vouts.dedup();
     for vout in vouts {
@@ -396,6 +522,7 @@ async fn judge<P: ProofService, H: HeaderService>(
         }
     }
     Ok(Proven {
+        state: stored.state.clone(),
         facts,
         proof,
         raw_tx,
@@ -408,12 +535,31 @@ async fn judge<P: ProofService, H: HeaderService>(
 
 /// The record of one look, the `look`th at this transaction.
 fn record_writes(mode: Mode, now: &str, txid: &str, finding: &Finding, look: i64) -> Vec<Write> {
+    record_by(RECORD_SQL, mode, now, txid, finding, look)
+}
+
+/// The record of a look whose batch failed with `error`: a look like another,
+/// and closed under its name after the last.
+fn failed_writes(mode: Mode, now: &str, txid: &str, error: &str, look: i64) -> Vec<Write> {
+    let why: String = error.chars().take(200).collect();
+    let finding = Finding::new(Verdict::NotWritten, why);
+    record_by(RECORD_SHORT_SQL, mode, now, txid, &finding, look)
+}
+
+fn record_by(
+    record: &'static str,
+    mode: Mode,
+    now: &str,
+    txid: &str,
+    finding: &Finding,
+    look: i64,
+) -> Vec<Write> {
     let text = |s: &str| QVal::Text(s.to_string());
     let closed = !finding.verdict.asked_again() || look >= LOOKS;
     vec![
         (RECORD_CLEAR_SQL, vec![text(mode.kind()), text(txid)]),
         (
-            RECORD_SQL,
+            record,
             vec![
                 text(mode.kind()),
                 text(finding.verdict.name()),
@@ -429,8 +575,18 @@ fn record_writes(mode: Mode, now: &str, txid: &str, finding: &Finding, look: i64
     ]
 }
 
-/// The writes of a recovery, after the marks of its inputs: the proof, the
-/// record, the offer, the label, the request and, last, the rows.
+/// The first write of a judged batch: nothing of it is written where the rows
+/// are not as they were judged.
+fn guard(txid: &str, proven: &Proven) -> Write {
+    let binds = vec![
+        QVal::Text(txid.to_string()),
+        QVal::Text(proven.state.clone()),
+    ];
+    (GUARD_SQL, binds)
+}
+
+/// The writes of a recovery, after the marks of its inputs: the guard, the
+/// proof, the record, the offer, the label, the request and, last, the rows.
 fn recovery_writes(now: &str, txid: &str, proven: &Proven, look: i64) -> Vec<Write> {
     let text = |s: &str| QVal::Text(s.to_string());
     let finding = Finding {
@@ -438,7 +594,8 @@ fn recovery_writes(now: &str, txid: &str, proven: &Proven, look: i64) -> Vec<Wri
         why: None,
         path: Some(proven.facts.clone()),
     };
-    let mut writes = vec![(
+    let mut writes = vec![guard(txid, proven)];
+    writes.push((
         PROOF_SQL,
         vec![
             text(txid),
@@ -452,9 +609,10 @@ fn recovery_writes(now: &str, txid: &str, proven: &Proven, look: i64) -> Vec<Wri
             text(now),
             text(txid),
         ],
-    )];
+    ));
     writes.extend(record_writes(Mode::On, now, txid, &finding, look));
-    writes.extend(by_proof::before_completion(now, txid));
+    writes.push((OFFER_JUDGED_SQL, vec![text(now), text(txid)]));
+    writes.extend(by_proof::labels(now, txid));
     writes.push((
         REQ_DONE_SQL,
         vec![text(txid), text(now), text(txid), text(txid)],
@@ -483,7 +641,9 @@ fn writes_of(
                 why: None,
                 path: Some(proven.facts.clone()),
             };
-            (Vec::new(), record_writes(mode, now, txid, &finding, look))
+            let mut writes = vec![guard(txid, proven)];
+            writes.extend(record_writes(mode, now, txid, &finding, look));
+            (Vec::new(), writes)
         }
     }
 }
@@ -496,15 +656,18 @@ struct SumRow {
     n: Option<f64>,
     held: Option<f64>,
     offered: Option<f64>,
+    standing: Option<f64>,
 }
 
-/// The end record: the received rows by verdict, and how many read `failed`
-/// and what they hold and offer, before and after; own rows completed beside
-/// them apart.
+/// The end record, from the records: the received rows by verdict, and how
+/// many read `failed` and what they hold and offer, before and after; what
+/// already read offered on them, and of that what is on a row completed here;
+/// own rows completed beside them apart.
 fn end_details(sums: &[SumRow], now: &str) -> String {
     let whole = |v: Option<f64>| v.unwrap_or(0.0) as i64;
     let mut verdicts = serde_json::Map::new();
-    let (mut rows, mut recovered, mut held, mut offered) = (0, 0, 0, 0);
+    let (mut rows, mut ended, mut held, mut offered) = (0, 0, 0, 0);
+    let (mut standing, mut standing_completed) = (0, 0);
     let (mut own_rows, mut own_offered) = (0, 0);
     for sum in sums {
         if whole(sum.own) != 0 {
@@ -514,8 +677,12 @@ fn end_details(sums: &[SumRow], now: &str) -> String {
         }
         let verdict = sum.verdict.clone().unwrap_or_default();
         if verdict == Verdict::Recovered.name() {
-            recovered += whole(sum.n);
+            standing_completed += whole(sum.standing);
         }
+        if verdict == Verdict::Recovered.name() || verdict == NO_LONGER_FAILED {
+            ended += whole(sum.n);
+        }
+        standing += whole(sum.standing);
         rows += whole(sum.n);
         held += whole(sum.held);
         offered += whole(sum.offered);
@@ -526,7 +693,8 @@ fn end_details(sums: &[SumRow], now: &str) -> String {
         "rows": rows,
         "verdicts": verdicts,
         "before": { "failed": rows, "heldSatoshis": held, "offeredSatoshis": 0 },
-        "after": { "failed": rows - recovered, "heldSatoshis": held - offered, "offeredSatoshis": offered },
+        "after": { "failed": rows - ended, "heldSatoshis": held - offered, "offeredSatoshis": offered },
+        "offeredBefore": { "satoshis": standing, "onCompletedRows": standing_completed },
         "ownRowsCompleted": { "rows": own_rows, "offeredSatoshis": own_offered },
     })
     .to_string()
@@ -548,9 +716,14 @@ struct LooksRow {
 }
 
 #[derive(Deserialize)]
-struct BytesRow {
+struct StoreRow {
     id: f64,
-    raw_tx: Option<String>,
+    own: f64,
+}
+
+#[derive(Deserialize)]
+struct StateRow {
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -559,53 +732,59 @@ struct HeldRow {
     vout: f64,
     satoshis: f64,
     script: Option<String>,
+    live: f64,
 }
 
-/// A column's bytes, from the row or, where the row holds none, the bucket.
-async fn blob(
-    store: &crate::r2::BlobStore<'_>,
-    table: &str,
-    id: f64,
-    column: &str,
-    in_row: Option<String>,
-) -> Result<Option<Vec<u8>>> {
-    let in_row = in_row
-        .filter(|h| !h.is_empty())
-        .and_then(|h| hex::decode(h).ok());
-    store.get(table, id as i64, column, in_row).await
-}
-
-/// What this server stores of the transaction.
-async fn read_stored(db: &D1Database, blobs: &Bucket, txid: &str) -> Result<Stored> {
+/// What this server stores of the transaction; `None` where no received row
+/// of it reads `failed` any more.
+async fn read_stored(db: &D1Database, blobs: &Bucket, txid: &str) -> Result<Option<Stored>> {
     let store = crate::r2::BlobStore::new(blobs);
-    let mut stored = Stored::default();
-    for (sql, table) in [
-        (ROW_BYTES_SQL, "transactions"),
-        (REQ_BYTES_SQL, "proven_tx_reqs"),
+    let state: StateRow = Query::new(STATE_SQL).bind(txid).fetch_one(db).await?;
+    let mut stored = Stored {
+        state: state.state,
+        ..Stored::default()
+    };
+    let rows: Vec<StoreRow> = Query::new(ROWS_SQL).bind(txid).fetch_all(db).await?;
+    if rows.iter().all(|row| row.own != 0.0) {
+        return Ok(None);
+    }
+    let reqs: Vec<StoreRow> = Query::new(REQ_SQL).bind(txid).fetch_all(db).await?;
+    for (rows, sql, table) in [
+        (rows, ROW_BYTES_SQL, "transactions"),
+        (reqs, REQ_BYTES_SQL, "proven_tx_reqs"),
     ] {
-        let rows: Vec<BytesRow> = Query::new(sql).bind(txid).fetch_all(db).await?;
         for row in rows {
-            stored
-                .bytes
-                .extend(blob(&store, table, row.id, "raw_tx", row.raw_tx).await?);
+            let id = row.id as i64;
+            let copy = match by_proof::read_in_parts(db, sql, id).await {
+                Ok(bytes) => {
+                    let in_row = Some(bytes).filter(|b| !b.is_empty());
+                    store.get(table, id, "raw_tx", in_row).await
+                }
+                Err(e) => Err(e),
+            };
+            match copy {
+                Ok(bytes) => stored.bytes.extend(bytes),
+                // Another copy, or a provider's, may stand for it.
+                Err(e) => console_error!("{}: {} {}: not read: {}", SETTING, table, id, e),
+            }
         }
     }
-    let held: Vec<HeldRow> = Query::new(HELD_SQL).bind(txid).fetch_all(db).await?;
+    let held: Vec<HeldRow> = Query::new(OUTPUTS_SQL).bind(txid).fetch_all(db).await?;
     for row in held {
+        let in_row = row
+            .script
+            .filter(|h| !h.is_empty())
+            .and_then(|h| hex::decode(h).ok());
         stored.held.push(Held {
             vout: row.vout as u32,
             satoshis: row.satoshis as u64,
-            script: blob(
-                &store,
-                "outputs",
-                row.output_id,
-                "locking_script",
-                row.script,
-            )
-            .await?,
+            script: store
+                .get("outputs", row.output_id as i64, "locking_script", in_row)
+                .await?,
+            live: row.live != 0.0,
         });
     }
-    Ok(stored)
+    Ok(Some(stored))
 }
 
 /// Whether the text is a txid as the store writes one.
@@ -656,13 +835,25 @@ pub async fn run<P: ProofService, H: HeaderService>(
         return Ok(());
     }
 
+    Query::new(TAKEN_ELSEWHERE_SQL)
+        .bind(mode.kind())
+        .execute(db)
+        .await?;
     let page: Vec<TxidRow> = Query::new(PAGE_SQL)
         .bind(mode.kind())
+        .bind(Utc::now() - chrono::Duration::hours(HOURS_BETWEEN_LOOKS))
         .bind(mode.kind())
         .bind(TXIDS_A_RUN)
         .fetch_all(db)
         .await?;
     if page.is_empty() {
+        let waiting: Option<serde_json::Value> = Query::new(WAITING_SQL)
+            .bind(mode.kind())
+            .fetch_optional(db)
+            .await?;
+        if waiting.is_some() {
+            return Ok(());
+        }
         let sums: Vec<SumRow> = Query::new(SUMS_SQL).bind(mode.kind()).fetch_all(db).await?;
         let details = end_details(&sums, &Utc::now().to_rfc3339());
         console_log!("{}: {}", mode.end_kind(), details);
@@ -725,7 +916,8 @@ pub async fn run<P: ProofService, H: HeaderService>(
             Err(finding)
         } else {
             let judged = match read_stored(db, blobs, txid).await {
-                Ok(stored) => judge(proofs, headers, tip, txid, &stored).await,
+                Ok(Some(stored)) => judge(proofs, headers, tip, txid, &stored).await,
+                Ok(None) => continue,
                 Err(e) => Err(Finding::new(
                     Verdict::NoCheckedProof,
                     format!("what is stored was not read: {e}"),
@@ -740,6 +932,10 @@ pub async fn run<P: ProofService, H: HeaderService>(
         let (marks, rest) = writes_of(mode, &now, txid, &judged, look);
         if let Err(e) = by_proof::write_with_marks(db, marks, rest).await {
             console_error!("{}: {}: not written: {}", mode.kind(), txid, e);
+            let counted = failed_writes(mode, &now, txid, &e.to_string(), look);
+            if let Err(e) = by_proof::write_with_marks(db, Vec::new(), counted).await {
+                console_error!("{}: {}: not recorded: {}", mode.kind(), txid, e);
+            }
         }
     }
     Ok(())
@@ -839,7 +1035,9 @@ mod tests {
                 vout: 0,
                 satoshis: 1000,
                 script: Some(vec![0x51]),
+                live: true,
             }],
+            state: String::new(),
         };
         (raw, txid, sources, Headers(Some(root)), stored)
     }
@@ -1063,10 +1261,27 @@ mod tests {
         writes.0.into_iter().chain(writes.1).collect()
     }
 
+    /// The judgment as made of what `conn` holds now.
+    fn of_store(
+        mut judged: std::result::Result<Proven, Finding>,
+        conn: &Connection,
+        txid: &str,
+    ) -> std::result::Result<Proven, Finding> {
+        if let Ok(proven) = &mut judged {
+            proven.state = state(conn, txid);
+        }
+        judged
+    }
+
+    fn state(conn: &Connection, txid: &str) -> String {
+        conn.query_row(STATE_SQL, [txid], |r| r.get(0)).unwrap()
+    }
+
     #[tokio::test]
     async fn a_recovery_is_one_batch_and_the_same_batch_again_changes_nothing() {
         let (raw, txid, judged) = proven().await;
         let (mut conn, ids) = store(&raw, &txid);
+        let judged = of_store(judged, &conn, &txid);
         let writes = all(writes_of(Mode::On, NOW, &txid, &judged, 1));
         assert_eq!(writes.last().unwrap().0, ROWS_DONE_SQL);
         write(&mut conn, &writes).unwrap();
@@ -1126,6 +1341,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_that_fails_at_any_statement_leaves_the_rows_and_the_record() {
         let (raw, txid, judged) = proven().await;
+        let judged = of_store(judged, &store(&raw, &txid).0, &txid);
         let writes = all(writes_of(Mode::On, NOW, &txid, &judged, 1));
         for stop in 0..=writes.len() {
             let (mut conn, _) = store(&raw, &txid);
@@ -1148,6 +1364,7 @@ mod tests {
     async fn dry_writes_its_own_record_alone_and_says_what_on_then_does() {
         let (raw, txid, judged) = proven().await;
         let (mut conn, _) = store(&raw, &txid);
+        let judged = of_store(judged, &conn, &txid);
         let before = tables(&conn);
         write(
             &mut conn,
@@ -1165,6 +1382,7 @@ mod tests {
     async fn a_row_another_road_completed_first_is_not_written_and_not_recorded() {
         let (raw, txid, judged) = proven().await;
         let (mut conn, ids) = store(&raw, &txid);
+        let judged = of_store(judged, &conn, &txid);
         write(&mut conn, &by_proof::before_completion(NOW, &txid)).unwrap();
         conn.execute("UPDATE transactions SET status = 'completed'", [])
             .unwrap();
@@ -1180,12 +1398,18 @@ mod tests {
         assert_eq!(records(&conn, "received_recovery").len(), 0);
     }
 
-    /// The transactions of the next page of `mode`.
+    /// The transactions of the next page of `mode`, half a day and more after
+    /// the last look.
     fn page(conn: &Connection, mode: Mode) -> Vec<String> {
+        page_since(conn, mode, "2099-01-01T00:00:00+00:00")
+    }
+
+    /// The same, where a look after `since` is too near.
+    fn page_since(conn: &Connection, mode: Mode, since: &str) -> Vec<String> {
         conn.prepare(PAGE_SQL)
             .unwrap()
             .query_map(
-                rusqlite::params![mode.kind(), mode.kind(), TXIDS_A_RUN],
+                rusqlite::params![mode.kind(), since, mode.kind(), TXIDS_A_RUN],
                 |r| r.get(0),
             )
             .unwrap()
@@ -1276,6 +1500,7 @@ mod tests {
     async fn the_end_record_s_sums_are_the_store_s() {
         let (raw, txid, judged) = proven().await;
         let (mut conn, _) = store(&raw, &txid);
+        let judged = of_store(judged, &conn, &txid);
         transaction(
             &conn,
             &Row {
@@ -1309,6 +1534,7 @@ mod tests {
                     n: r.get(2)?,
                     held: r.get(3)?,
                     offered: r.get(4)?,
+                    standing: r.get(5)?,
                 })
             })
             .unwrap()
@@ -1350,6 +1576,222 @@ mod tests {
         assert_eq!([insert(&conn), insert(&conn)], [1, 0]);
     }
 
+    #[tokio::test]
+    async fn an_output_that_reads_offered_is_judged_as_a_held_one_is() {
+        use Verdict::*;
+        type Change = fn(&mut Held);
+        let cases: [(&str, Option<Verdict>, Change); 4] = [
+            ("as it is", None, |_| {}),
+            ("a wrong amount", Some(BytesDoNotMatch), |o| o.satoshis += 1),
+            ("a wrong script", Some(BytesDoNotMatch), |o| {
+                o.script = Some(vec![0x52])
+            }),
+            ("no such output", Some(BytesDoNotMatch), |o| o.vout = 7),
+        ];
+        // An output that is offered or not once its row is completed: each is
+        // in the bytes; only the first is asked about.
+        for live in [true, false] {
+            for (name, verdict, change) in &cases {
+                let (_, txid, sources, headers, mut stored) = payment();
+                let mut second = stored.held[0].clone();
+                second.live = live;
+                change(&mut second);
+                stored.held.push(second);
+                let judged = judge(&sources, &headers, TIP, &txid, &stored).await;
+                assert_eq!(judged.err().map(|f| f.verdict), *verdict, "{name}");
+            }
+        }
+        let (_, txid, mut sources, headers, mut stored) = payment();
+        sources.spent = Ok(SpentStatus::Spent {
+            spending_txid: "dd".repeat(32),
+        });
+        stored.held[0].live = false;
+        assert!(judge(&sources, &headers, TIP, &txid, &stored).await.is_ok());
+        assert!(sources.asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_outputs_judged_are_all_of_the_failed_rows_and_the_live_ones_are_told() {
+        let (raw, txid) = raw_tx(0x22, 1000);
+        let (conn, ids) = store(&raw, &txid);
+        conn.execute(
+            "UPDATE outputs SET spendable = 1 WHERE output_id = ?",
+            [ids[4]],
+        )
+        .unwrap();
+        let mut read: Vec<(i64, i64)> = conn
+            .prepare(OUTPUTS_SQL)
+            .unwrap()
+            .query_map([&txid], |r| Ok((r.get(0)?, r.get(4)?)))
+            .unwrap()
+            .map(|o| o.unwrap())
+            .collect();
+        read.sort_unstable();
+        let live = [1, 0, 1, 1, 1];
+        assert_eq!(read, ids.into_iter().zip(live).collect::<Vec<_>>());
+    }
+
+    /// What moves between the reads and the batch, by each writer: nothing of
+    /// the batch is written, in `on` and in `dry`.
+    #[tokio::test]
+    async fn a_batch_whose_rows_are_not_as_they_were_judged_writes_nothing() {
+        let moves = [
+            "UPDATE outputs SET spendable = 1 WHERE output_id = 1",
+            "UPDATE outputs SET spent_by = 3, updated_at = 'x' WHERE output_id = 1",
+            "UPDATE outputs SET satoshis = 7 WHERE output_id = 3",
+            "UPDATE outputs SET updated_at = 'x' WHERE output_id = 5",
+            "UPDATE outputs SET basket_id = 1 WHERE output_id = 2",
+            // The received rows left `failed` and an own row stays.
+            "UPDATE transactions SET status = 'unproven' WHERE is_outgoing = 0",
+            // Another user's row joins them.
+            "INSERT INTO transactions (transaction_id, user_id, status, reference, is_outgoing, description, txid) \
+             SELECT 9, 2, 'failed', 'late', 1, 'd', txid FROM transactions WHERE transaction_id = 1",
+        ];
+        for mode in [Mode::On, Mode::Dry] {
+            for change in moves {
+                let (raw, txid, judged) = proven().await;
+                let (mut conn, _) = store(&raw, &txid);
+                let judged = of_store(judged, &conn, &txid);
+                conn.execute(change, []).unwrap();
+                let before = tables(&conn);
+                let writes = writes_of(mode, NOW, &txid, &judged, 1).1;
+                let error = write(&mut conn, &writes).unwrap_err().to_string();
+                assert!(error.contains("monitor_events.event"), "{error}");
+                assert_eq!(tables(&conn), before, "{change}");
+                assert!(records(&conn, mode.kind()).is_empty(), "{change}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_tells_what_reads_offered_what_another_write_holds_and_what_a_spender_does() {
+        let (raw, txid, judged) = proven().await;
+        let (mut conn, ids) = store(&raw, &txid);
+        conn.execute_batch(&format!(
+            "UPDATE outputs SET spendable = 1 WHERE output_id = {};
+             UPDATE outputs SET updated_at = '2026-06-01T00:00:00.000+00:00' WHERE output_id = {};
+             UPDATE outputs SET spent_by = 3 WHERE output_id = {};",
+            ids[0], ids[2], ids[3]
+        ))
+        .unwrap();
+        let judged = of_store(judged, &conn, &txid);
+        write(&mut conn, &all(writes_of(Mode::On, NOW, &txid, &judged, 1))).unwrap();
+        let seen = records(&conn, "received_recovery");
+        assert_eq!(seen[0]["offeredBeforeSatoshis"], 1000);
+        assert_eq!(
+            (&seen[0]["heldSatoshis"], &seen[0]["offeredSatoshis"]),
+            (&0.into(), &0.into())
+        );
+        assert_eq!(seen[1]["heldOutputs"], serde_json::json!([ids[2]]));
+        assert_eq!(seen[1]["heldByAnotherWrite"], serde_json::json!([ids[2]]));
+        assert_eq!(
+            seen[2]["spentBy"],
+            serde_json::json!([{ "outputId": ids[3], "transactionId": 3 }])
+        );
+        assert_eq!(ids.map(|id| spendable(&conn, id)), [1, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_batch_that_fails_is_a_look_and_the_third_closes_its_row_by_name() {
+        let (raw, txid) = raw_tx(0x22, 1000);
+        let (mut conn, _) = store(&raw, &txid);
+        let before = tables(&conn);
+        for look in 1..=3 {
+            assert_eq!(page(&conn, Mode::On), [txid.as_str()]);
+            write(
+                &mut conn,
+                &failed_writes(Mode::On, NOW, &txid, "too large", look),
+            )
+            .unwrap();
+            let seen = records(&conn, "received_recovery");
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0]["verdict"], "notWritten");
+            assert_eq!(seen[0]["why"], "too large");
+            assert_eq!(seen[0]["looks"], look);
+            assert_eq!(seen[0]["closed"], (look == 3) as i64);
+            assert!(seen[0].get("outputs").is_none());
+        }
+        assert!(page(&conn, Mode::On).is_empty());
+        assert_eq!(tables(&conn), before);
+    }
+
+    #[test]
+    fn a_row_is_looked_at_again_half_a_day_later_and_the_look_waits_for_it() {
+        let mut conn = db();
+        let row = Row {
+            id: 1,
+            user: 1,
+            status: "failed",
+            outgoing: false,
+            txid: "aa",
+            raw_tx: &[],
+        };
+        transaction(&conn, &row);
+        let finding = Finding::new(Verdict::TooShallow, "w");
+        write(&mut conn, &record_writes(Mode::On, NOW, "aa", &finding, 1)).unwrap();
+        let since = |hours: i64| {
+            let now = chrono::DateTime::parse_from_rfc3339(NOW).unwrap();
+            (now + chrono::Duration::hours(hours - HOURS_BETWEEN_LOOKS)).to_rfc3339()
+        };
+        assert!(page_since(&conn, Mode::On, &since(11)).is_empty());
+        assert_eq!(page_since(&conn, Mode::On, &since(12)), ["aa"]);
+        assert_eq!((LOOKS - 1) * HOURS_BETWEEN_LOOKS, 24);
+        let waits = |conn: &Connection| {
+            conn.prepare(WAITING_SQL)
+                .unwrap()
+                .exists(["received_recovery"])
+                .unwrap()
+        };
+        assert!(waits(&conn));
+        write(&mut conn, &record_writes(Mode::On, NOW, "aa", &finding, 3)).unwrap();
+        assert!(!waits(&conn));
+    }
+
+    #[test]
+    fn a_record_whose_row_another_road_took_out_of_failed_is_closed_with_what_it_offers_now() {
+        let (raw, txid) = raw_tx(0x22, 1000);
+        let (mut conn, ids) = store(&raw, &txid);
+        let finding = Finding::new(Verdict::NoCheckedProof, "w");
+        write(&mut conn, &record_writes(Mode::On, NOW, &txid, &finding, 1)).unwrap();
+        let close = |conn: &Connection| {
+            conn.execute(TAKEN_ELSEWHERE_SQL, ["received_recovery"])
+                .unwrap()
+        };
+        assert_eq!(close(&conn), 0, "both rows read failed");
+        conn.execute_batch(&format!(
+            "UPDATE transactions SET status = 'completed' WHERE transaction_id = 1;
+             UPDATE outputs SET spendable = 1 WHERE output_id = {};",
+            ids[0]
+        ))
+        .unwrap();
+        assert_eq!(close(&conn), 1);
+        assert_eq!(close(&conn), 0);
+        let seen = records(&conn, "received_recovery");
+        assert_eq!(
+            (&seen[0]["verdict"], &seen[0]["closed"]),
+            (&"noLongerFailed".into(), &1.into())
+        );
+        assert_eq!(seen[0]["offeredSatoshis"], 1000);
+        assert_eq!(
+            (&seen[1]["verdict"], &seen[1]["closed"]),
+            (&"noCheckedProof".into(), &0.into())
+        );
+        let sum = |verdict: &str, offered: f64| SumRow {
+            own: Some(0.0),
+            verdict: Some(verdict.into()),
+            n: Some(1.0),
+            held: Some(1000.0),
+            offered: Some(offered),
+            standing: Some(0.0),
+        };
+        let sums = [sum("noLongerFailed", 1000.0), sum("noCheckedProof", 0.0)];
+        let end: serde_json::Value = serde_json::from_str(&end_details(&sums, NOW)).unwrap();
+        assert_eq!(
+            end["after"],
+            serde_json::json!({ "failed": 1, "heldSatoshis": 1000, "offeredSatoshis": 1000 })
+        );
+    }
+
     #[test]
     fn no_statement_reads_the_whole_of_a_large_table() {
         // The foreign keys' own checks are the next test's.
@@ -1360,9 +1802,17 @@ mod tests {
             PAGE_SQL,
             LOOKS_SQL,
             CONTROL_SQL,
+            WAITING_SQL,
+            TAKEN_ELSEWHERE_SQL,
+            ROWS_SQL,
+            REQ_SQL,
             ROW_BYTES_SQL,
             REQ_BYTES_SQL,
-            HELD_SQL,
+            OUTPUTS_SQL,
+            STATE_SQL,
+            GUARD_SQL,
+            OFFER_JUDGED_SQL,
+            RECORD_SHORT_SQL,
             RECORD_CLEAR_SQL,
             RECORD_SQL,
             PROOF_SQL,

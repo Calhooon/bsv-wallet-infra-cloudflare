@@ -18,7 +18,10 @@ are named by their program and their date, and the manifest then read 0.1.0.
   A kept request is asked on its schedule for thirty days and once in thirty
   days after; a request made in the last thirty days is asked first.
 - `RECEIVED_RECOVERY` (`off`, `dry`, `on`; off when absent) runs a one-time
-  look at received rows that read failed; it writes a record for every row.
+  look at received rows that read failed; it writes a record for every row. The
+  look judges every output of a row before it completes it, and writes only
+  what it judged. A row with no answer is asked three times, twelve hours
+  apart.
 
 ## 0.8.11+p7, 2026-12-29
 

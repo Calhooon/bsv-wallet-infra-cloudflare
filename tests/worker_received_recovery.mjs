@@ -24,6 +24,8 @@ const KEY = 'fixture-monitor', TOKEN = 'fixture-callback', BLOCK = 'cd'.repeat(3
 const TIP = 900500, DEEP = 900000
 // A transaction of one input (output 0 of `prev`) and one output of 1,000 satoshis to OP_TRUE.
 const raw = (prev, marker) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([1]), sats(1000), Buffer.from([1, 0x51]), u32(marker)])
+// The same with two outputs of 1,000 satoshis.
+const rawTwo = (prev, marker) => Buffer.concat([u32(1), Buffer.from([1]), prev, u32(0), Buffer.from([0]), u32(0xffffffff), Buffer.from([2]), sats(1000), Buffer.from([1, 0x51]), sats(1000), Buffer.from([1, 0x51]), u32(marker)])
 // A two-leaf BRC-74 path: the transaction at offset 0 (flag 2), a sibling at offset 1.
 const bump = (tx, height) => {
   const leaf = hash(tx), sibling = Buffer.alloc(32, 0x5a)
@@ -73,7 +75,7 @@ const boot = async (recovery, minute = 11) => {
           }))
         }
         const spent = url.pathname.match(/\/tx\/([0-9a-f]{64})\/(\d+)\/spent$/)
-        if (spent) { net.spentAsked++; const by = net.spent.get(spent[1]); return by === 'error' ? json({}, 403) : by ? json({ txid: by, vin: 0, status: 'confirmed' }) : json({}, 404) }
+        if (spent) { net.spentAsked++; await net.meanwhile?.(); const by = net.spent.get(spent[1]) ?? net.spent.get(`${spent[1]}.${spent[2]}`); return by === 'error' ? json({}, 403) : by ? json({ txid: by, vin: 0, status: 'confirmed' }) : json({}, 404) }
       }
       if (url.host.startsWith('arc.') && request.method === 'POST') { net.posts++; return json({}, 503) }
       const id = url.pathname.split('/').pop()
@@ -143,10 +145,12 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     for (const name of ['transactions', 'outputs', 'proven_txs', 'proven_tx_reqs', 'tx_labels', 'tx_labels_map']) t[name] = await all(`SELECT * FROM ${name}`)
     return JSON.stringify(t)
   }
+  // The rows not closed were looked at long ago.
+  const later = () => exec("UPDATE monitor_events SET details = json_set(details, '$.when', ?) WHERE event LIKE 'received_recovery%' AND json_extract(details, '$.closed') = 0", LONG_AGO)
   const events = async kind => (await all('SELECT details FROM monitor_events WHERE event = ? ORDER BY event_id', kind)).map(e => JSON.parse(e.details))
   const monitor = async () => { const r = await mf.dispatchFetch(new URL(`/monitor/run?key=${KEY}`, base), { method: 'POST' }); const body = await r.text(); assert.equal(r.status, 200, body); return JSON.parse(body) }
   const callback = async p => { const r = await mf.dispatchFetch(new URL('/arcade/callback', base), { method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify({ txid: p.txid, txStatus: 'MINED', blockHash: BLOCK, blockHeight: p.height, merklePath: p.path.toString('hex') }) }); assert.equal(r.status, 200); return r.json() }
-  return { mf, setting, net, logs, exec, all, first, user, payment, prove, read, tables, events, monitor, callback }
+  return { mf, setting, net, logs, exec, all, first, user, payment, prove, read, tables, events, later, monitor, callback }
 }
 const RECOVERED = { tx: 'completed', linked: true, offered: 1, labels: [LABEL] }
 let ran = 0, failed = 0
@@ -391,7 +395,7 @@ const verdictsOf = async (w, kind) => Object.fromEntries((await w.events(kind)).
 const expected = rows => Object.fromEntries(Object.entries(rows).flatMap(([verdict, ps]) => ps.map(p => [p.row, verdict])))
 await check('o2 dry: every row under its own verdict in its own record, no other table changed; it ends, and a run after is no request', () => looked('dry', async (w, a, b) => {
   const rows = await kinds(w, a, b), before = await w.tables()
-  for (let run = 0; run < 4; run++) await w.monitor()
+  for (let run = 0; run < 4; run++) { await w.later(); await w.monitor() }
   assert.equal(await w.tables(), before)
   assert.deepEqual(await verdictsOf(w, 'received_recovery_dry'), expected(rows))
   assert.equal((await w.events('received_recovery')).length, 0)
@@ -412,7 +416,7 @@ await check('o3 on: the proven rows completed, linked, offered and labelled, one
   const [gone] = rows.recovered.slice(-1)
   for (const p of rows.recovered) assert.deepEqual(await w.read(p), { ...RECOVERED, offered: p === gone ? 0 : 1, req: null })
   const once = await w.tables()
-  for (let run = 0; run < 3; run++) await w.monitor()
+  for (let run = 0; run < 3; run++) { await w.later(); await w.monitor() }
   assert.equal(await w.tables(), once)
   assert.equal(JSON.stringify(await Promise.all(left.map(rowOf))), before)
   assert.deepEqual(await verdictsOf(w, 'received_recovery'), expected(rows))
@@ -438,26 +442,28 @@ await check('o5 the header service down while an explorer carries the root: noth
   const [seen] = await w.events('received_recovery')
   assert.equal(seen.verdict, 'noCheckedProof'); assert.equal(seen.closed, 0); assert.match(seen.why, /header service did not answer/)
   w.net.headers = true
-  await w.monitor()
+  await w.later(); await w.monitor()
   assert.deepEqual(await w.read(p), { ...RECOVERED, req: null })
   const [done, ...more] = await w.events('received_recovery'); assert.equal(more.length, 0); assert.equal(done.verdict, 'recovered'); assert.equal(done.looks, 2)
 }))
 await check('o6 a second source that does not answer whether the coin is spent: asked three times, then closed by name, the row as it was', () => looked('on', async (w, a) => {
   const p = await w.payment(a), before = await w.tables()
   w.net.spent.set(p.txid, 'error')
-  for (let run = 0; run < 4; run++) await w.monitor()
+  for (let run = 0; run < 4; run++) { await w.later(); await w.monitor() }
   assert.equal(await w.tables(), before)
   const [seen, ...more] = await w.events('received_recovery')
   assert.equal(more.length, 0); assert.deepEqual([seen.verdict, seen.looks, seen.closed], ['noCheckedProof', 3, 1])
   assert.equal((await w.events('received_recovery_end')).length, 1)
 }))
-await check('o7 a write that fails part way: the row, its output, the proof and the record as they were; the next run writes them', () => looked('on', async (w, a) => {
+await check('o7 a write that fails part way: the row, its output and the proof as they were, and the look counted; the next look writes them', () => looked('on', async (w, a) => {
   const p = await w.payment(a), before = await w.tables()
   await w.exec("CREATE TRIGGER stop BEFORE UPDATE OF status ON transactions BEGIN SELECT RAISE(ABORT, 'stopped'); END")
   await w.monitor()
-  assert.equal(await w.tables(), before); assert.equal((await w.events('received_recovery')).length, 0)
+  assert.equal(await w.tables(), before)
+  const [counted, ...more] = await w.events('received_recovery')
+  assert.equal(more.length, 0); assert.deepEqual([counted.verdict, counted.looks, counted.closed, counted.offeredSatoshis], ['notWritten', 1, 0, 0])
   await w.exec('DROP TRIGGER stop')
-  await w.monitor()
+  await w.later(); await w.monitor()
   assert.deepEqual(await w.read(p), { ...RECOVERED, req: null }); assert.equal((await w.events('received_recovery')).length, 1)
 }))
 await check('o8 a payment whose request the re-check completes first in the same run: one credit, no record of the look', () => looked('on', async (w, a) => {
@@ -497,6 +503,79 @@ await check('o10 off after the first run and on again: nothing written while off
   await look(false); await look(true)
   assert.deepEqual(ends[1], ends[0]); assert.equal(ends[0].counts.recovered, 13)
 })
+// A failed row with a held output and one that already reads offered.
+const twoOutputs = async (w, a, { satoshis = 1000 } = {}) => {
+  const tx = rawTwo(Buffer.alloc(32, 0x99), 9001), height = 899500, p = await w.payment(a, { of: { tx, height } })
+  w.net.mined.set(p.txid, { ...bump(tx, height), height }); w.net.roots.set(height, p.root)
+  const second = await w.exec("INSERT INTO outputs (user_id, transaction_id, basket_id, spendable, change, vout, satoshis, provided_by, purpose, type, txid, locking_script, script_length, created_at, updated_at) VALUES (?, ?, ?, 1, 1, 1, ?, 'storage', 'receive', 'P2PKH', ?, X'51', 1, ?, ?)", a.id, p.row, a.basket, satoshis, p.txid, LONG_AGO, LONG_AGO)
+  return { p, second: second.meta.last_row_id }
+}
+for (const [name, options, set, verdict] of [
+  ['whose amount is not the transaction\'s', { satoshis: 999 }, () => {}, 'bytesDoNotMatch'],
+  ['that a second source calls spent', {}, (w, p) => w.net.spent.set(`${p.txid}.1`, 'dd'.repeat(32)), 'spentElsewhere'],
+]) {
+  await check(`o11 a failed row with a held output, and one that already reads offered ${name}: dry names it, on leaves every column of the row and of both outputs`, () => looked('dry', async (w, a) => {
+    const { p } = await twoOutputs(w, a, options); set(w, p)
+    const before = await w.tables()
+    await w.monitor()
+    assert.deepEqual((await w.events('received_recovery_dry')).map(e => e.verdict), [verdict])
+    await w.setting('on')
+    for (let run = 0; run < 2; run++) await w.monitor()
+    assert.equal(await w.tables(), before)
+    assert.deepEqual((await w.events('received_recovery')).map(e => [e.verdict, e.closed]), [[verdict, 1]])
+  }))
+}
+await check('o12 a failed row with a held output and one that already reads offered, both sound: dry says what on does; completed, each output offered, one credit', () => looked('dry', async (w, a) => {
+  const { p, second } = await twoOutputs(w, a)
+  await w.monitor(); await w.setting('on'); await w.monitor()
+  const strip = ({ when, ...e }) => e
+  assert.deepEqual((await w.events('received_recovery')).map(strip), (await w.events('received_recovery_dry')).map(strip))
+  const [seen] = await w.events('received_recovery')
+  assert.deepEqual([seen.verdict, seen.heldSatoshis, seen.offeredSatoshis, seen.offeredBeforeSatoshis], ['recovered', 1000, 1000, 1000])
+  assert.deepEqual(await w.read(p), { ...RECOVERED, req: null })
+  assert.equal(w.net.spentAsked, 4, 'each output is asked about in each mode')
+  const once = await w.tables()
+  assert.equal((await w.first('SELECT spendable FROM outputs WHERE output_id = ?', second)).spendable, 1)
+  await w.monitor(); await w.monitor()
+  assert.equal(await w.tables(), once)
+  const [end] = await w.events('received_recovery_end')
+  assert.deepEqual(end.offeredBefore, { satoshis: 1000, onCompletedRows: 1000 })
+}))
+await check('o13 an output written between the look and its batch: nothing of the batch written, the look counted; the next look judges what stands', () => looked('on', async (w, a) => {
+  const p = await w.payment(a)
+  w.net.meanwhile = async () => { w.net.meanwhile = null; await w.exec('UPDATE outputs SET satoshis = 5000 WHERE output_id = ?', p.output) }
+  await w.monitor()
+  assert.deepEqual(await w.read(p), { tx: 'failed', linked: false, offered: 0, labels: [], req: null })
+  assert.equal((await w.all('SELECT 1 FROM proven_txs WHERE txid = ?', p.txid)).length, 0)
+  assert.deepEqual((await w.events('received_recovery')).map(e => [e.verdict, e.looks, e.closed]), [['notWritten', 1, 0]])
+  await w.later(); await w.monitor()
+  assert.deepEqual((await w.events('received_recovery')).map(e => [e.verdict, e.looks, e.closed]), [['bytesDoNotMatch', 2, 1]])
+}))
+await check('o14 a write that always fails: three looks, then its row closed by name, and the look ends', () => looked('on', async (w, a) => {
+  await w.payment(a)
+  const before = await w.tables()
+  await w.exec("CREATE TRIGGER stop BEFORE UPDATE OF status ON transactions BEGIN SELECT RAISE(ABORT, 'stopped'); END")
+  for (let run = 0; run < 4; run++) { await w.later(); await w.monitor() }
+  assert.equal(await w.tables(), before)
+  assert.deepEqual((await w.events('received_recovery')).map(e => [e.verdict, e.looks, e.closed]), [['notWritten', 3, 1]])
+  assert.equal((await w.events('received_recovery_end')).length, 1)
+}))
+await check('o15 a row with no answer: not asked again in the next runs, and the look does not end while it waits', () => looked('on', async (w, a) => {
+  const p = await w.payment(a); w.net.spent.set(p.txid, 'error')
+  for (let run = 0; run < 3; run++) await w.monitor()
+  assert.deepEqual((await w.events('received_recovery')).map(e => [e.looks, e.closed]), [[1, 0]])
+  assert.equal((await w.events('received_recovery_end')).length, 0)
+}))
+await check('o16 a row with no answer that another road completes before its next look: its record closed under that name, with what is offered now, and the end record\'s sums the store\'s', () => looked('on', async (w, a) => {
+  const p = await w.payment(a); w.net.spent.set(p.txid, 'error')
+  await w.monitor()
+  await w.prove(p)
+  await w.monitor()
+  assert.deepEqual(await w.read(p), { ...RECOVERED, req: null })
+  assert.deepEqual((await w.events('received_recovery')).map(e => [e.verdict, e.closed, e.heldSatoshis, e.offeredSatoshis]), [['noLongerFailed', 1, 1000, 1000]])
+  const [end] = await w.events('received_recovery_end')
+  assert.deepEqual(end.after, { failed: 0, heldSatoshis: 0, offeredSatoshis: 1000 })
+}))
 await check('g1 the hourly purge: a refused request a failed received row needs is kept; one no such row needs goes', () => using(undefined, async w => {
   const a = await w.user(), reqs = []
   for (const status of ['failed', 'completed']) reqs.push([status, await w.payment(a, { status, req: 'invalid', mined: false })])
