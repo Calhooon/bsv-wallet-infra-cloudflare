@@ -77,6 +77,14 @@ impl CallCount {
         }
     }
 
+    /// Weigh a call that was not asked by `bytes` more; none are added once it
+    /// was.
+    pub fn weigh(&mut self, bytes: u64) {
+        if !self.asked {
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+    }
+
     /// Read more of the call's scripts; nothing is read once it was asked.
     pub fn read(&mut self, into: impl FnOnce(&mut Scripts)) {
         if !self.asked {
@@ -374,6 +382,24 @@ mod tests {
         assert_eq!(large.due(), Some(LARGE_BINDING));
         large.read(|_| panic!("read after it was asked"));
         assert_eq!(large.due(), None);
+    }
+
+    #[test]
+    fn a_call_weighed_in_parts_is_asked_once_by_all_of_them() {
+        // Nothing weighed and nothing read, as of a result `true`: not asked.
+        assert_eq!(CallCount::of(0).due(), None);
+        let mut count = CallCount::of(0);
+        count.weigh(UNCOUNTED_MAX_BYTES);
+        assert_eq!(count.due(), None);
+        count.weigh(1);
+        assert_eq!(count.due(), Some(MEDIUM_BINDING));
+        // Asked: more adds nothing.
+        count.weigh(u64::MAX);
+        assert_eq!(count.due(), None);
+        let mut large = CallCount::of(0);
+        large.weigh(MEDIUM_MAX_BYTES);
+        large.weigh(1);
+        assert_eq!(large.due(), Some(LARGE_BINDING));
     }
 
     #[test]

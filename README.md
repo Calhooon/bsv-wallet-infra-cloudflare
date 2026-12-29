@@ -73,15 +73,17 @@ that are large or not ordinary (`door::rate::HeavyCount`). A call of at most
 never counted; any other is counted by the caller's address. A call is weighed
 before its first script and its first write: a payment by its bytes, inline or
 at rest; `processAction` by the signed transaction with its stored ancestry,
-and each `sendWith` companion with its own;
-`updateTransactionStatusAfterBroadcast` by the stored transaction and the
-stored parents it spends, whatever the result posted, but a success of one whose
-proof is stored, which reads neither. A small call's scripts are those of the inputs this
-server judges, each unlocking script and the locking script it spends, each
-read before it runs; an input of a transaction with a proof is not judged. A
-`processAction` refused before a script that counts it is read is answered by
-that refusal and is not counted. A read of the stored payment that fails is
-answered as itself and is no reason to count.
+and each `sendWith` companion with its own; a result `false` posted by
+`updateTransactionStatusAfterBroadcast` by the stored transaction and the stored
+parents it spends. A result `true` runs no script and is not counted, nor is any
+result for a transaction whose proof is stored, or one that spends a parent not
+held; bytes that the bucket alone holds are weighed by their length before they
+are read. A small call's scripts are those of the inputs this server judges, each
+unlocking script and the locking script it spends, each read before it runs; an
+input of a transaction with a proof is not judged. A `processAction` refused
+before a script that counts it is read is answered by that refusal and is not
+counted. A read of the stored payment that fails is answered as itself and is no
+reason to count.
 The ordinary operations are one list (`door::scripts::is_ordinary`): the
 pushes, the flow and stack operations, comparisons, addition and subtraction,
 bitwise operations and shifts, splitting, hashes and signature checks; payments

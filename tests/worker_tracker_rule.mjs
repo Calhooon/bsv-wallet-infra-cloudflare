@@ -1938,18 +1938,18 @@ try {
 // either broadcaster setting. And what a call reads of its stored parents, for its class, the test and
 // the judgment: one statement for their lengths and one for their bytes, however many they are and
 // whatever else the caller has stored, one more for its companions' together, and no bucket read for
-// bytes a row holds.
+// bytes a row holds. A result `true`, which runs no script, has one statement for them.
 // [statements, bucket reads] of each call of cf13: in 0.8.11+p4, and now.
 const READS = {
-  'one parent, a result true': [[4, 0], [6, 0]], 'one parent, a result false': [[7, 0], [7, 0]],
+  'one parent, a result true': [[4, 0], [5, 0]], 'one parent, a result false': [[7, 0], [7, 0]],
   'one parent, an action': [[8, 1], [8, 1]],
-  '250 parents, a result true': [[4, 0], [6, 0]], '250 parents, a result false': [[258, 0], [7, 0]],
+  '250 parents, a result true': [[4, 0], [5, 0]], '250 parents, a result false': [[258, 0], [7, 0]],
   '250 parents, an action': [[260, 1], [9, 1]],
-  'three parents over the row\'s bound, a result true': [[4, 0], [6, 0]], 'three parents over the row\'s bound, a result false': [[7, 2], [7, 0]],
+  'three parents over the row\'s bound, a result true': [[4, 0], [5, 0]], 'three parents over the row\'s bound, a result false': [[7, 2], [7, 0]],
   'three parents over the row\'s bound, an action': [[8, 3], [8, 1]],
-  '250 parents that hold the marker elsewhere, a result true': [[4, 0], [6, 0]], '250 parents that hold the marker elsewhere, a result false': [[258, 0], [7, 0]],
+  '250 parents that hold the marker elsewhere, a result true': [[4, 0], [5, 0]], '250 parents that hold the marker elsewhere, a result false': [[258, 0], [7, 0]],
   '250 parents that hold the marker elsewhere, an action': [[260, 1], [9, 1]],
-  'one parent beside 3,000 stored, a result true': [[4, 0], [6, 0]], 'one parent beside 3,000 stored, a result false': [[7, 0], [7, 0]],
+  'one parent beside 3,000 stored, a result true': [[4, 0], [5, 0]], 'one parent beside 3,000 stored, a result false': [[7, 0], [7, 0]],
   'one parent beside 3,000 stored, an action': [[8, 1], [8, 1]],
   '1 companions': [[12, 3], [13, 3]], '30 companions': [[99, 61], [100, 61]],
   '30 companions whose parents hold the marker elsewhere': [[99, 61], [100, 61]],
@@ -2138,7 +2138,7 @@ for (const [setting, broadcaster] of [[1, 'arc'], [2, 'arcade']]) {
         }
       }
     })
-    if (setting === 1) await check('cf13 what a call reads of its stored parents: whatever they and its companions are in number, whatever they hold and whatever else is stored, two statements for its own and one for its companions\' together, and no bucket read', async () => {
+    if (setting === 1) await check('cf13 what a call reads of its stored parents: whatever they and its companions are in number, whatever they hold and whatever else is stored, two statements for its own (one for a result `true`) and one for its companions\' together, and no bucket read', async () => {
       // The statements and bucket reads of `call`, once the last of them is said.
       const reads = async call => {
         asked.length = 0
@@ -2180,6 +2180,83 @@ for (const [setting, broadcaster] of [[1, 'arc'], [2, 'arcade']]) {
       console.log(`  cf13: ${JSON.stringify(got)}`)
       assert.deepEqual(got, Object.fromEntries(Object.entries(READS).map(([name, [, now]]) => [name, now])))
       for (const [name, [[before, bucket], [now, bucketNow]]] of Object.entries(READS)) assert.ok(now <= before + MORE_AT_MOST && bucketNow <= bucket, name)
+    })
+    await check(`cf17 (setting ${setting}) a stored transaction of the form, wherever its bytes are held, in the bucket beside another's in its request among them: a result posted for it, true or false, refused, nothing written; the same with its proof stored: noted`, async () => {
+      for (const [at, request] of [['row', null], ['request', null], ['bucket', null], ['bucket', parentOf(TRUE)]]) {
+        const of = parentOf(FORM)
+        await keep(txid(of), of, { at, status: 'sending', outgoing: 1 })
+        if (request) await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'sending')", txid(of), request)
+        for (const success of [true, false]) await endsWith(-32602, formOf(of), () => status(txid(of), success))
+        await exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 800000, 0, ?, ?, ?, ?)', txid(of), '00'.repeat(32), '00'.repeat(32), Buffer.from([0]), of)
+        for (const success of [true, false]) assert.equal((await status(txid(of), success)).error, undefined)
+      }
+    })
+    if (setting === 1) await check("cf14 what a posted result reads of the transaction's own bytes, by where they are held: at most one head and one read of the bucket", async () => {
+      const got = {}
+      for (const [held, at, request] of [['a row', 'row', null], ['the bucket and its request', 'bucket', 'sending'], ['the bucket alone', 'bucket', null], ['its request alone', 'request', null], ['nowhere', 'nowhere', null]]) {
+        for (const proven of [false, true]) for (const success of [true, false]) {
+          const parent = parentOf(TRUE), child = tx([[hash(parent), 1]], [TRUE])
+          await keep(txid(parent), parent)
+          const { id } = await keep(txid(child), child, { status: 'sending', outgoing: 1, at, request })
+          if (proven) await exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, 800000, 0, ?, ?, ?, ?)', txid(child), '00'.repeat(32), '00'.repeat(32), Buffer.from([0]), child)
+          asked.length = 0
+          const r = await status(txid(child), success)
+          assert.equal(r.error?.code, held === 'nowhere' && !proven ? -32603 : undefined, `${held}: ${JSON.stringify(r)}`)
+          for (let seen = -1; seen !== asked.length;) { seen = asked.length; await new Promise(f => setTimeout(f, 100)) }
+          got[`${held}${proven ? ', its proof stored' : ''}, ${success}`] = asked.filter(l => l.startsWith('asked R2') && l.endsWith(`transactions/${id}/raw_tx`)).map(l => l.split(' ')[2]).join(' ')
+        }
+      }
+      const want = {
+        'a row, true': '', 'a row, false': '', 'the bucket and its request, true': '', 'the bucket and its request, false': 'head get',
+        'the bucket alone, true': 'get', 'the bucket alone, false': 'head get', 'its request alone, true': '', 'its request alone, false': 'head',
+        'nowhere, true': 'get', 'nowhere, false': 'head',
+      }
+      for (const [name, reads] of Object.entries(got)) assert.equal(reads, name.includes('its proof stored') ? '' : want[name], name)
+      assert.equal(Object.keys(got).length, 20)
+    })
+    await check(`cf15 (setting ${setting}) stored parents that hold the marker elsewhere, 900,000 bytes of them together: read, the call taken; one byte more: ended as for a transaction too large, nothing written, nothing posted; for an action, a result true, and a result false with another parent not held`, async () => {
+      // Forty-five of 20,000 bytes each; `more` bytes more in the last.
+      const large = more => Array.from({ length: 45 }, (_, i) => {
+        const size = 20_000 + (i === 44 ? more : 0), make = fill => tx([coin()], [TRUE, TRUE, Buffer.concat([FORM, Buffer.alloc(fill, 0x51)])])
+        const first = make(19_000), raw = Buffer.from(make(19_000 + size - first.length))
+        assert.equal(raw.length, size)
+        return raw
+      })
+      for (const more of [0, 1]) {
+        const parents = large(more), spends = parents.map(p => [hash(p), 1])
+        assert.equal(parents.reduce((n, p) => n + p.length, 0), 900_000 + more)
+        for (const p of parents) await keep(txid(p), p)
+        const done = tx(spends, [TRUE]), missing = tx([...spends, coin()], [TRUE])
+        for (const child of [done, missing]) await keep(txid(child), child, { status: 'sending', outgoing: 1 })
+        const action = await actionOf(tx(spends, [TRUE, TRUE]), given(parentOf(TRUE)))
+        const calls = [() => status(txid(done), true), () => status(txid(missing), false)]
+        if (more) for (const call of [...calls, () => processIt(action)]) await endsWith(-32602, BEEF_UNREAD, call)
+        else {
+          for (const call of calls) { const r = await call(); assert.equal(r.error, undefined, JSON.stringify(r)) }
+          const r = await processIt(action); assert.ok('result' in r, JSON.stringify(r))
+        }
+      }
+    })
+    if (setting === 1) await check('cf16 a transaction that spends 10,000 stored parents has them asked for in one statement, one that spends 10,001 in two, and the last of them is tested as the first is', async () => {
+      const got = {}
+      for (const many of [10_000, 10_001]) {
+        // The parent of the form has the last txid of all, so it is asked for last.
+        let of; do of = parentOf(FORM); while (!txid(of).startsWith('ff'))
+        const others = Array.from({ length: many - 1 }, () => hash(u32(++n))).map(h => Buffer.concat([h.subarray(0, 31), Buffer.from([h[31] & 0x7f])]))
+        await db.prepare("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) SELECT ?, 'many-' || value, 'completed', 0, 'fixture', value, X'00' FROM json_each(?)").bind(user, JSON.stringify(others.map(h => Buffer.from(h).reverse().toString('hex')))).run()
+        for (const last of [parentOf(TRUE), of]) {
+          await keep(txid(last), last)
+          const child = tx([...others.map(h => [h, 0]), [hash(last), 1]], [TRUE])
+          await keep(txid(child), child, { at: 'request', status: 'sending', outgoing: 1 })
+          asked.length = 0
+          if (last === of) { await endsWith(-32602, formOf(of), () => status(txid(child), true)); continue }
+          const r = await status(txid(child), true)
+          assert.equal(r.error, undefined, JSON.stringify(r).slice(0, 300))
+          for (let seen = -1; seen !== asked.length;) { seen = asked.length; await new Promise(f => setTimeout(f, 150)) }
+          got[many] = asked.filter(l => l.startsWith('asked D1') && l.includes('first_rows')).length
+        }
+      }
+      assert.deepEqual(got, { 10000: 1, 10001: 2 })
     })
   } finally { await w.mf.dispose() }
 }

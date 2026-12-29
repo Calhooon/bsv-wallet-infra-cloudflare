@@ -1352,6 +1352,87 @@ mod tests {
         }
     }
 
+    /// A spend whose stored parent is not held has no coin: with one missing no
+    /// script of the transaction is run; with each there, the script is.
+    #[test]
+    fn no_script_is_run_where_a_parent_is_not_held() {
+        const FAILS: &[u8] = &[0x51, 0x8d, 0x51, 0x88, 0x51];
+        let raw = subject(&[]);
+        assert!(matches!(
+            script_refusal(&NodeWord::at(None), &raw, &[coin(FAILS)]),
+            Some(ScriptRefusal::Fails(_))
+        ));
+        assert_eq!(script_refusal(&NodeWord::at(None), &raw, &[]), None);
+        // What is run is read, and nothing where nothing is.
+        for (coins, ordinary) in [(vec![coin(FAILS)], false), (vec![], true)] {
+            let mut scripts = Scripts::new();
+            LocalCoins(coins).read_into(&raw, &mut scripts);
+            assert_eq!(scripts.ordinary(), ordinary);
+        }
+    }
+
+    /// The test's one statement at its bounds: 900,000 bytes that hold the
+    /// marker are read and one more is not; 10,000 names are one statement and
+    /// 10,001 are two, the last name asked for like the first.
+    #[test]
+    fn the_tested_parents_are_asked_for_up_to_both_bounds() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE transactions (transaction_id INTEGER PRIMARY KEY, user_id INTEGER, txid TEXT, raw_tx BLOB);
+             CREATE INDEX idx_transactions_txid ON transactions (txid);
+             CREATE TABLE proven_txs (txid TEXT UNIQUE);
+             CREATE TABLE proven_tx_reqs (txid TEXT UNIQUE, raw_tx BLOB);",
+        )
+        .unwrap();
+        let put = |txid: &str, raw: &[u8]| {
+            db.execute(
+                "INSERT INTO transactions (user_id, txid, raw_tx) VALUES (1, ?, ?)",
+                rusqlite::params![txid, raw],
+            )
+            .unwrap();
+        };
+        let marker = hex::decode("006a0463667478").unwrap();
+        let marked = |bytes: usize| [vec![0x11; bytes - marker.len()], marker.clone()].concat();
+        let sql = tested_parents_sql("t.txid IN (SELECT value FROM json_each(?))");
+        let read = |names: &[String]| -> Vec<(i64, bool)> {
+            let (names, room) = (json!(names).to_string(), READ_AT_ONCE as i64);
+            db.prepare(&sql)
+                .unwrap()
+                .query_map(rusqlite::params![1, names, room, room, room], |r| {
+                    Ok((r.get(1)?, r.get(2)?))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        for (n, bytes) in [450_000, 450_000, 450_001].into_iter().enumerate() {
+            put(&format!("large {n}"), &marked(bytes));
+        }
+        let large = |n: &[usize]| n.iter().map(|n| format!("large {n}")).collect::<Vec<_>>();
+        assert_eq!(read(&large(&[0, 1])), [(450_000, true), (450_000, true)]);
+        assert_eq!(read(&large(&[0, 2])), [(450_000, true), (450_001, false)]);
+
+        db.execute_batch("BEGIN").unwrap();
+        let names: Vec<String> = (0..=ASKED_AT_ONCE).map(|n| format!("{n:064}")).collect();
+        for (n, name) in names.iter().enumerate() {
+            let last = n + 1 >= ASKED_AT_ONCE;
+            put(
+                name,
+                &if last {
+                    marked(100 + n)
+                } else {
+                    vec![0x11; 100]
+                },
+            );
+        }
+        db.execute_batch("COMMIT").unwrap();
+        let asked = |names: &[String]| -> Vec<Vec<(i64, bool)>> {
+            names.chunks(ASKED_AT_ONCE).map(read).collect()
+        };
+        assert_eq!(asked(&names[..10_000]), [[(10_099, true)]]);
+        assert_eq!(asked(&names), [[(10_099, true)], [(10_100, true)]]);
+    }
+
     /// The parents of one read, in as few parts as their bytes allow and never
     /// more than one a parent.
     #[test]

@@ -4,6 +4,18 @@ The tag is the release of record. From 0.4.2 on, the crate on crates.io,
 `bsv-wallet-infra-cloudflare`, carries the tag's version; entries before it
 are named by their program and their date, and the manifest then read 0.1.0.
 
+## 0.8.11+p7, 2026-12-29
+
+- A `true` result posted by `updateTransactionStatusAfterBroadcast` is not
+  counted. A `false` result is counted by the scripts this server runs for it,
+  each read before it runs: with a stored parent not held it runs none.
+- A transaction with a stored proof is not counted: no script of it is run, and
+  a result posted for it is noted.
+- Where the bucket alone holds a stored transaction's bytes, they are weighed by
+  their length before they are read. A transaction whose bytes are held nowhere
+  is not counted. A read of its bytes that fails ends the call before the first
+  note.
+
 ## 0.8.11+p6, 2026-12-29
 
 - A call of at most 16,384 bytes whose scripts are ordinary operations, at most

@@ -492,22 +492,30 @@ try {
     }
     const status = (txid, success) => me.call('updateTransactionStatusAfterBroadcast', [txid, success, { notes: [{ what: 'a note' }] }])
     const byParent = await sent(MEDIUM_MAX, 1), byBoth = await sent(60_000, 60_000)
-    const small = await sent(1, 5_000, true), unread = await sent(1, 5_000, true, false)
+    const small = await sent(1, 5_000, true), alone = await sent(1, 5_000, true, false), largeAlone = await sent(1, MEDIUM_MAX, true, false)
     await windowWith(6000)
     accepted(await me.internalize(payment(MEDIUM_MAX + 1)))
     await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(byParent, false))
     await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(byBoth, false))
-    // Its bytes in the bucket alone: what it spends is not known before the object is read.
-    await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(unread, false))
+    // Its bytes in the bucket alone: weighed by their length.
+    await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(largeAlone, false))
+    judged(await status(alone, false))
     judged(await status(small, false))
-    await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(byBoth, true))
+    // A result `true` runs no script.
+    judged(await status(byBoth, true))
     judged(await status(small, true))
     await exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)', byBoth, HEIGHT, '00'.repeat(32), byBoth, Buffer.from([0]), Buffer.from([0]))
     judged(await status(byBoth, true))
+    judged(await status(byBoth, false))
+    await nextWindow()
+    // Nor does it use the address's count: the large call after it is judged, and the next one waits.
+    judged(await status(byParent, true))
+    accepted(await me.internalize(payment(MEDIUM_MAX + 1)))
+    await waitsAndWritesNothing(me, '198.51.100.12', LARGE, () => status(byParent, false))
     await nextWindow()
     judged(await status(byParent, false))
     const history = (await db.prepare('SELECT history FROM proven_tx_reqs WHERE txid = ?').bind(byParent).first()).history
-    assert.equal(JSON.parse(history).notes.filter(n => n.what === 'a note').length, 1)
+    assert.equal(JSON.parse(history).notes.filter(n => n.what === 'a note').length, 2)
   })
 
   await check('GET / says what is counted', async () => {
@@ -842,6 +850,85 @@ try {
       await inBucket('transactions', 'transaction_id', 'raw_tx', await rowOf('transactions', 'txid', txidOf(q.child)), q.child, null)
       const r = await call()
       lock === OP_TRUE ? judged(r) : waits(me, address, r, MEDIUM)
+    }
+  })
+
+  // A sent transaction of the caller's that spends one stored parent, whose output is locked by
+  // `lock`: `data` bytes of data, its bytes held as `held` says, its parent stored or not, its
+  // proof stored or not. What posts a result for it, and what its rows are.
+  const HELD = ['in its row', 'in its request and the bucket', 'in the bucket alone', "in the bucket, another's in its request", 'in its request alone', 'nowhere']
+  const posting = async ({ lock = OP_TRUE, data = 1, held = HELD[0], parent = true, proof = false, how = null }) => {
+    const spent = Buffer.from(coinbaseLike([lockScript(lock)]).toBinary()), child = rawTx(hash(spent), data), txid = txidOf(child), reference = `posted-${++ref}`
+    const prove = (of, raw) => exec('INSERT INTO proven_txs (txid, height, idx, block_hash, merkle_root, merkle_path, raw_tx) VALUES (?, ?, 0, ?, ?, ?, ?)', of, HEIGHT, '00'.repeat(32), of, Buffer.from([0]), raw)
+    if (parent) {
+      await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'completed', 0, 'parent', ?, ?)", user, `parent-${reference}`, txidOf(spent), spent)
+      await prove(txidOf(spent), spent)
+    }
+    if (proof) await prove(txid, Buffer.from([0]))
+    await exec("INSERT INTO transactions (user_id, reference, status, is_outgoing, description, txid, raw_tx) VALUES (?, ?, 'sending', 1, 'sent', ?, ?)", user, reference, txid, held === HELD[0] ? child : null)
+    const { transaction_id: of } = await rowOf('transactions', 'reference', reference)
+    if ([1, 2, 3].includes(HELD.indexOf(held))) await blobs.put(`transactions/${of}/raw_tx`, new Uint8Array(child))
+    if (how) await blobs.put(`fails/transactions/${of}/raw_tx`, how)
+    const request = { [HELD[1]]: child, [HELD[3]]: rawTx(prevOf(), 1), [HELD[4]]: child }[held]
+    if (request) await exec("INSERT INTO proven_tx_reqs (txid, raw_tx, status) VALUES (?, ?, 'sending')", txid, request)
+    const rows = async () => ({ status: (await rowOf('transactions', 'reference', reference)).status, history: (await rowOf('proven_tx_reqs', 'txid', txid))?.history })
+    return { post: success => me.call('updateTransactionStatusAfterBroadcast', [txid, success, { notes: [{ what: 'a note' }] }]), rows }
+  }
+  const unmoved = async (t, f) => { const before = await t.rows(); await f(); assert.deepEqual(await t.rows(), before) }
+  const SHAPES = [
+    ['an operation off the list', { lock: OFF_LIST }, MEDIUM], ['1,025 operations', { lock: nops(1025) }, MEDIUM],
+    ['more than 16,384 bytes', { data: UNCOUNTED }, MEDIUM], ['more than 102,400 bytes', { data: MEDIUM_MAX }, LARGE],
+  ]
+  // Where its scripts are run by the bytes held.
+  const RUN = HELD.slice(0, 4)
+
+  await check('a result `true` asks no count, whatever the scripts and the bytes of the transaction and wherever they are held; a result `false` is counted for the same one', async () => {
+    for (const held of RUN) for (const [name, shape, limit] of SHAPES) {
+      const t = await posting({ ...shape, held })
+      await unmoved(t, async () => waits(me, address, await t.post(false), limit))
+      const r = await t.post(true)
+      assert.equal(r.status, 200, `${name}, ${held}: ${JSON.stringify(r.body).slice(0, 300)}`); judged(r)
+    }
+  })
+
+  await check('a result `false` runs the scripts of the bytes held, and none with a stored parent not held or with only its request to read; what runs none asks no count', async () => {
+    const FAILS = Buffer.from([0x00])
+    for (const held of RUN) {
+      const t = await posting({ lock: FAILS, held })
+      judged(await t.post(false)); assert.equal((await t.rows()).status, 'failed', held)
+      const fine = await posting({ held })
+      judged(await fine.post(false)); assert.equal((await fine.rows()).status, 'sending', held)
+    }
+    for (const more of [...RUN.map(held => ({ held, parent: false })), { held: HELD[4] }]) {
+      const said = JSON.stringify(more), t = await posting({ lock: FAILS, ...more })
+      judged(await t.post(false)); assert.equal((await t.rows()).status, 'sending', said)
+      for (const [name, shape, limit] of SHAPES) {
+        // More than 102,400 bytes that the bucket alone holds are weighed before they are read.
+        const unread = limit === LARGE && [HELD[2], HELD[3]].includes(more.held)
+        const r = await (await posting({ ...shape, ...more })).post(false)
+        if (unread) waits(me, address, r, LARGE)
+        else assert.equal(r.status, 200, `${name} ${said}: ${JSON.stringify(r.body).slice(0, 300)}`)
+      }
+    }
+  })
+
+  await check('a transaction with a stored proof asks no count and runs no script, whatever holds its bytes and whatever the result; one whose bytes are held nowhere asks none', async () => {
+    for (const held of HELD) for (const success of [true, false]) {
+      for (const [, shape] of [...SHAPES, ['a script that fails', { lock: Buffer.from([0x00]) }]]) {
+        const t = await posting({ ...shape, held, proof: true })
+        judged(await t.post(success)); assert.notEqual((await t.rows()).status, 'failed', held)
+      }
+    }
+    for (const success of [true, false]) {
+      const t = await posting({ lock: OFF_LIST, held: 'nowhere' })
+      await unmoved(t, async () => refusedBy(await t.post(success), INTERNAL, `nowhere ${success}`))
+    }
+  })
+
+  await check('a read of the bytes in the bucket that fails ends a posted result before the first note, and asks no count', async () => {
+    for (const how of ['head', 'get']) for (const held of [HELD[1], HELD[2], HELD[3]]) for (const lock of [OP_TRUE, OFF_LIST]) {
+      const t = await posting({ lock, held, how })
+      await unmoved(t, async () => refusedBy(await t.post(false), INTERNAL, `${how} ${held}`))
     }
   })
 } finally { await overs.mf.dispose() }
