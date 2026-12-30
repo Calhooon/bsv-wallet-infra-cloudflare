@@ -795,6 +795,10 @@ fn filler(n: u32) -> Vec<u8> {
 /// answer.
 type Named<'a> = (&'a str, &'a [T], Vec<(usize, Name)>, &'a str);
 
+/// The answer of a payment whose transactions spend one output twice: one
+/// of two, each asserted whole.
+const SPENT_TWICE: &str = "refused, or not judged";
+
 /// A copy of a transaction whose earlier copy waits for a parent, naming
 /// its proof: each payment, at both doors (the at-rest door read in chunks
 /// of 64 KiB and of 13 bytes), answers as its usual form does.
@@ -842,6 +846,8 @@ fn the_named_forms_answer_as_their_usual_form() {
     // C. Q proven; X proven spending Q; Y unproven spending the same
     // output; U over X, its output passing for a newer coin only; the
     // subject spending U and Y. Written Y, X unnamed, X named, U, S, Q.
+    // Its transactions spend one output twice, so it is not taken: refused
+    // at Y's input 0, or not judged at the subject's input 0.
     let sc = vec![
         t(&[], &[ANY_ERA], Some(699_999)),
         t(&[(0, 0)], &[ANY_ERA], Some(700_000)),
@@ -873,7 +879,7 @@ fn the_named_forms_answer_as_their_usual_form() {
             "C",
             &sc,
             vec![(2, U), (1, U), (1, N), (3, U), (4, U), (0, N)],
-            "ERR_NOT_JUDGED coinEraUnsettled",
+            SPENT_TWICE,
         ),
     ];
     let mut wrong = Vec::new();
@@ -900,7 +906,24 @@ fn the_named_forms_answer_as_their_usual_form() {
                 A::Typed { code, cause, .. } => format!("{code} {cause}"),
                 A::Form(m) => m.clone(),
             };
-            if words(&ua) != expected {
+            if expected == SPENT_TWICE {
+                let txids = form.write().txids;
+                let typed = |code: &str, cause: &str, k: usize| A::Typed {
+                    code: code.into(),
+                    cause: cause.into(),
+                    txid: txids[k].clone(),
+                    input: Some(0),
+                };
+                let either = [
+                    typed("ERR_SPEND_REFUSED", "", 2),
+                    typed("ERR_NOT_JUDGED", "coinEraUnsettled", 4),
+                ];
+                for a in [&j.form.0, &j.form.1, &ui, &ua] {
+                    if !either.contains(a) {
+                        wrong.push(format!("{name}: {a:?}, not one of {either:?}"));
+                    }
+                }
+            } else if words(&ua) != expected {
                 wrong.push(format!("{name}: the usual form {ua:?}, not {expected}"));
             }
         }
