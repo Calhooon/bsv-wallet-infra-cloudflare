@@ -236,8 +236,10 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
   }
   let k = 0
   // The payment through one door: 'taken', or its data.code with data.cause. `subject`, when
-  // given, names the subject of entries written in any order.
+  // given, names the subject of entries written in any order. `door.data` is the last answer's
+  // data, whole.
   const door = async (form, entries, subject) => {
+    door.data = null
     carry(entries)
     const beef = subject ? atomicWire(entries, subject) : atomic(entries)
     const args = form === 'inline' ? { tx: beef.toString('hex') }
@@ -246,6 +248,7 @@ print(json.dumps(statements))`], { input: readFileSync('migrations/' + name, 'ut
     try { r = await call(args) } catch (e) { return `turned away (${String(e.message).slice(0, 80)})` }
     if (r.status !== 200) return `HTTP ${r.status}`
     const { result, error } = r.body
+    door.data = error?.data ?? null
     if (result) return result.accepted ? 'taken' : `not accepted ${JSON.stringify(result).slice(0, 200)}`
     return error.data ? [error.data.code, error.data.cause].filter(Boolean).join(' ') : `error ${JSON.stringify(error).slice(0, 200)}`
   }
@@ -602,23 +605,32 @@ try {
         return [[un(x), x, u, s, q], [x, u, s, q], s, 'ERR_NOT_JUDGED coinEraUnsettled']
       },
       // Q proven; X proven over Q; Y over the same output; U over X, a newer-only lock; S over U and Y.
+      // One output is spent twice, so the payment is not taken: refused at Y's input 0, or not
+      // judged at S's input 0, each asserted whole.
       C: () => {
         h++
         const q = root(680000 + 2 * h, [OP_TRUE]); const x = over([[q, 0]], [OP_TRUE], 680001 + 2 * h)
         const y = over([[q, 0]], [OP_TRUE, OP_TRUE]); const u = over([[x, 0]], [NEWER_ONLY])
         const s = { raw: tx([[hash(u.raw), 0, Buffer.alloc(0)], [hash(y.raw), 0, Buffer.alloc(0)]], [[1000 - (++marker % 900), OP_TRUE]]) }
-        return [[y, un(x), x, u, s, q], [x, u, q, y, s], s, 'ERR_NOT_JUDGED coinEraUnsettled']
+        return [[y, un(x), x, u, s, q], [x, u, q, y, s], s, 'refused, or not judged', [
+          { code: 'ERR_SPEND_REFUSED', txid: display(hash(y.raw)), input: 0 },
+          { code: 'ERR_NOT_JUDGED', cause: 'coinEraUnsettled', txid: display(hash(s.raw)), input: 0 },
+        ]]
       },
     }
     for (const [name, make] of Object.entries(cases)) {
       for (const form of ['inline', 'at rest']) {
-        const [wire, , s, expected] = make()
-        const [, usual, su] = make()
-        const v = await door(form, wire, s)
-        const u = await door(form, usual, su)
+        const [wire, , s, expected, either] = make()
+        const [, usual, su, , usualEither] = make()
+        const v = await door(form, wire, s), said = door.data
+        const u = await door(form, usual, su), usualSaid = door.data
         console.log(`  ${name}, ${form}: ${v}; its usual form: ${u}`)
         await check(`9 ${name}, ${form}: as its usual form (${expected})`, async () => {
-          assert.equal(u, expected)
+          if (either) {
+            for (const [data, answers] of [[said, either], [usualSaid, usualEither]]) {
+              assert.deepEqual(data, answers.find(a => a.code === data?.code))
+            }
+          } else assert.equal(u, expected)
           assert.equal(v, u)
         })
       }
